@@ -12,6 +12,7 @@ pub struct Prompts {
     pub menu: &'static str,
     pub x_btn: &'static str,
     pub y_btn: &'static str,
+    pub r3: &'static str,
     pub l3_r3: &'static str,
 }
 
@@ -26,6 +27,7 @@ pub fn prompts(brand: ControllerBrand) -> Prompts {
             menu: "Options",
             x_btn: "□",
             y_btn: "△",
+            r3: "R3",
             l3_r3: "L3+R3",
         },
         ControllerBrand::Nintendo => Prompts {
@@ -37,6 +39,7 @@ pub fn prompts(brand: ControllerBrand) -> Prompts {
             menu: "+",
             x_btn: "Y",
             y_btn: "X",
+            r3: "RS",
             l3_r3: "LS+RS",
         },
         ControllerBrand::Xbox | ControllerBrand::Generic => Prompts {
@@ -48,6 +51,7 @@ pub fn prompts(brand: ControllerBrand) -> Prompts {
             menu: "Menu",
             x_btn: "X",
             y_btn: "Y",
+            r3: "R3",
             l3_r3: "L3+R3",
         },
     }
@@ -84,9 +88,9 @@ pub fn accent_label(lang: Lang, a: AccentPreset) -> &'static str {
 
 pub fn backdrop_label(lang: Lang, b: BackdropMode) -> &'static str {
     match b {
-        BackdropMode::Game => t(lang, "Selected game", "Gioco selezionato"),
-        BackdropMode::Dark => t(lang, "Dimmed purple", "Viola attenuato"),
-        BackdropMode::Pure => t(lang, "Theme background", "Sfondo tema"),
+        BackdropMode::Game => t(lang, "Selected game", "Sfondo del gioco"),
+        BackdropMode::Dark => t(lang, "Dimmed purple", "Viola scuro"),
+        BackdropMode::Pure => t(lang, "Theme background", "Sfondo del tema"),
     }
 }
 
@@ -137,18 +141,18 @@ pub fn ach_filter_label(lang: Lang, f: AchFilter) -> &'static str {
 
 pub fn ach_sort_label(lang: Lang, s: AchSort) -> &'static str {
     match s {
-        AchSort::UnlockedRarest => t(lang, "Unlocked · Rarest first", "Sbloccati · Più rari"),
-        AchSort::Rarest => t(lang, "Rarest first", "Più rari prima"),
-        AchSort::MostCommon => t(lang, "Most common", "Più comuni"),
+        AchSort::UnlockedRarest => t(lang, "Unlocked · Rarest first", "Sbloccati · Dal più raro"),
+        AchSort::Rarest => t(lang, "Rarest first", "Dal più raro"),
+        AchSort::MostCommon => t(lang, "Most common", "Dal più comune"),
         AchSort::Name => t(lang, "Name A–Z", "Nome A–Z"),
     }
 }
 
 pub fn framing_label(lang: Lang, f: CoverFraming) -> &'static str {
     match f {
-        CoverFraming::Cover => t(lang, "Fill cover", "Riempi copertina"),
-        CoverFraming::Contain => t(lang, "Fit full art", "Adatta intera"),
-        CoverFraming::Top => t(lang, "Focus top", "Centra in alto"),
+        CoverFraming::Cover => t(lang, "Fill cover", "Riempi scheda"),
+        CoverFraming::Contain => t(lang, "Fit full art", "Mostra intera"),
+        CoverFraming::Top => t(lang, "Focus top", "Allinea in alto"),
     }
 }
 

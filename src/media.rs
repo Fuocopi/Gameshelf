@@ -18,6 +18,7 @@ pub struct SavedWallpaper {
     pub height: u32,
     pub used_fallback: bool,
     pub became_active: bool,
+    pub source_label: String,
 }
 
 pub fn gallery_key(game_id: &str) -> String {
@@ -238,6 +239,7 @@ pub fn import_wallpaper_file(game_id: &str, src_path: &Path) -> Result<SavedWall
         height: h,
         used_fallback: false,
         became_active: !had_active,
+        source_label: "Local file".to_string(),
     })
 }
 
@@ -259,6 +261,7 @@ fn save_discovered_wallpaper(
     url: &str,
     img: &image::DynamicImage,
     used_fallback: bool,
+    source_label: &str,
 ) -> Result<SavedWallpaper, String> {
     let had_active = has_active_wallpaper(game_id);
     let _ = prune_wallpapers_to_max(game_id, MAX_WALLPAPERS_PER_GAME.saturating_sub(1));
@@ -283,37 +286,372 @@ fn save_discovered_wallpaper(
         height: img.height(),
         used_fallback,
         became_active: !had_active,
+        source_label: source_label.to_string(),
     })
+}
+
+pub fn normalize_title_for_match(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        } else if !prev_space && (ch.is_whitespace() || matches!(ch, ':' | '-' | '_' | '/' | '\'' | '’')) {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+pub fn titles_match_closely(query: &str, candidate: &str) -> bool {
+    let a = normalize_title_for_match(query);
+    let b = normalize_title_for_match(candidate);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let (shorter, longer) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    longer.starts_with(shorter.as_str())
+        && (shorter.len() as f32 / longer.len() as f32) >= 0.65
+}
+
+pub fn format_gog_screenshot_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    Some(with_scheme.replace("{formatter}", "1600"))
+}
+
+async fn collect_steam_appid_art(
+    client: &reqwest::Client,
+    appid: &str,
+    want_shots: bool,
+    want_heroes: bool,
+    out: &mut Vec<String>,
+) {
+    if want_shots {
+        let api_url = format!("https://store.steampowered.com/api/appdetails?appids={appid}");
+        if let Ok(resp) = client.get(api_url).send().await {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(shots) = json[appid]["data"]["screenshots"].as_array() {
+                    for sc in shots {
+                        if let Some(u) = sc["path_full"].as_str() {
+                            out.push(u.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if want_heroes {
+        out.push(format!(
+            "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero_2x.jpg"
+        ));
+        out.push(format!(
+            "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg"
+        ));
+        out.push(format!(
+            "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/page_bg_raw.jpg"
+        ));
+    }
+}
+
+async fn collect_steam_title_art(client: &reqwest::Client, title: &str, out: &mut Vec<String>) {
+    let url = format!(
+        "https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US",
+        percent_encode(title)
+    );
+    let Ok(resp) = client.get(&url).send().await else {
+        return;
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    let Some(items) = json["items"].as_array() else {
+        return;
+    };
+    let matched_id = items.iter().find_map(|item| {
+        let name = item["name"].as_str()?;
+        if titles_match_closely(title, name) {
+            item["id"].as_u64().map(|n| n.to_string())
+        } else {
+            None
+        }
+    });
+    if let Some(appid) = matched_id {
+        collect_steam_appid_art(client, &appid, true, true, out).await;
+    }
+}
+
+async fn collect_gog_art(client: &reqwest::Client, title: &str, out: &mut Vec<String>) {
+    let url = format!(
+        "https://catalog.gog.com/v1/catalog?limit=5&query=like%3A{}&productType=in%3Agame",
+        percent_encode(title)
+    );
+    let Ok(resp) = client.get(&url).send().await else {
+        return;
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    let Some(products) = json["products"].as_array() else {
+        return;
+    };
+    for prod in products {
+        let ptitle = prod["title"].as_str().unwrap_or("");
+        if !titles_match_closely(title, ptitle) {
+            continue;
+        }
+        if let Some(shots) = prod["screenshots"].as_array() {
+            for s in shots {
+                if let Some(raw) = s.as_str() {
+                    if let Some(u) = format_gog_screenshot_url(raw) {
+                        out.push(u);
+                    }
+                }
+            }
+        }
+        if let Some(cov) = prod["coverHorizontal"].as_str() {
+            if let Some(u) = format_gog_screenshot_url(cov) {
+                out.push(u);
+            }
+        }
+        break;
+    }
+}
+
+async fn collect_nintendo_art(client: &reqwest::Client, title: &str, out: &mut Vec<String>) {
+    let url = format!(
+        "https://searching.nintendo-europe.com/en/select?q={}&rows=4&wt=json",
+        percent_encode(title)
+    );
+    let Ok(resp) = client.get(&url).send().await else {
+        return;
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    let Some(docs) = json["response"]["docs"].as_array() else {
+        return;
+    };
+    for doc in docs {
+        let dtitle = doc["title"].as_str().unwrap_or("");
+        if !titles_match_closely(title, dtitle) {
+            continue;
+        }
+        for key in ["image_url_h2x1_s", "hero_banner_url", "image_url_sq_l"] {
+            if let Some(u) = doc[key].as_str() {
+                if u.contains("_image500w") {
+                    out.push(u.replace("_image500w", "_image1280w"));
+                } else {
+                    out.push(u.to_string());
+                }
+            }
+        }
+        break;
+    }
+}
+
+pub fn wallhaven_query_url(
+    title: &str,
+    min_res: WallpaperMinRes,
+    aspect: WallpaperAspect,
+    with_wallpaper_word: bool,
+) -> String {
+    let cleaned = normalize_title_for_match(title);
+    let base_q = if cleaned.is_empty() {
+        title.trim().to_string()
+    } else {
+        cleaned
+    };
+    let q = if with_wallpaper_word {
+        format!("{base_q} wallpaper")
+    } else {
+        base_q
+    };
+    let mut url = format!(
+        "https://wallhaven.cc/api/v1/search?q={}&categories=110&purity=100&sorting=relevance",
+        percent_encode(&q)
+    );
+    let atleast = match min_res {
+        WallpaperMinRes::Any => None,
+        WallpaperMinRes::Hd720 => Some("1280x720"),
+        WallpaperMinRes::Fhd1080 => Some("1920x1080"),
+        WallpaperMinRes::Qhd1440 => Some("2560x1440"),
+        WallpaperMinRes::Uhd4k => Some("3840x2160"),
+    };
+    if let Some(dim) = atleast {
+        url.push_str("&atleast=");
+        url.push_str(dim);
+    }
+    let ratios = match aspect {
+        WallpaperAspect::Ratio16x9 => Some("16x9"),
+        WallpaperAspect::Ratio16x10 => Some("16x10"),
+        WallpaperAspect::Ratio21x9 => Some("21x9"),
+        WallpaperAspect::AnyLandscape => Some("landscape"),
+        WallpaperAspect::Any => None,
+    };
+    if let Some(r) = ratios {
+        url.push_str("&ratios=");
+        url.push_str(r);
+    }
+    url
+}
+
+async fn fetch_wallhaven_urls(client: &reqwest::Client, url: &str, out: &mut Vec<String>) {
+    let Ok(resp) = client.get(url).send().await else {
+        return;
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    let Some(items) = json["data"].as_array() else {
+        return;
+    };
+    for item in items {
+        let w = item["dimension_x"].as_u64().unwrap_or(0);
+        if w > 0 && w < 1000 {
+            continue;
+        }
+        if let Some(path) = item["path"].as_str() {
+            out.push(path.to_string());
+        }
+    }
+}
+
+async fn collect_wallhaven_art(
+    client: &reqwest::Client,
+    title: &str,
+    opts: &WallpaperSearchConfig,
+    out: &mut Vec<String>,
+) {
+    let start_len = out.len();
+    let q1 = wallhaven_query_url(title, opts.min_resolution, opts.aspect_ratio, true);
+    fetch_wallhaven_urls(client, &q1, out).await;
+    if out.len().saturating_sub(start_len) < 4 {
+        let q2 = wallhaven_query_url(title, opts.min_resolution, opts.aspect_ratio, false);
+        fetch_wallhaven_urls(client, &q2, out).await;
+    }
+    if out.len().saturating_sub(start_len) < 3
+        && opts.allow_lower_res_fallback
+        && opts.min_resolution != WallpaperMinRes::Any
+    {
+        let q3 = wallhaven_query_url(title, WallpaperMinRes::Any, opts.aspect_ratio, false);
+        fetch_wallhaven_urls(client, &q3, out).await;
+    }
+}
+
+async fn collect_steamgriddb_art(
+    client: &reqwest::Client,
+    title: &str,
+    api_key: &str,
+    out: &mut Vec<String>,
+) {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return;
+    }
+    let auth = format!("Bearer {key}");
+    let search_url = format!(
+        "https://www.steamgriddb.com/api/v2/search/autocomplete/{}",
+        percent_encode(title)
+    );
+    let Ok(resp) = client.get(&search_url).header("Authorization", &auth).send().await else {
+        return;
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    let Some(results) = json["data"].as_array() else {
+        return;
+    };
+    let game_id = results
+        .iter()
+        .find(|item| {
+            item["name"]
+                .as_str()
+                .map(|n| titles_match_closely(title, n))
+                .unwrap_or(false)
+        })
+        .or_else(|| results.first())
+        .and_then(|item| item["id"].as_u64());
+    let Some(gid) = game_id else {
+        return;
+    };
+    let heroes_url = format!(
+        "https://www.steamgriddb.com/api/v2/heroes/game/{gid}?nsfw=false&humor=false"
+    );
+    let Ok(resp) = client.get(&heroes_url).header("Authorization", &auth).send().await else {
+        return;
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    let Some(heroes) = json["data"].as_array() else {
+        return;
+    };
+    let mut ranked: Vec<(u64, String)> = heroes
+        .iter()
+        .filter_map(|h| {
+            let u = h["url"].as_str()?.to_string();
+            let w = h["width"].as_u64().unwrap_or(0);
+            let ht = h["height"].as_u64().unwrap_or(0);
+            Some((w * ht, u))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, u) in ranked {
+        out.push(u);
+    }
 }
 
 pub async fn discover_official_wallpaper(
     game: &Game,
     opts: &WallpaperSearchConfig,
 ) -> Result<SavedWallpaper, String> {
+    const MIN_FALLBACK_WIDTH: u32 = 1000;
+    const MIN_FALLBACK_HEIGHT: u32 = 560;
+
     let client = reqwest::Client::builder()
         .user_agent("Gameshelf/1.0")
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let mut raw_urls: Vec<String> = Vec::new();
+    let mut tagged_urls: Vec<(String, &'static str)> = Vec::new();
+    let is_steam_game =
+        game.source == crate::model::GameSource::Steam && game.appid.is_some();
 
     if opts.include_steam_screenshots {
-        raw_urls.extend(game.info.shots.iter().cloned());
+        for u in &game.info.shots {
+            tagged_urls.push((u.clone(), "Steam"));
+        }
+    }
+    if is_steam_game {
         if let Some(appid) = &game.appid {
-            if game.source == crate::model::GameSource::Steam {
-                let api_url = format!("https://store.steampowered.com/api/appdetails?appids={appid}");
-                if let Ok(resp) = client.get(api_url).send().await {
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        if let Some(shots) = json[appid]["data"]["screenshots"].as_array() {
-                            for sc in shots {
-                                if let Some(u) = sc["path_full"].as_str() {
-                                    raw_urls.push(u.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
+            let mut steam_urls = Vec::new();
+            collect_steam_appid_art(
+                &client,
+                appid,
+                opts.include_steam_screenshots,
+                opts.include_official_artwork,
+                &mut steam_urls,
+            )
+            .await;
+            for u in steam_urls {
+                tagged_urls.push((u, "Steam"));
             }
         }
     }
@@ -321,20 +659,7 @@ pub async fn discover_official_wallpaper(
     if opts.include_official_artwork {
         if let Some(h_url) = &game.hero_url {
             if !h_url.trim().is_empty() {
-                raw_urls.push(h_url.clone());
-            }
-        }
-        if let Some(appid) = &game.appid {
-            if game.source == crate::model::GameSource::Steam {
-                raw_urls.push(format!(
-                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero_2x.jpg"
-                ));
-                raw_urls.push(format!(
-                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg"
-                ));
-                raw_urls.push(format!(
-                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/page_bg_raw.jpg"
-                ));
+                tagged_urls.push((h_url.clone(), "Official"));
             }
         }
 
@@ -365,11 +690,12 @@ pub async fn discover_official_wallpaper(
                                 let h = info["height"].as_u64().unwrap_or(0) as u32;
                                 let ok = matches_wallpaper_filter(w, h, opts.min_resolution, opts.aspect_ratio)
                                     || (opts.allow_lower_res_fallback
-                                        && w >= 1280
+                                        && w >= MIN_FALLBACK_WIDTH
+                                        && h >= MIN_FALLBACK_HEIGHT
                                         && (opts.aspect_ratio.matches(w, h) || w > h));
                                 if ok {
                                     if let Some(u) = info["url"].as_str() {
-                                        raw_urls.push(u.to_string());
+                                        tagged_urls.push((u.to_string(), "Official Gallery"));
                                     }
                                 }
                             }
@@ -377,6 +703,53 @@ pub async fn discover_official_wallpaper(
                     }
                 }
             }
+        }
+    }
+
+    if !is_steam_game {
+        if opts.include_web_wallpaper_search {
+            let mut wh_urls = Vec::new();
+            collect_wallhaven_art(&client, &game.title, opts, &mut wh_urls).await;
+            for u in wh_urls {
+                tagged_urls.push((u, "Wallhaven"));
+            }
+        }
+        if opts.include_non_steam_sources {
+            if !opts.steamgriddb_api_key.trim().is_empty() {
+                let mut sgdb = Vec::new();
+                collect_steamgriddb_art(&client, &game.title, &opts.steamgriddb_api_key, &mut sgdb)
+                    .await;
+                for u in sgdb {
+                    tagged_urls.push((u, "SteamGridDB"));
+                }
+            }
+            let mut gog = Vec::new();
+            collect_gog_art(&client, &game.title, &mut gog).await;
+            for u in gog {
+                tagged_urls.push((u, "GOG"));
+            }
+            let mut st = Vec::new();
+            collect_steam_title_art(&client, &game.title, &mut st).await;
+            for u in st {
+                tagged_urls.push((u, "Steam"));
+            }
+            if matches!(
+                game.source,
+                crate::model::GameSource::Custom | crate::model::GameSource::Emulator
+            ) || matches!(game.shelf_id.as_str(), "sw" | "wiiu" | "n3ds" | "gc")
+            {
+                let mut nin = Vec::new();
+                collect_nintendo_art(&client, &game.title, &mut nin).await;
+                for u in nin {
+                    tagged_urls.push((u, "Nintendo"));
+                }
+            }
+        }
+    } else if opts.include_web_wallpaper_search {
+        let mut wh_urls = Vec::new();
+        collect_wallhaven_art(&client, &game.title, opts, &mut wh_urls).await;
+        for u in wh_urls {
+            tagged_urls.push((u, "Wallhaven"));
         }
     }
 
@@ -391,8 +764,8 @@ pub async fn discover_official_wallpaper(
         .collect();
 
     let mut seen_candidates: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut candidate_urls: Vec<String> = Vec::new();
-    for u in raw_urls {
+    let mut candidate_urls: Vec<(String, &'static str)> = Vec::new();
+    for (u, src) in tagged_urls {
         let trimmed = u.trim();
         if trimmed.is_empty() {
             continue;
@@ -404,12 +777,12 @@ pub async fn discover_official_wallpaper(
         if opts.skip_seen_urls && seen_keys.contains(&canon) {
             continue;
         }
-        candidate_urls.push(trimmed.to_string());
+        candidate_urls.push((trimmed.to_string(), src));
     }
 
-    let mut best_fallback: Option<(u64, String, image::DynamicImage)> = None;
+    let mut best_fallback: Option<(u64, String, &'static str, image::DynamicImage)> = None;
 
-    for url in candidate_urls.into_iter().take(30) {
+    for (url, src) in candidate_urls.into_iter().take(30) {
         let canon = canonical_wallpaper_url(&url);
         for variant in expand_steam_screenshot_urls(&url) {
             let Ok(resp) = client.get(&variant).send().await else {
@@ -434,23 +807,28 @@ pub async fn discover_official_wallpaper(
                     &canon,
                     &img,
                     false,
+                    src,
                 );
             }
-            if opts.allow_lower_res_fallback && (opts.aspect_ratio.matches(w, h) || w > h) {
+            if opts.allow_lower_res_fallback
+                && w >= MIN_FALLBACK_WIDTH
+                && h >= MIN_FALLBACK_HEIGHT
+                && (opts.aspect_ratio.matches(w, h) || w > h)
+            {
                 let area = (w as u64) * (h as u64);
                 let replace = best_fallback
                     .as_ref()
-                    .map(|(best_area, _, _)| area > *best_area)
+                    .map(|(best_area, _, _, _)| area > *best_area)
                     .unwrap_or(true);
                 if replace {
-                    best_fallback = Some((area, canon.clone(), img));
+                    best_fallback = Some((area, canon.clone(), src, img));
                 }
             }
             break;
         }
     }
 
-    if let Some((_, url, img)) = best_fallback {
+    if let Some((_, url, src, img)) = best_fallback {
         return save_discovered_wallpaper(
             &game.id,
             &dir,
@@ -459,6 +837,7 @@ pub async fn discover_official_wallpaper(
             &url,
             &img,
             true,
+            src,
         );
     }
 

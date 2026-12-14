@@ -212,3 +212,115 @@ pub fn crop_contain_icon(hex: &str) -> svg::Handle {
     );
     svg::Handle::from_memory(xml.into_bytes())
 }
+
+pub fn sliders_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2" fill="#1b1625"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2" fill="#1b1625"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="11" cy="17" r="2" fill="#1b1625"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn monitor_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="13" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn library_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14"/><path d="M4 16h16"/><line x1="9" y1="7" x2="9" y2="13"/><line x1="14" y1="7" x2="14" y2="13"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn clock_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn fullscreen_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 9 4 4 9 4"/><polyline points="20 9 20 4 15 4"/><polyline points="4 15 4 20 9 20"/><polyline points="20 15 20 20 15 20"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn motion_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 5 15 12 5 19 5 5"/><line x1="19" y1="5" x2="19" y2="19"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn palette_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1.2" fill="{hex}"/><circle cx="14.5" cy="9.5" r="1.2" fill="{hex}"/><circle cx="14.5" cy="14.5" r="1.2" fill="{hex}"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn resize_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 4 20 4 20 9"/><polyline points="9 20 4 20 4 15"/><line x1="20" y1="4" x2="13.5" y2="10.5"/><line x1="4" y1="20" x2="10.5" y2="13.5"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn corner_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19V9a4 4 0 0 1 4-4h10"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn spacing_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="5" x2="4" y2="19"/><line x1="20" y1="5" x2="20" y2="19"/><line x1="8" y1="12" x2="16" y2="12"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn refresh_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn key_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="14" r="4"/><path d="M11 11l8.5-8.5"/><path d="M17 5l2.5 2.5"/><path d="M14.5 7.5l2 2"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn globe_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><line x1="3" y1="12" x2="21" y2="12"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn volume_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 3 9 3 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 6a8.5 8.5 0 0 1 0 12"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn moon_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn layers_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 3 8 12 13 21 8 12 3"/><polyline points="3 12.5 12 17.5 21 12.5"/><polyline points="3 17 12 22 21 17"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}

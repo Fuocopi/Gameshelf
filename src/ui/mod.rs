@@ -11,7 +11,7 @@ pub mod topbar;
 
 use crate::i18n;
 use crate::icons;
-use crate::model::{ActiveModal, BackdropMode};
+use crate::model::{ActiveModal, BackdropMode, ClockPosition};
 use crate::state::{DialogAction, DialogKind, GameshelfApp, Message};
 use crate::theme::{self, DefaultThemeBackdrop};
 use iced::widget::{button, canvas, column, container, image, mouse_area, row, stack, svg, text, Space};
@@ -119,8 +119,9 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         layers = layers.push(keyboard::view(app, target));
     }
 
-    // 3d. Always-visible subtle bottom-left Feedback corner pill
+    // 3d. Always-visible subtle bottom-left Feedback corner pill (R3 on controller, F1 on keyboard)
     if !app.intro_visible {
+        let pal = theme::palette(preset);
         let fb_pill = button(
             row![
                 svg(icons::feedback_icon("#d8bcf7")).width(13).height(13),
@@ -128,6 +129,12 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
                     .size(12)
                     .font(theme::font_semibold())
                     .color(Color::from_rgb(0.90, 0.87, 0.95)),
+                prompts::btn_text(
+                    app.controller_brand,
+                    prompts::PromptBtn::R3,
+                    pal.accent_bright,
+                    11.5,
+                ),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -171,6 +178,29 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill);
         layers = layers.push(fb_wrap);
+    }
+
+    // Optional Bottom-Right clock overlay (when positioned at BottomRight on home shelf)
+    if !app.intro_visible
+        && app.config.appearance.show_clock
+        && app.config.appearance.clock_position == ClockPosition::BottomRight
+        && matches!(app.active_modal, ActiveModal::None)
+    {
+        let clk_wrap = column![
+            Space::with_height(Length::Fill),
+            container(topbar::render_clock_widget(&app.config.appearance, lang))
+                .width(Length::Fill)
+                .align_x(Alignment::End)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 26.0,
+                    bottom: 16.0,
+                    left: 0.0,
+                }),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+        layers = layers.push(clk_wrap);
     }
 
     // 4. Unified Contextual Help / Warning Dialog overlay (NO top accent stripe)

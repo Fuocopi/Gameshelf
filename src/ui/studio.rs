@@ -1,803 +1,4683 @@
 use crate::i18n;
+use crate::icons;
 use crate::model::{
-    AccentPreset, AppearanceControl, BackdropMode, FilterMode, HomeStyle, KeyboardTarget, Lang,
-    SettingsSection, SortMode, StudioTab, ThemePreset, WallpaperAspect, WallpaperMinRes,
+    AccentPreset, AppearanceConfig, AppearanceResetScope, BackdropMode, ClockDateMode,
+    ClockPosition, ClockSize, ClockStyle, CoverPreloadDepth, DisplayConfig, FilterMode,
+    KeyboardTarget, Lang, SettingsSection, SortMode, SteamLaunchMode, StudioTab, WallpaperAspect,
+    WallpaperMinRes,
 };
-use crate::state::{GameshelfApp, Message};
-use crate::theme;
+use crate::scanners;
+use crate::state::{GameshelfApp, Message, StudioPane};
+use crate::theme::{self, DefaultThemeBackdrop};
 use crate::ui::prompts::{self, PromptBtn};
+use crate::ui::topbar;
+use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, checkbox, column, container, row, scrollable, slider, text, text_input, Space,
+    button, canvas, column, container, opaque, rich_text, row, scrollable, slider, span, stack,
+    svg, text, text_input, Space,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Padding, Point, Rectangle, Renderer,
+    Shadow, Size, Theme, Vector,
+};
 
-pub fn view(app: &GameshelfApp, tab: StudioTab) -> Element<'_, Message> {
-    let lang = app.config.language;
-    let preset = app.config.appearance.accent;
-    let pal = theme::palette(preset);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StudioItem {
+    // Covers & Cards
+    CoverSize,
+    CornerRadius,
+    CardSpacing,
+    SelectedPopOut,
+    CoverShapeAndTitles,
+    // Theme & Backdrop
+    AccentColor,
+    BackgroundStyle,
+    DisplayAndAnimations,
+    Library3dEnvironment,
+    // Clock & HUD
+    ClockTimeFormat,
+    ClockDateAndStyle,
+    ClockSizeAndPosition,
+    // Shelves & Sort (rearranged: Order #1 first, Single Category/Shelf Settings #2)
+    ManageShelves,
+    SortAndFilter,
+    StartupShelfPlanned,
+    // Game Stores (Library)
+    SteamSetup,
+    OtherPcStores,
+    ScanAndManualExe,
+    RestoreHiddenGames,
+    // Emulators & Scan
+    EmulatorsAndScan,
+    CustomRomFoldersPlanned,
+    AutoScanSchedulePlanned,
+    // Downloads
+    DownloadsTrackerPlanned,
+    // Wallpaper Search
+    WallpaperQuality,
+    WallpaperSources,
+    SteamGridDbKey,
+    MutedReminders,
+    // Audio
+    AudioAndVolume,
+    SoundPacksPlanned,
+    // Language
+    Language,
+    // Controller & In-Game
+    ControllerAndInGame,
+    ControllerOverridesPlanned,
+    AchievementPopupsPlanned,
+    // Performance & Launch
+    PauseWhilePlaying,
+    SteamLaunchBehavior,
+    // Setup & Data
+    SetupAndBackup,
+    LibraryBackupPlanned,
+}
 
-    // Selective live-peek: when editing a visual Appearance control, the modal shell & all other controls
-    // fade completely (0.0) while ONLY the active setting stays at ~15% opacity so you see the shelf unobstructed.
-    let is_selective_peek = tab == StudioTab::Appearance
-        && app.active_appearance_control.is_some()
-        && app.appearance_peek_alpha < 0.995;
-    let shell_alpha = if is_selective_peek {
-        ((app.appearance_peek_alpha - 0.14) / 0.86).clamp(0.0, 1.0)
-    } else {
-        1.0
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BtnVariant {
+    Normal,
+    Primary,
+    Amber,
+    Danger,
+}
+
+const COVERS_ITEMS: [StudioItem; 5] = [
+    StudioItem::CoverSize,
+    StudioItem::CornerRadius,
+    StudioItem::CardSpacing,
+    StudioItem::SelectedPopOut,
+    StudioItem::CoverShapeAndTitles,
+];
+
+const DISPLAY_ITEMS: [StudioItem; 4] = [
+    StudioItem::AccentColor,
+    StudioItem::BackgroundStyle,
+    StudioItem::DisplayAndAnimations,
+    StudioItem::Library3dEnvironment,
+];
+
+const CLOCK_ITEMS: [StudioItem; 3] = [
+    StudioItem::ClockTimeFormat,
+    StudioItem::ClockDateAndStyle,
+    StudioItem::ClockSizeAndPosition,
+];
+
+const SHELVES_ITEMS: [StudioItem; 3] = [
+    StudioItem::ManageShelves,
+    StudioItem::SortAndFilter,
+    StudioItem::StartupShelfPlanned,
+];
+
+const LIBRARY_ITEMS: [StudioItem; 4] = [
+    StudioItem::SteamSetup,
+    StudioItem::OtherPcStores,
+    StudioItem::ScanAndManualExe,
+    StudioItem::RestoreHiddenGames,
+];
+
+const EMULATORS_ITEMS: [StudioItem; 3] = [
+    StudioItem::EmulatorsAndScan,
+    StudioItem::CustomRomFoldersPlanned,
+    StudioItem::AutoScanSchedulePlanned,
+];
+
+const DOWNLOADS_ITEMS: [StudioItem; 1] = [StudioItem::DownloadsTrackerPlanned];
+
+const WALLPAPER_ITEMS: [StudioItem; 4] = [
+    StudioItem::WallpaperQuality,
+    StudioItem::WallpaperSources,
+    StudioItem::SteamGridDbKey,
+    StudioItem::MutedReminders,
+];
+
+const AUDIO_ITEMS: [StudioItem; 2] = [StudioItem::AudioAndVolume, StudioItem::SoundPacksPlanned];
+
+const LANGUAGE_ITEMS: [StudioItem; 1] = [StudioItem::Language];
+
+const CONTROLLER_ITEMS: [StudioItem; 3] = [
+    StudioItem::ControllerAndInGame,
+    StudioItem::ControllerOverridesPlanned,
+    StudioItem::AchievementPopupsPlanned,
+];
+
+const PERFORMANCE_ITEMS: [StudioItem; 2] = [
+    StudioItem::PauseWhilePlaying,
+    StudioItem::SteamLaunchBehavior,
+];
+
+const SETUP_ITEMS: [StudioItem; 2] = [StudioItem::SetupAndBackup, StudioItem::LibraryBackupPlanned];
+
+pub fn section_items(sec: SettingsSection) -> &'static [StudioItem] {
+    match sec {
+        SettingsSection::Covers => &COVERS_ITEMS,
+        SettingsSection::Display => &DISPLAY_ITEMS,
+        SettingsSection::Clock => &CLOCK_ITEMS,
+        SettingsSection::ShelvesSort => &SHELVES_ITEMS,
+        SettingsSection::Library => &LIBRARY_ITEMS,
+        SettingsSection::Emulators => &EMULATORS_ITEMS,
+        SettingsSection::Downloads => &DOWNLOADS_ITEMS,
+        SettingsSection::Wallpapers => &WALLPAPER_ITEMS,
+        SettingsSection::Audio => &AUDIO_ITEMS,
+        SettingsSection::Language => &LANGUAGE_ITEMS,
+        SettingsSection::Controller => &CONTROLLER_ITEMS,
+        SettingsSection::Performance => &PERFORMANCE_ITEMS,
+        SettingsSection::SetupData => &SETUP_ITEMS,
+    }
+}
+
+pub fn section_wip_count(sec: SettingsSection) -> usize {
+    match sec {
+        SettingsSection::Display => 1,
+        SettingsSection::ShelvesSort => 1,
+        SettingsSection::Emulators => 2,
+        SettingsSection::Downloads => 1,
+        SettingsSection::Audio => 1,
+        SettingsSection::Controller => 2,
+        SettingsSection::SetupData => 1,
+        SettingsSection::Covers
+        | SettingsSection::Clock
+        | SettingsSection::Library
+        | SettingsSection::Wallpapers
+        | SettingsSection::Language
+        | SettingsSection::Performance => 0,
+    }
+}
+
+pub fn selected_item(app: &GameshelfApp) -> StudioItem {
+    let list = section_items(app.studio_section);
+    list.get(app.studio_item_idx).copied().unwrap_or(list[0])
+}
+
+/// Returns `(game_id, display_title, is_limit_alert)` for every individually muted reminder.
+pub fn muted_reminder_entries(app: &GameshelfApp) -> Vec<(String, String, bool)> {
+    let title_for = |gid: &str| -> String {
+        app.games
+            .iter()
+            .find(|g| g.id == gid)
+            .map(|g| g.title.clone())
+            .unwrap_or_else(|| gid.to_string())
     };
-    let active_alpha = if is_selective_peek {
-        app.appearance_peek_alpha.clamp(0.15, 1.0)
-    } else {
-        1.0
-    };
+    let mut out = Vec::new();
+    for gid in &app.config.ui.muted_wp_limit_games {
+        out.push((gid.clone(), title_for(gid), true));
+    }
+    for gid in &app.config.ui.muted_wp_help_games {
+        out.push((gid.clone(), title_for(gid), false));
+    }
+    out
+}
 
-    let title_str = match tab {
-        StudioTab::Appearance => i18n::t(lang, "Appearance", "Aspetto"),
-        StudioTab::SortFilter => i18n::t(lang, "Sort & filter", "Ordina e filtra"),
-        StudioTab::Settings => i18n::t(lang, "Settings", "Impostazioni"),
-    };
+pub fn is_planned_item(item: StudioItem) -> bool {
+    matches!(
+        item,
+        StudioItem::Library3dEnvironment
+            | StudioItem::StartupShelfPlanned
+            | StudioItem::CustomRomFoldersPlanned
+            | StudioItem::AutoScanSchedulePlanned
+            | StudioItem::DownloadsTrackerPlanned
+            | StudioItem::SoundPacksPlanned
+            | StudioItem::ControllerOverridesPlanned
+            | StudioItem::AchievementPopupsPlanned
+            | StudioItem::LibraryBackupPlanned
+    )
+}
 
-    let header = container(
-        row![
-            column![
-                text(format!("GAMESHELF STUDIO  ·  {}", title_str.to_ascii_uppercase()))
-                    .size(11.5)
-                    .font(theme::font_bold())
-                    .color(Color::from_rgba(
-                        pal.accent_bright.r,
-                        pal.accent_bright.g,
-                        pal.accent_bright.b,
-                        0.90 * shell_alpha,
-                    )),
-                text(title_str)
-                    .size(24)
-                    .font(theme::font_bold())
-                    .color(Color::from_rgba(theme::TEXT_PRIMARY.r, theme::TEXT_PRIMARY.g, theme::TEXT_PRIMARY.b, shell_alpha)),
-            ]
-            .spacing(2),
-            Space::with_width(Length::Fill),
-            if tab == StudioTab::Appearance {
-                text(i18n::t(
-                    lang,
-                    "Editing hides modal so you can preview live",
-                    "Le modifiche nascondono il menu per l'anteprima dal vivo",
-                ))
-                .size(13)
-                .color(Color::from_rgba(theme::TEXT_MUTED.r, theme::TEXT_MUTED.g, theme::TEXT_MUTED.b, shell_alpha))
+pub fn stage_control_count(app: &GameshelfApp, item: StudioItem) -> usize {
+    match item {
+        StudioItem::Library3dEnvironment
+        | StudioItem::StartupShelfPlanned
+        | StudioItem::EmulatorsAndScan
+        | StudioItem::CustomRomFoldersPlanned
+        | StudioItem::AutoScanSchedulePlanned
+        | StudioItem::RestoreHiddenGames
+        | StudioItem::DownloadsTrackerPlanned
+        | StudioItem::SteamGridDbKey
+        | StudioItem::Language
+        | StudioItem::SoundPacksPlanned
+        | StudioItem::ControllerAndInGame
+        | StudioItem::ControllerOverridesPlanned
+        | StudioItem::AchievementPopupsPlanned
+        | StudioItem::LibraryBackupPlanned => 1,
+        StudioItem::CoverSize
+        | StudioItem::CornerRadius
+        | StudioItem::CardSpacing
+        | StudioItem::SelectedPopOut
+        | StudioItem::AccentColor
+        | StudioItem::BackgroundStyle
+        | StudioItem::AudioAndVolume
+        | StudioItem::SteamLaunchBehavior
+        | StudioItem::SetupAndBackup => 2,
+        StudioItem::CoverShapeAndTitles
+        | StudioItem::DisplayAndAnimations
+        | StudioItem::ClockDateAndStyle
+        | StudioItem::ClockSizeAndPosition
+        | StudioItem::WallpaperQuality => 3,
+        StudioItem::SortAndFilter => {
+            let all = scanners::build_all_candidate_shelves(&app.games, &app.config, &app.history);
+            let target_id = all
+                .iter()
+                .find(|s| s.id == app.sort_target_shelf_id)
+                .or_else(|| all.first())
+                .map(|s| s.id.as_str())
+                .unwrap_or("home");
+            if target_id == "uncategorized" {
+                5
+            } else if target_id.starts_with("cat:") {
+                6
             } else {
-                text("").size(12)
-            },
-        ]
-        .align_y(Alignment::Center),
-    )
-    .padding([18, 28])
-    .style(move |_| container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.15, 0.13, 0.18, 0.92 * shell_alpha))),
-        border: Border {
-            radius: iced::border::Radius {
-                top_left: 22.0,
-                top_right: 22.0,
-                bottom_right: 0.0,
-                bottom_left: 0.0,
-            },
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
-        ..Default::default()
-    });
-
-    let left_nav = container(
-        column![
-            nav_item_alpha(
-                i18n::t(lang, "Appearance", "Aspetto"),
-                tab == StudioTab::Appearance,
-                preset,
-                shell_alpha,
-                Message::SwitchStudioTab(StudioTab::Appearance),
-            ),
-            nav_item_alpha(
-                i18n::t(lang, "Sort & filter", "Ordina e filtra"),
-                tab == StudioTab::SortFilter,
-                preset,
-                shell_alpha,
-                Message::SwitchStudioTab(StudioTab::SortFilter),
-            ),
-            nav_item_alpha(
-                i18n::t(lang, "Settings", "Impostazioni"),
-                tab == StudioTab::Settings,
-                preset,
-                shell_alpha,
-                Message::SwitchStudioTab(StudioTab::Settings),
-            ),
-        ]
-        .spacing(8),
-    )
-    .width(((app.window_size.width * 0.86).min(1360.0).max(320.0) * 0.22).clamp(170.0, 245.0))
-    .height(Length::Fill)
-    .padding(18)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.105, 0.090, 0.129, 0.92 * shell_alpha))),
-        ..Default::default()
-    });
-
-    let right_body: Element<'_, Message> = match tab {
-        StudioTab::Appearance => view_appearance_controls(app, shell_alpha, active_alpha),
-        StudioTab::SortFilter => view_sort_filter(app),
-        StudioTab::Settings => view_settings(app),
-    };
-
-    let right_pane = container(
-        scrollable(container(right_body).padding([22, 28]).width(Length::Fill))
-            .height(Length::Fill)
-            .style(move |_, _| {
-                if shell_alpha < 0.05 {
-                    theme::invisible_scrollable_style()
-                } else {
-                    theme::slim_scrollable_style(preset)
-                }
-            }),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    let footer = container(
-        row![
-            prompts::footer_bar(
-                vec![
-                    prompts::tab_pair_alpha(
-                        app.controller_brand,
-                        i18n::t(lang, "Switch section", "Cambia sezione"),
-                        pal.accent_bright,
-                        12.0,
-                        shell_alpha,
-                    ),
-                    prompts::pair_alpha(
-                        app.controller_brand,
-                        PromptBtn::Back,
-                        i18n::t(lang, "Back", "Indietro"),
-                        pal.accent_bright,
-                        12.0,
-                        shell_alpha,
-                    ),
-                ],
-                shell_alpha,
-            ),
-            Space::with_width(Length::Fill),
-            button(
-                text(i18n::t(lang, "Save", "Salva"))
-                    .size(14)
-                    .font(theme::font_semibold())
-                    .color(Color::from_rgba(theme::TEXT_PRIMARY.r, theme::TEXT_PRIMARY.g, theme::TEXT_PRIMARY.b, shell_alpha)),
-            )
-            .padding([9, 24])
-            .style(move |_, _| alpha_card_btn(true, preset, shell_alpha))
-            .on_press(Message::SaveConfigNow),
-        ]
-        .align_y(Alignment::Center),
-    )
-    .padding([14, 28])
-    .style(move |_| container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.125, 0.108, 0.149, 0.92 * shell_alpha))),
-        border: Border {
-            radius: iced::border::Radius {
-                top_left: 0.0,
-                top_right: 0.0,
-                bottom_right: 22.0,
-                bottom_left: 22.0,
-            },
-            width: if shell_alpha > 0.02 { 1.0 } else { 0.0 },
-            color: Color::from_rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.18 * shell_alpha),
-        },
-        ..Default::default()
-    });
-
-    let studio_w = (app.window_size.width * 0.86).min(1360.0).max(320.0);
-    let studio_h = (app.window_size.height * 0.86).min(940.0).max(320.0);
-    let panel = container(
-        column![
-            header,
-            row![left_nav, right_pane].height(Length::Fill),
-            footer,
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .width(studio_w)
-    .height(studio_h)
-    .clip(true)
-    .style(move |_| theme::modal_shell_style_peek(preset, shell_alpha));
-
-    crate::ui::modal_backdrop(
-        panel.into(),
-        Color::from_rgba(0.04, 0.03, 0.06, 0.68 * shell_alpha),
-        Message::CloseModal,
-    )
-}
-
-fn alpha_card_btn(selected: bool, preset: AccentPreset, alpha: f32) -> iced::widget::button::Style {
-    let mut st = theme::card_button_style(selected, false, preset);
-    let a = alpha.clamp(0.0, 1.0);
-    if let Some(Background::Color(ref mut c)) = st.background {
-        c.a *= a;
-    }
-    st.text_color.a *= a;
-    st.border.color.a *= a;
-    if a < 0.02 {
-        st.border.width = 0.0;
-    }
-    st
-}
-
-fn alpha_slider_style(preset: AccentPreset, alpha: f32) -> iced::widget::slider::Style {
-    let mut st = theme::purple_slider_style(preset, false);
-    let a = alpha.clamp(0.0, 1.0);
-    if let Background::Color(ref mut c) = st.rail.backgrounds.0 {
-        c.a *= a;
-    }
-    if let Background::Color(ref mut c) = st.rail.backgrounds.1 {
-        c.a *= a;
-    }
-    if let Background::Color(ref mut c) = st.handle.background {
-        c.a *= a;
-    }
-    st.handle.border_color.a *= a;
-    st
-}
-
-fn nav_item_alpha<'a>(
-    label: &'a str,
-    active: bool,
-    preset: AccentPreset,
-    alpha: f32,
-    msg: Message,
-) -> Element<'a, Message> {
-    button(
-        text(label)
-            .size(14.5)
-            .color(Color::from_rgba(theme::TEXT_PRIMARY.r, theme::TEXT_PRIMARY.g, theme::TEXT_PRIMARY.b, alpha)),
-    )
-    .width(Length::Fill)
-    .padding([11, 16])
-    .style(move |_, _| alpha_card_btn(active, preset, alpha))
-    .on_press(msg)
-    .into()
-}
-
-fn group_card<'a>(title: &'a str, body: Element<'a, Message>) -> Element<'a, Message> {
-    container(
-        column![
-            text(title).size(14).color(theme::TEXT_PRIMARY),
-            body,
-        ]
-        .spacing(12)
-        .width(Length::Fill),
-    )
-    .padding(16)
-    .width(Length::Fill)
-    .style(|_| theme::subtle_card_style())
-    .into()
-}
-
-fn peek_group_card<'a>(
-    title: &'a str,
-    card_alpha: f32,
-    body: Element<'a, Message>,
-) -> Element<'a, Message> {
-    container(
-        column![
-            text(title)
-                .size(13.5)
-                .color(Color::from_rgba(theme::TEXT_PRIMARY.r, theme::TEXT_PRIMARY.g, theme::TEXT_PRIMARY.b, card_alpha)),
-            body,
-        ]
-        .spacing(10)
-        .width(Length::Fill),
-    )
-    .padding(14)
-    .width(Length::Fill)
-    .style(move |_| theme::appearance_card_style(card_alpha))
-    .into()
-}
-
-fn slider_row_alpha<'a>(
-    label: &'a str,
-    val_label: String,
-    val: u16,
-    range: std::ops::RangeInclusive<u16>,
-    preset: AccentPreset,
-    ctrl_alpha: f32,
-    on_change: impl Fn(u16) -> Message + 'a,
-) -> Element<'a, Message> {
-    let a = ctrl_alpha.clamp(0.0, 1.0);
-    column![
-        row![
-            text(label)
-                .size(13)
-                .color(Color::from_rgba(theme::TEXT_MUTED.r, theme::TEXT_MUTED.g, theme::TEXT_MUTED.b, a)),
-            Space::with_width(Length::Fill),
-            text(val_label)
-                .size(13)
-                .color(Color::from_rgba(theme::TEXT_PRIMARY.r, theme::TEXT_PRIMARY.g, theme::TEXT_PRIMARY.b, a)),
-        ],
-        slider(range, val, on_change).style(move |_, _| alpha_slider_style(preset, a)),
-    ]
-    .spacing(6)
-    .width(Length::Fill)
-    .into()
-}
-
-fn view_appearance_controls(
-    app: &GameshelfApp,
-    shell_alpha: f32,
-    active_alpha: f32,
-) -> Element<'_, Message> {
-    let lang = app.config.language;
-    let preset = app.config.appearance.accent;
-    let ap = &app.config.appearance;
-    let ctrl_alpha = |ctrl: AppearanceControl| -> f32 {
-        if app.active_appearance_control == Some(ctrl) {
-            active_alpha
-        } else {
-            shell_alpha
+                4
+            }
         }
-    };
+        StudioItem::ClockTimeFormat | StudioItem::SteamSetup | StudioItem::ScanAndManualExe => 4,
+        StudioItem::OtherPcStores | StudioItem::WallpaperSources | StudioItem::PauseWhilePlaying => 5,
+        StudioItem::ManageShelves => {
+            2 + scanners::build_all_candidate_shelves(&app.games, &app.config, &app.history).len()
+        }
+        StudioItem::MutedReminders => 1 + muted_reminder_entries(app).len(),
+    }
+}
 
-    let covers_group = peek_group_card(
-        i18n::t(lang, "Covers", "Copertine"),
-        shell_alpha,
-        column![
-            row![
-                slider_row_alpha(
-                    i18n::t(lang, "Size", "Dimensione"),
-                    format!("{}%", ap.cover_size),
-                    ap.cover_size,
-                    75..=135,
-                    preset,
-                    ctrl_alpha(AppearanceControl::CoverSize),
-                    Message::SetCoverSize,
-                ),
-                slider_row_alpha(
-                    i18n::t(lang, "Corner radius", "Arrotondamento"),
-                    format!("{}px", ap.radius),
-                    ap.radius,
-                    4..=30,
-                    preset,
-                    ctrl_alpha(AppearanceControl::Radius),
-                    Message::SetRadius,
-                ),
-            ]
-            .spacing(14),
-            row![
-                slider_row_alpha(
-                    i18n::t(lang, "Aspect width", "Larghezza / altezza"),
-                    format!("{}%", ap.aspect),
-                    ap.aspect,
-                    65..=100,
-                    preset,
-                    ctrl_alpha(AppearanceControl::Aspect),
-                    Message::SetAspect,
-                ),
-                slider_row_alpha(
-                    i18n::t(lang, "Spacing", "Spaziatura"),
-                    format!("{}px", ap.spacing),
-                    ap.spacing,
-                    12..=64,
-                    preset,
-                    ctrl_alpha(AppearanceControl::Spacing),
-                    Message::SetSpacing,
-                ),
-            ]
-            .spacing(14),
-            row![
-                slider_row_alpha(
-                    i18n::t(lang, "Focus zoom", "Dimensione alla selezione"),
-                    format!("{}%", ap.focus_scale),
-                    ap.focus_scale,
-                    105..=140,
-                    preset,
-                    ctrl_alpha(AppearanceControl::FocusScale),
-                    Message::SetFocusScale,
-                ),
-                slider_row_alpha(
-                    i18n::t(lang, "Title size", "Dimensione titolo"),
-                    format!("{}%", ap.title_scale),
-                    ap.title_scale,
-                    80..=130,
-                    preset,
-                    ctrl_alpha(AppearanceControl::TitleScale),
-                    Message::SetTitleScale,
-                ),
-            ]
-            .spacing(14),
-        ]
-        .spacing(10)
-        .into(),
-    );
+pub fn is_quick_toggle_item(item: StudioItem) -> bool {
+    matches!(
+        item,
+        StudioItem::EmulatorsAndScan | StudioItem::ControllerAndInGame
+    )
+}
 
-    let acc_a = ctrl_alpha(AppearanceControl::Accent);
-    let mut accent_btns = row![].spacing(6);
-    for a in [
+pub fn prev_next_min_res(cur: WallpaperMinRes, forward: bool) -> WallpaperMinRes {
+    let all = [
+        WallpaperMinRes::Any,
+        WallpaperMinRes::Hd720,
+        WallpaperMinRes::Fhd1080,
+        WallpaperMinRes::Qhd1440,
+        WallpaperMinRes::Uhd4k,
+    ];
+    let idx = all.iter().position(|&r| r == cur).unwrap_or(2);
+    if forward {
+        all[(idx + 1) % all.len()]
+    } else {
+        all[(idx + all.len() - 1) % all.len()]
+    }
+}
+
+pub fn prev_next_wp_aspect(cur: WallpaperAspect, forward: bool) -> WallpaperAspect {
+    let all = [
+        WallpaperAspect::Ratio16x9,
+        WallpaperAspect::Ratio16x10,
+        WallpaperAspect::Ratio21x9,
+        WallpaperAspect::AnyLandscape,
+        WallpaperAspect::Any,
+    ];
+    let idx = all.iter().position(|&a| a == cur).unwrap_or(0);
+    if forward {
+        all[(idx + 1) % all.len()]
+    } else {
+        all[(idx + all.len() - 1) % all.len()]
+    }
+}
+
+pub fn prev_next_accent(cur: AccentPreset, forward: bool) -> AccentPreset {
+    let all = [
         AccentPreset::Lavender,
         AccentPreset::Violet,
         AccentPreset::Rose,
         AccentPreset::Mint,
-    ] {
-        accent_btns = accent_btns.push(
-            button(
-                text(i18n::accent_label(lang, a))
-                    .size(12)
-                    .color(Color::from_rgba(theme::TEXT_PRIMARY.r, theme::TEXT_PRIMARY.g, theme::TEXT_PRIMARY.b, acc_a)),
-            )
-            .padding([7, 10])
-            .style(move |_, _| alpha_card_btn(ap.accent == a, preset, acc_a))
-            .on_press(Message::SetAccent(a)),
-        );
+    ];
+    let idx = all.iter().position(|&a| a == cur).unwrap_or(0);
+    if forward {
+        all[(idx + 1) % all.len()]
+    } else {
+        all[(idx + all.len() - 1) % all.len()]
     }
-
-    let bg_a = ctrl_alpha(AppearanceControl::BackdropMode);
-    let mut bg_btns = row![].spacing(6);
-    for b in [BackdropMode::Game, BackdropMode::Dark, BackdropMode::Pure] {
-        bg_btns = bg_btns.push(
-            button(
-                text(i18n::backdrop_label(lang, b))
-                    .size(12)
-                    .color(Color::from_rgba(theme::TEXT_PRIMARY.r, theme::TEXT_PRIMARY.g, theme::TEXT_PRIMARY.b, bg_a)),
-            )
-            .padding([7, 10])
-            .style(move |_, _| alpha_card_btn(ap.backdrop_mode == b, preset, bg_a))
-            .on_press(Message::SetBackdropMode(b)),
-        );
-    }
-
-    let mut home_btns = row![].spacing(6);
-    for h in [
-        HomeStyle::Carousel,
-        HomeStyle::ContinueHero,
-        HomeStyle::QuickPills,
-    ] {
-        let msg = if h == HomeStyle::Carousel {
-            Message::SetHomeStyle(h)
-        } else {
-            Message::ShowTodoNotice(
-                i18n::t(
-                    lang,
-                    "Alternate Home Resume Playing layouts are pending mockup selection and will be implemented next.",
-                    "I layout alternativi di Continua a giocare per Home saranno implementati dopo la scelta del mockup.",
-                )
-                .to_string(),
-            )
-        };
-        home_btns = home_btns.push(
-            button(
-                text(i18n::home_style_label(lang, h))
-                    .size(12)
-                    .color(Color::from_rgba(theme::TEXT_PRIMARY.r, theme::TEXT_PRIMARY.g, theme::TEXT_PRIMARY.b, shell_alpha)),
-            )
-            .padding([7, 10])
-            .style(move |_, _| alpha_card_btn(ap.home_style == h, preset, shell_alpha))
-            .on_press(msg),
-        );
-    }
-
-    let theme_group = peek_group_card(
-        i18n::t(lang, "Theme & Backdrop", "Tema e sfondo"),
-        shell_alpha,
-        column![
-            text(i18n::t(lang, "Accent color", "Colore di risalto"))
-                .size(12)
-                .color(Color::from_rgba(theme::TEXT_MUTED.r, theme::TEXT_MUTED.g, theme::TEXT_MUTED.b, acc_a)),
-            accent_btns,
-            text(i18n::t(lang, "Background scene", "Scena di sfondo"))
-                .size(12)
-                .color(Color::from_rgba(theme::TEXT_MUTED.r, theme::TEXT_MUTED.g, theme::TEXT_MUTED.b, bg_a)),
-            bg_btns,
-            text(i18n::t(lang, "Home layout (alternate styles not implemented yet)", "Stile Home (stili alternativi non ancora implementati)"))
-                .size(12)
-                .color(Color::from_rgba(theme::TEXT_MUTED.r, theme::TEXT_MUTED.g, theme::TEXT_MUTED.b, shell_alpha)),
-            home_btns,
-        ]
-        .spacing(8)
-        .into(),
-    );
-
-    let motion_group = peek_group_card(
-        i18n::t(lang, "Behavior & Clock", "Comportamento e orologio"),
-        shell_alpha,
-        column![
-            checkbox(
-                i18n::t(lang, "Reduce motion", "Riduci animazioni"),
-                ap.reduced_motion,
-            )
-            .on_toggle(Message::ToggleReducedMotion),
-            row![
-                checkbox(
-                    i18n::t(lang, "Show clock", "Mostra orologio"),
-                    ap.show_clock,
-                )
-                .on_toggle(Message::ToggleShowClock),
-                checkbox(
-                    i18n::t(lang, "24h", "24h"),
-                    ap.clock24,
-                )
-                .on_toggle(Message::ToggleClock24),
-            ]
-            .spacing(20),
-            button(
-                text(i18n::t(lang, "Reset defaults", "Ripristina predefiniti"))
-                    .size(12)
-                    .color(Color::from_rgba(theme::TEXT_PRIMARY.r, theme::TEXT_PRIMARY.g, theme::TEXT_PRIMARY.b, shell_alpha)),
-            )
-            .padding([7, 12])
-            .style(move |_, _| alpha_card_btn(false, preset, shell_alpha))
-            .on_press(Message::RequestResetAppearance),
-        ]
-        .spacing(8)
-        .into(),
-    );
-
-    column![covers_group, theme_group, motion_group]
-        .spacing(12)
-        .into()
 }
 
-fn view_sort_filter(app: &GameshelfApp) -> Element<'_, Message> {
-    let lang = app.config.language;
-    let preset = app.config.appearance.accent;
-
-    let mut shelf_pills = row![].spacing(8);
-    for sh in app.shelves.iter().filter(|s| !s.is_new_games) {
-        let label = match lang {
-            Lang::En => sh.name_en.as_str(),
-            Lang::It => sh.name_it.as_str(),
-        };
-        let active = app.sort_target_shelf_id == sh.id;
-        shelf_pills = shelf_pills.push(
-            button(text(label).size(13))
-                .padding([8, 15])
-                .style(move |_, _| theme::card_button_style(active, false, preset))
-                .on_press(Message::SetSortTargetShelf(sh.id.clone())),
-        );
+pub fn prev_next_backdrop(cur: BackdropMode, forward: bool) -> BackdropMode {
+    let all = [BackdropMode::Game, BackdropMode::Dark, BackdropMode::Pure];
+    let idx = all.iter().position(|&b| b == cur).unwrap_or(0);
+    if forward {
+        all[(idx + 1) % all.len()]
+    } else {
+        all[(idx + all.len() - 1) % all.len()]
     }
+}
 
-    let current_sort = app
-        .config
-        .ui
-        .sorts
-        .get(&app.sort_target_shelf_id)
-        .copied()
-        .unwrap_or(if app.sort_target_shelf_id == "home" {
-            SortMode::Recent
-        } else {
-            SortMode::Title
-        });
-    let current_filter = app
-        .config
-        .ui
-        .filters
-        .get(&app.sort_target_shelf_id)
-        .copied()
-        .unwrap_or(FilterMode::All);
-
-    let mut sort_btns = row![].spacing(8);
-    for s in [
+pub fn prev_next_sort(cur: SortMode, forward: bool) -> SortMode {
+    let all = [
         SortMode::Recent,
         SortMode::Title,
         SortMode::Playtime,
         SortMode::Release,
         SortMode::Custom,
-    ] {
-        sort_btns = sort_btns.push(
-            button(text(i18n::sort_label(lang, s)).size(12.5))
-                .padding([8, 13])
-                .style(move |_, _| theme::card_button_style(current_sort == s, false, preset))
-                .on_press(Message::SetShelfSort(s)),
-        );
+    ];
+    let idx = all.iter().position(|&s| s == cur).unwrap_or(0);
+    if forward {
+        all[(idx + 1) % all.len()]
+    } else {
+        all[(idx + all.len() - 1) % all.len()]
     }
+}
 
-    let mut filter_btns = row![].spacing(8);
-    for f in [
+pub fn prev_next_filter(cur: FilterMode, forward: bool) -> FilterMode {
+    let all = [
         FilterMode::All,
         FilterMode::Favorites,
         FilterMode::Played,
         FilterMode::Unplayed,
-    ] {
-        filter_btns = filter_btns.push(
-            button(text(i18n::filter_label(lang, f)).size(12.5))
-                .padding([8, 13])
-                .style(move |_, _| theme::card_button_style(current_filter == f, false, preset))
-                .on_press(Message::SetShelfFilter(f)),
-        );
+    ];
+    let idx = all.iter().position(|&f| f == cur).unwrap_or(0);
+    if forward {
+        all[(idx + 1) % all.len()]
+    } else {
+        all[(idx + all.len() - 1) % all.len()]
     }
+}
 
-    let mut cats_jump_row = row![].spacing(8);
-    if !app.config.ui.categories.is_empty() {
-        for cat in &app.config.ui.categories {
-            cats_jump_row = cats_jump_row.push(
-                button(text(format!("{} ({})", cat.name, cat.game_ids.len())).size(12.5))
-                    .padding([8, 13])
-                    .style(move |_, _| theme::card_button_style(cat.pinned, false, preset))
-                    .on_press(Message::OpenCategoryShelf(cat.id.clone())),
+pub fn prev_next_clock_date(cur: ClockDateMode, forward: bool) -> ClockDateMode {
+    let all = [ClockDateMode::Off, ClockDateMode::Short, ClockDateMode::Weekday];
+    let idx = all.iter().position(|&d| d == cur).unwrap_or(0);
+    if forward {
+        all[(idx + 1) % all.len()]
+    } else {
+        all[(idx + all.len() - 1) % all.len()]
+    }
+}
+
+pub fn prev_next_clock_size(cur: ClockSize, forward: bool) -> ClockSize {
+    let all = [ClockSize::Small, ClockSize::Medium, ClockSize::Large];
+    let idx = all.iter().position(|&s| s == cur).unwrap_or(1);
+    if forward {
+        all[(idx + 1) % all.len()]
+    } else {
+        all[(idx + all.len() - 1) % all.len()]
+    }
+}
+
+pub fn prev_next_clock_pos(cur: ClockPosition, forward: bool) -> ClockPosition {
+    let all = [
+        ClockPosition::TopRight,
+        ClockPosition::TopLeft,
+        ClockPosition::BottomRight,
+    ];
+    let idx = all.iter().position(|&p| p == cur).unwrap_or(0);
+    if forward {
+        all[(idx + 1) % all.len()]
+    } else {
+        all[(idx + all.len() - 1) % all.len()]
+    }
+}
+
+pub fn prev_next_clock_style(cur: ClockStyle) -> ClockStyle {
+    match cur {
+        ClockStyle::Pill => ClockStyle::Plain,
+        ClockStyle::Plain => ClockStyle::Pill,
+    }
+}
+
+fn section_label(sec: SettingsSection, lang: Lang) -> &'static str {
+    match sec {
+        SettingsSection::Covers => i18n::t(lang, "Covers & Cards", "Copertine e Schede"),
+        SettingsSection::Display => i18n::t(lang, "Theme & Backdrop", "Tema e Sfondo"),
+        SettingsSection::Clock => i18n::t(lang, "Clock & HUD", "Orologio"),
+        SettingsSection::ShelvesSort => i18n::t(lang, "Shelves & Sort", "Scaffali e Ordine"),
+        SettingsSection::Library => i18n::t(lang, "Game Stores", "Store e Libreria"),
+        SettingsSection::Emulators => i18n::t(lang, "Emulators & Scan", "Emulatori e Scansione"),
+        SettingsSection::Downloads => i18n::t(lang, "Downloads", "Download"),
+        SettingsSection::Wallpapers => i18n::t(lang, "Wallpaper Search", "Ricerca Sfondi"),
+        SettingsSection::Audio => i18n::t(lang, "Audio", "Audio"),
+        SettingsSection::Language => i18n::t(lang, "Language", "Lingua"),
+        SettingsSection::Controller => i18n::t(lang, "Controller & In-Game", "Controller e In-Gioco"),
+        SettingsSection::Performance => i18n::t(lang, "Performance & Launch", "Prestazioni e Avvio"),
+        SettingsSection::SetupData => i18n::t(lang, "Setup & Data", "Configurazione e Dati"),
+    }
+}
+
+fn section_icon(sec: SettingsSection, hex: &str) -> svg::Handle {
+    match sec {
+        SettingsSection::Covers => icons::cover_frame_icon(),
+        SettingsSection::Display => icons::palette_icon(hex),
+        SettingsSection::Clock => icons::clock_icon(hex),
+        SettingsSection::ShelvesSort => icons::category_icon(),
+        SettingsSection::Library => icons::library_icon(hex),
+        SettingsSection::Emulators => icons::layers_icon(hex),
+        SettingsSection::Downloads => icons::download_icon(),
+        SettingsSection::Wallpapers => icons::wallpaper_icon(),
+        SettingsSection::Audio => icons::volume_icon(hex),
+        SettingsSection::Language => icons::globe_icon(hex),
+        SettingsSection::Controller => icons::gamepad_icon(),
+        SettingsSection::Performance => icons::moon_icon(hex),
+        SettingsSection::SetupData => icons::folder_icon(),
+    }
+}
+
+fn item_title(item: StudioItem, lang: Lang) -> &'static str {
+    match item {
+        StudioItem::CoverSize => i18n::t(lang, "Cover Size", "Dimensione copertine"),
+        StudioItem::CornerRadius => i18n::t(lang, "Corner Roundness", "Angoli delle schede"),
+        StudioItem::CardSpacing => i18n::t(lang, "Space Between Covers", "Spazio tra le schede"),
+        StudioItem::SelectedPopOut => i18n::t(lang, "Selected Cover Pop-Out", "Ingrandimento al centro"),
+        StudioItem::CoverShapeAndTitles => {
+            i18n::t(lang, "Card Shape & Title Size", "Proporzioni e Titoli")
+        }
+        StudioItem::AccentColor => i18n::t(lang, "Highlight Color", "Colore d'accento"),
+        StudioItem::BackgroundStyle => i18n::t(lang, "Shelf Background", "Sfondo dello scaffale"),
+        StudioItem::DisplayAndAnimations => {
+            i18n::t(lang, "Fullscreen & Animations", "Schermo e Animazioni")
+        }
+        StudioItem::Library3dEnvironment => {
+            i18n::t(lang, "3D Library Room", "Stanza Libreria 3D")
+        }
+        StudioItem::ClockTimeFormat => i18n::t(lang, "Show & Time Format", "Visibilità e Ora"),
+        StudioItem::ClockDateAndStyle => i18n::t(lang, "Date & Style", "Data e Stile"),
+        StudioItem::ClockSizeAndPosition => {
+            i18n::t(lang, "Size & Screen Corner", "Grandezza e Posizione")
+        }
+        StudioItem::SortAndFilter => {
+            i18n::t(lang, "Single Category Settings", "Opzioni Singola Categoria")
+        }
+        StudioItem::ManageShelves => {
+            i18n::t(lang, "Shelf & Category Order", "Ordine Scaffali e Categorie")
+        }
+        StudioItem::StartupShelfPlanned => {
+            i18n::t(lang, "Default Startup Shelf", "Scaffale all'avvio")
+        }
+        StudioItem::SteamSetup => i18n::t(lang, "Steam & Web API Key", "Steam e Chiave Web API"),
+        StudioItem::OtherPcStores => {
+            i18n::t(lang, "Other PC Stores (Local)", "Altri Store PC (Locali)")
+        }
+        StudioItem::ScanAndManualExe => {
+            i18n::t(lang, "Scan Now & Manual .exe", "Scansione e .exe Manuali")
+        }
+        StudioItem::RestoreHiddenGames => {
+            i18n::t(lang, "Restore Hidden Games", "Ripristina giochi nascosti")
+        }
+        StudioItem::EmulatorsAndScan => i18n::t(lang, "Auto-Detect Emulators", "Rileva Emulatori"),
+        StudioItem::CustomRomFoldersPlanned => {
+            i18n::t(lang, "Custom ROM Folders", "Cartelle ROM Personalizzate")
+        }
+        StudioItem::AutoScanSchedulePlanned => {
+            i18n::t(lang, "Auto-Scan Schedule", "Scansione Automatica")
+        }
+        StudioItem::DownloadsTrackerPlanned => {
+            i18n::t(lang, "Live Download Progress", "Download in Tempo Reale")
+        }
+        StudioItem::WallpaperQuality => {
+            i18n::t(lang, "Resolution & Aspect Fit", "Risoluzione e Formato")
+        }
+        StudioItem::WallpaperSources => i18n::t(lang, "Search Sources", "Fonti di Ricerca"),
+        StudioItem::SteamGridDbKey => i18n::t(lang, "SteamGridDB API Key", "Chiave SteamGridDB"),
+        StudioItem::MutedReminders => {
+            i18n::t(lang, "Muted Game Alerts", "Avvisi Disattivati")
+        }
+        StudioItem::AudioAndVolume => i18n::t(lang, "Sounds & Volume", "Suoni e Volume"),
+        StudioItem::SoundPacksPlanned => i18n::t(lang, "UI Sound Packs", "Pacchetti Sonori"),
+        StudioItem::Language => i18n::t(lang, "Interface Language", "Lingua dell'App"),
+        StudioItem::ControllerAndInGame => {
+            i18n::t(lang, "Force-Close Shortcut (L3+R3)", "Chiusura Rapida (L3+R3)")
+        }
+        StudioItem::ControllerOverridesPlanned => {
+            i18n::t(lang, "Prompts, Deadzone & Rumble", "Tasti, Zona Morta e Vibrazione")
+        }
+        StudioItem::AchievementPopupsPlanned => {
+            i18n::t(lang, "In-Game Achievement Pop-Ups", "Notifiche Obiettivi in Gioco")
+        }
+        StudioItem::PauseWhilePlaying => {
+            i18n::t(lang, "Speed & Memory Tuning", "Prestazioni e Memoria")
+        }
+        StudioItem::SteamLaunchBehavior => {
+            i18n::t(lang, "Steam Launch Mode", "Modalità Avvio Steam")
+        }
+        StudioItem::SetupAndBackup => {
+            i18n::t(lang, "Setup Wizard & Data Folder", "Configurazione e Cartella Dati")
+        }
+        StudioItem::LibraryBackupPlanned => {
+            i18n::t(lang, "Backup & Export Library", "Backup ed Esportazione")
+        }
+    }
+}
+
+fn item_value(app: &GameshelfApp, item: StudioItem) -> String {
+    let lang = app.config.language;
+    let ap = &app.config.appearance;
+    let wp = &app.config.wallpaper_search;
+    let on_off = |b: bool| {
+        if b {
+            i18n::t(lang, "On", "Attivo").to_string()
+        } else {
+            i18n::t(lang, "Off", "Disattivo").to_string()
+        }
+    };
+    let tbd = || i18n::t(lang, "WIP", "Presto").to_string();
+
+    match item {
+        StudioItem::CoverSize => format!("{}%", ap.cover_size),
+        StudioItem::CornerRadius => format!("{} px", ap.radius),
+        StudioItem::CardSpacing => format!("{} px", ap.spacing),
+        StudioItem::SelectedPopOut => format!("{}%", ap.focus_scale),
+        StudioItem::CoverShapeAndTitles => format!("{}% / {}%", ap.aspect, ap.title_scale),
+        StudioItem::AccentColor => i18n::accent_label(lang, ap.accent).to_string(),
+        StudioItem::BackgroundStyle => i18n::backdrop_label(lang, ap.backdrop_mode).to_string(),
+        StudioItem::DisplayAndAnimations => on_off(app.config.display.start_fullscreen),
+        StudioItem::Library3dEnvironment => tbd(),
+        StudioItem::ClockTimeFormat => {
+            if !ap.show_clock {
+                i18n::t(lang, "Off", "Spento").to_string()
+            } else if ap.clock24 {
+                "24h".to_string()
+            } else {
+                "12h".to_string()
+            }
+        }
+        StudioItem::ClockDateAndStyle => match ap.clock_date_mode {
+            ClockDateMode::Off => i18n::t(lang, "Time only", "Solo ora").to_string(),
+            ClockDateMode::Short => i18n::t(lang, "Short date", "Data breve").to_string(),
+            ClockDateMode::Weekday => i18n::t(lang, "Weekday", "Giorno").to_string(),
+        },
+        StudioItem::ClockSizeAndPosition => match ap.clock_position {
+            ClockPosition::TopRight => i18n::t(lang, "Top R", "Alto D").to_string(),
+            ClockPosition::TopLeft => i18n::t(lang, "Top L", "Alto S").to_string(),
+            ClockPosition::BottomRight => i18n::t(lang, "Bot R", "Basso D").to_string(),
+        },
+        StudioItem::SortAndFilter => {
+            let s = app
+                .config
+                .ui
+                .sorts
+                .get(&app.sort_target_shelf_id)
+                .copied()
+                .unwrap_or(SortMode::Recent);
+            i18n::sort_label(lang, s).to_string()
+        }
+        StudioItem::ManageShelves => format!(
+            "{} {}",
+            app.shelves.len(),
+            i18n::t(lang, "shelves", "scaffali")
+        ),
+        StudioItem::StartupShelfPlanned => tbd(),
+        StudioItem::SteamSetup => {
+            if app.config.steam.enabled {
+                if app.steam_owned_count > 0 {
+                    format!("{} {}", app.steam_owned_count, i18n::t(lang, "games", "giochi"))
+                } else {
+                    i18n::t(lang, "On", "Attivo").to_string()
+                }
+            } else {
+                i18n::t(lang, "Off", "Disattivo").to_string()
+            }
+        }
+        StudioItem::OtherPcStores => {
+            let st = &app.config.stores;
+            let n = [st.epic, st.gog, st.ubisoft, st.ea, st.xbox]
+                .into_iter()
+                .filter(|&b| b)
+                .count();
+            format!("{n}/5")
+        }
+        StudioItem::EmulatorsAndScan => on_off(app.config.emulators.auto_detect),
+        StudioItem::CustomRomFoldersPlanned => tbd(),
+        StudioItem::AutoScanSchedulePlanned => tbd(),
+        StudioItem::ScanAndManualExe => i18n::t(lang, "Tools", "Strumenti").to_string(),
+        StudioItem::RestoreHiddenGames => format!("{}", app.config.ui.hidden.len()),
+        StudioItem::DownloadsTrackerPlanned => tbd(),
+        StudioItem::WallpaperQuality => wp.min_resolution.short_label(lang).to_string(),
+        StudioItem::WallpaperSources => {
+            if wp.include_web_wallpaper_search {
+                "Web + API".to_string()
+            } else {
+                i18n::t(lang, "Store only", "Solo Store").to_string()
+            }
+        }
+        StudioItem::SteamGridDbKey => {
+            if wp.steamgriddb_api_key.trim().is_empty() {
+                i18n::t(lang, "Not set", "Assente").to_string()
+            } else {
+                i18n::t(lang, "Ready", "Attiva").to_string()
+            }
+        }
+        StudioItem::MutedReminders => format!("{}", muted_reminder_entries(app).len()),
+        StudioItem::Language => match lang {
+            Lang::En => "English".to_string(),
+            Lang::It => "Italiano".to_string(),
+        },
+        StudioItem::AudioAndVolume => {
+            if app.config.audio.sound_enabled {
+                format!("{}%", (app.config.audio.volume * 100.0).round() as u16)
+            } else {
+                i18n::t(lang, "Muted", "Muto").to_string()
+            }
+        }
+        StudioItem::SoundPacksPlanned => tbd(),
+        StudioItem::ControllerAndInGame => on_off(app.config.launch.quit_combo_l3_r3),
+        StudioItem::ControllerOverridesPlanned => tbd(),
+        StudioItem::AchievementPopupsPlanned => tbd(),
+        StudioItem::PauseWhilePlaying => on_off(app.config.launch.true_sleep_mode),
+        StudioItem::SteamLaunchBehavior => match app.config.launch.steam_launch_mode {
+            SteamLaunchMode::FastestQuiet => i18n::t(lang, "Fastest", "Rapido").to_string(),
+            SteamLaunchMode::QuietOnly => i18n::t(lang, "Quiet", "Silenzioso").to_string(),
+            SteamLaunchMode::Normal => i18n::t(lang, "Normal", "Normale").to_string(),
+        },
+        StudioItem::SetupAndBackup => i18n::t(lang, "Open", "Apri").to_string(),
+        StudioItem::LibraryBackupPlanned => tbd(),
+    }
+}
+
+pub fn view(app: &GameshelfApp, _tab: StudioTab) -> Element<'_, Message> {
+    let lang = app.config.language;
+    let preset = app.config.appearance.accent;
+    let pal = theme::palette(preset);
+    let cur_item = selected_item(app);
+
+    // Top Header (clean, no redundant Peek shelf button)
+    let top_header = container(
+        row![
+            container(svg(icons::sliders_icon("#d8bcf7")).width(20).height(20))
+                .width(38)
+                .height(38)
+                .center_x(38)
+                .center_y(38)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.19, 0.15, 0.28))),
+                    border: Border {
+                        radius: 11.0.into(),
+                        width: 1.0,
+                        color: pal.accent_bright,
+                    },
+                    ..Default::default()
+                }),
+            text(i18n::t(lang, "Settings", "Impostazioni"))
+                .size(21)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+            text("›")
+                .size(18)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+            text(section_label(app.studio_section, lang))
+                .size(16.5)
+                .font(theme::font_semibold())
+                .color(Color::from_rgb(0.86, 0.81, 0.93)),
+            text("›")
+                .size(16)
+                .font(theme::font_bold())
+                .color(theme::TEXT_MUTED),
+            text(item_title(cur_item, lang))
+                .size(16.5)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+            Space::with_width(Length::Fill),
+            text(i18n::t(
+                lang,
+                "Changes save automatically",
+                "Modifiche salvate automaticamente",
+            ))
+            .size(13.5)
+            .font(theme::font_semibold())
+            .color(theme::TEXT_MUTED),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([15, 28])
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.078, 0.063, 0.114))), // #14101d
+        ..Default::default()
+    });
+
+    // COLUMN 1 (24%): Grouped Categories (high readability + yellow WIP badges)
+    let groups: &[(&str, &str, &[SettingsSection])] = &[
+        (
+            "VISUALS",
+            "ASPETTO",
+            &[
+                SettingsSection::Covers,
+                SettingsSection::Display,
+                SettingsSection::Clock,
+            ],
+        ),
+        (
+            "LIBRARY",
+            "LIBRERIA",
+            &[
+                SettingsSection::ShelvesSort,
+                SettingsSection::Library,
+                SettingsSection::Emulators,
+                SettingsSection::Downloads,
+            ],
+        ),
+        ("MEDIA", "MEDIA", &[SettingsSection::Wallpapers]),
+        (
+            "SYSTEM",
+            "SISTEMA",
+            &[
+                SettingsSection::Audio,
+                SettingsSection::Language,
+                SettingsSection::Controller,
+                SettingsSection::Performance,
+                SettingsSection::SetupData,
+            ],
+        ),
+    ];
+
+    let mut cats_col = column![].spacing(5);
+    for (g_idx, (en_hdr, it_hdr, secs)) in groups.iter().enumerate() {
+        if g_idx > 0 {
+            cats_col = cats_col.push(Space::with_height(8));
+        }
+        cats_col = cats_col.push(
+            container(
+                text(i18n::t(lang, en_hdr, it_hdr))
+                    .size(11.5)
+                    .font(theme::font_bold())
+                    .color(if app.studio_pane == StudioPane::Categories {
+                        pal.accent_bright
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+            )
+            .padding([2, 6]),
+        );
+        for &sec in *secs {
+            let active = app.studio_section == sec;
+            let focused = active && app.studio_pane == StudioPane::Categories;
+            let ico = section_icon(sec, if active { "#ffffff" } else { "#b0a2c2" });
+            let lbl = section_label(sec, lang);
+            let wip_cnt = section_wip_count(sec);
+            let all_wip = wip_cnt > 0 && wip_cnt >= section_items(sec).len();
+            let mut cat_row = row![
+                svg(ico).width(18).height(18),
+                text(lbl)
+                    .size(15.5)
+                    .font(theme::font_bold())
+                    .color(if active {
+                        Color::WHITE
+                    } else {
+                        Color::from_rgb(0.80, 0.75, 0.87)
+                    })
+                    .width(Length::Fill),
+            ]
+            .spacing(11)
+            .align_y(Alignment::Center);
+
+            if wip_cnt > 0 {
+                let badge_txt = if all_wip {
+                    i18n::t(lang, "WIP", "PRESTO").to_string()
+                } else {
+                    format!("{wip_cnt} {}", i18n::t(lang, "WIP", "PRESTO"))
+                };
+                cat_row = cat_row.push(
+                    container(
+                        text(badge_txt)
+                            .size(10)
+                            .font(theme::font_bold())
+                            .color(Color::from_rgb(0.992, 0.855, 0.365)),
+                    )
+                    .padding([3, 8])
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(
+                            0.961, 0.620, 0.043, 0.17,
+                        ))),
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 1.0,
+                            color: Color::from_rgba(0.984, 0.749, 0.141, 0.52),
+                        },
+                        ..Default::default()
+                    }),
+                );
+            }
+            if active {
+                cat_row = cat_row.push(
+                    text("›")
+                        .size(18)
+                        .font(theme::font_bold())
+                        .color(pal.accent_bright),
+                );
+            }
+
+            cats_col = cats_col.push(
+                button(
+                    container(cat_row)
+                        .height(Length::Fixed(46.0))
+                        .center_y(46.0),
+                )
+                .width(Length::Fill)
+                .padding([0, 13])
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if active {
+                            Color::from_rgb(0.18, 0.14, 0.26)
+                        } else if hov {
+                            Color::from_rgb(0.13, 0.10, 0.19)
+                        } else {
+                            Color::from_rgb(0.095, 0.075, 0.135)
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 13.0.into(),
+                            width: if focused { 2.2 } else if active { 1.3 } else { 1.0 },
+                            color: if focused {
+                                Color::WHITE
+                            } else if active {
+                                pal.accent_bright
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                            },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::SelectSettingsSection(sec)),
             );
         }
     }
 
-    let mut cards = column![
-        group_card(
-            i18n::t(lang, "Target shelf", "Scaffale da ordinare"),
-            shelf_pills.into(),
-        ),
-        group_card(
-            i18n::t(lang, "Sort by", "Ordina per"),
-            column![
-                sort_btns,
-                text(i18n::t(
-                    lang,
-                    "Note: Release date sorting is basic (alphabetical on store date text).",
-                    "Nota: l'ordinamento per data di uscita è basilare (alfabetico sul testo della data).",
-                ))
-                .size(11.5)
-                .color(theme::TEXT_MUTED),
-            ]
-            .spacing(8)
-            .into(),
-        ),
-        group_card(
-            i18n::t(lang, "Filter", "Mostra"),
-            filter_btns.into(),
-        ),
+    let pane1 = container(
+        hidden_vscroll(container(cats_col).padding([18, 16]).width(Length::Fill))
+            .height(Length::Fill),
+    )
+    .width(Length::FillPortion(24))
+    .height(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.071, 0.055, 0.102))), // #120e1a
+        ..Default::default()
+    });
+
+    // COLUMN 2 (26%): Fixed-size Setting Options (never resize/jump, yellow WIP pills on upcoming items)
+    let items = section_items(app.studio_section);
+    let mut items_col = column![
+        text(i18n::t(lang, "OPTIONS", "OPZIONI"))
+            .size(12)
+            .font(theme::font_bold())
+            .color(if app.studio_pane == StudioPane::Items {
+                pal.accent_bright
+            } else {
+                theme::TEXT_MUTED
+            }),
+        Space::with_height(4),
     ]
-    .spacing(14);
+    .spacing(10);
 
-    if !app.config.ui.categories.is_empty() {
-        cards = cards.push(group_card(
-            i18n::t(lang, "Categories", "Categorie"),
-            scrollable(cats_jump_row)
-                .direction(scrollable::Direction::Horizontal(Default::default()))
-                .style(move |_, _| theme::slim_scrollable_style(preset))
-                .into(),
-        ));
-    }
+    for (idx, &it) in items.iter().enumerate() {
+        let selected = app.studio_item_idx == idx;
+        let focused = selected && app.studio_pane == StudioPane::Items;
+        let val = item_value(app, it);
+        let planned = is_planned_item(it);
+        let badge: Element<'_, Message> = if planned {
+            container(
+                text(i18n::t(lang, "WIP", "PRESTO"))
+                    .size(11.5)
+                    .font(theme::font_bold())
+                    .color(Color::from_rgb(0.992, 0.855, 0.365)),
+            )
+            .padding([5, 11])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    0.961, 0.620, 0.043, 0.17,
+                ))),
+                border: Border {
+                    radius: 999.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(0.984, 0.749, 0.141, 0.55),
+                },
+                ..Default::default()
+            })
+            .into()
+        } else {
+            container(
+                text(val)
+                    .size(13)
+                    .font(theme::font_bold())
+                    .color(if selected { Color::WHITE } else { pal.accent_bright })
+                    .wrapping(Wrapping::None),
+            )
+            .padding([5, 11])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if selected {
+                    Color::from_rgb(0.28, 0.21, 0.40)
+                } else {
+                    Color::from_rgb(0.16, 0.125, 0.23)
+                })),
+                border: Border {
+                    radius: 9.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.11),
+                },
+                ..Default::default()
+            })
+            .into()
+        };
 
-    cards.into()
-}
-
-fn view_settings(app: &GameshelfApp) -> Element<'_, Message> {
-    let lang = app.config.language;
-    let preset = app.config.appearance.accent;
-    let pal = theme::palette(preset);
-
-    let sections = [
-        (
-            SettingsSection::LibraryAccounts,
-            i18n::t(lang, "Library & Accounts", "Libreria e Account"),
-        ),
-        (
-            SettingsSection::Categories,
-            i18n::t(lang, "Shelves & Categories", "Scaffali e Categorie"),
-        ),
-        (SettingsSection::Display, i18n::t(lang, "Display", "Schermo")),
-        (
-            SettingsSection::Wallpapers,
-            i18n::t(lang, "Wallpaper Search", "Ricerca Sfondi"),
-        ),
-        (SettingsSection::Audio, i18n::t(lang, "Audio", "Audio")),
-        (SettingsSection::Controller, "Controller"),
-        (SettingsSection::System, i18n::t(lang, "System", "Sistema")),
-    ];
-
-    let mut sec_row = row![].spacing(6);
-    for (sec, lbl) in sections {
-        let active = app.studio_section == sec;
-        sec_row = sec_row.push(
-            button(text(lbl).size(12.5))
-                .padding([7, 12])
-                .style(move |_, _| theme::card_button_style(active, false, preset))
-                .on_press(Message::SelectSettingsSection(sec)),
+        items_col = items_col.push(
+            button(
+                container(
+                    row![
+                        text(item_title(it, lang))
+                            .size(15.5)
+                            .font(theme::font_bold())
+                            .color(if selected {
+                                Color::WHITE
+                            } else {
+                                Color::from_rgb(0.86, 0.81, 0.92)
+                            })
+                            .wrapping(Wrapping::None)
+                            .width(Length::Fill),
+                        badge,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fixed(62.0))
+                .center_y(62.0),
+            )
+            .width(Length::Fill)
+            .padding([0, 17])
+            .style(move |_, status| {
+                let hov = matches!(status, iced::widget::button::Status::Hovered);
+                button::Style {
+                    background: Some(Background::Color(if selected {
+                        Color::from_rgb(0.185, 0.145, 0.265)
+                    } else if hov {
+                        Color::from_rgb(0.145, 0.115, 0.21)
+                    } else {
+                        Color::from_rgb(0.115, 0.092, 0.168)
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 13.0.into(),
+                        width: if focused { 2.2 } else if selected { 1.3 } else { 1.0 },
+                        color: if focused {
+                            Color::WHITE
+                        } else if selected {
+                            pal.accent_bright
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.07)
+                        },
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(Message::SelectStudioItem(idx)),
         );
     }
-    let sec_bar = scrollable(sec_row)
-        .direction(iced::widget::scrollable::Direction::Horizontal(
-            iced::widget::scrollable::Scrollbar::new()
+
+    let pane2 = container(
+        hidden_vscroll(container(items_col).padding([20, 18]).width(Length::Fill))
+            .height(Length::Fill),
+    )
+    .width(Length::FillPortion(26))
+    .height(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.086, 0.067, 0.125))), // #161120
+        ..Default::default()
+    });
+
+    // COLUMN 3 (50%): Dedicated Giant Control & Custom M1 Preview Stage (Zero visible scrollbar)
+    let stage_content = view_stage(app, cur_item);
+    let pane3 = container(
+        hidden_vscroll(container(stage_content).padding([26, 32]).width(Length::Fill))
+            .height(Length::Fill),
+    )
+    .width(Length::FillPortion(50))
+    .height(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.063, 0.047, 0.094))), // #100c18
+        ..Default::default()
+    });
+
+    // Dynamic Contextual Footer (176px left margin keeps Feedback [R3] completely clear)
+    let mut footer_items = vec![prompts::tab_pair(
+        app.controller_brand,
+        i18n::t(lang, "Category", "Categoria"),
+        pal.accent_bright,
+        13.0,
+    )];
+    match app.studio_pane {
+        StudioPane::Categories => {
+            footer_items.push(prompts::pair(
+                app.controller_brand,
+                PromptBtn::Confirm,
+                i18n::t(lang, "Open options", "Apri opzioni"),
+                pal.accent_bright,
+                13.0,
+            ));
+            footer_items.push(prompts::pair(
+                app.controller_brand,
+                PromptBtn::Back,
+                i18n::t(lang, "Close", "Chiudi"),
+                pal.accent_bright,
+                13.0,
+            ));
+        }
+        StudioPane::Items => {
+            let act_lbl = if is_quick_toggle_item(cur_item) {
+                i18n::t(lang, "Toggle", "Attiva/Disattiva")
+            } else {
+                i18n::t(lang, "Edit", "Modifica")
+            };
+            footer_items.push(prompts::pair(
+                app.controller_brand,
+                PromptBtn::Confirm,
+                act_lbl,
+                pal.accent_bright,
+                13.0,
+            ));
+            footer_items.push(prompts::pair(
+                app.controller_brand,
+                PromptBtn::Back,
+                i18n::t(lang, "Categories", "Categorie"),
+                pal.accent_bright,
+                13.0,
+            ));
+        }
+        StudioPane::Stage => {
+            footer_items.push(prompts::pair(
+                app.controller_brand,
+                PromptBtn::Confirm,
+                i18n::t(lang, "Select / Toggle", "Conferma"),
+                pal.accent_bright,
+                13.0,
+            ));
+            footer_items.push(prompts::pair(
+                app.controller_brand,
+                PromptBtn::Back,
+                i18n::t(lang, "Options list", "Elenco opzioni"),
+                pal.accent_bright,
+                13.0,
+            ));
+        }
+    }
+
+    let footer = container(
+        row![
+            prompts::footer_bar(footer_items, 1.0),
+            Space::with_width(Length::Fill),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(Padding {
+        top: 13.0,
+        right: 28.0,
+        bottom: 13.0,
+        left: 176.0,
+    })
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.078, 0.063, 0.114))),
+        ..Default::default()
+    });
+
+    let root = container(
+        column![
+            top_header,
+            row![pane1, pane2, pane3]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            footer,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.063, 0.047, 0.094))),
+        ..Default::default()
+    });
+
+    // Block all pointer hit-testing from passing through to the Top Bar / shelf underneath
+    opaque(root).into()
+}
+
+fn planned_badge<'a>(lang: Lang) -> Element<'a, Message> {
+    container(
+        text(i18n::t(lang, "TO BE IMPLEMENTED", "DA IMPLEMENTARE"))
+            .size(11.5)
+            .font(theme::font_bold())
+            .color(Color::from_rgb(0.988, 0.827, 0.302)),
+    )
+    .padding([4, 10])
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.961, 0.620, 0.043, 0.15))),
+        border: Border {
+            radius: 999.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(0.984, 0.749, 0.141, 0.45),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn planned_feature_card<'a>(
+    title: impl Into<String>,
+    subtitle: impl Into<String>,
+    lang: Lang,
+) -> Element<'a, Message> {
+    container(
+        row![
+            column![
+                text(title.into())
+                    .size(16)
+                    .font(theme::font_bold())
+                    .color(Color::WHITE),
+                text(subtitle.into())
+                    .size(13.5)
+                    .line_height(1.45)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            planned_badge(lang),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([16, 18])
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.112, 0.090, 0.160))),
+        border: Border {
+            radius: 13.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(0.984, 0.749, 0.141, 0.28),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn stage_row<'a>(
+    app: &GameshelfApp,
+    ctrl_idx: usize,
+    label: impl Into<String>,
+    subtitle: Option<String>,
+    right_ctrl: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let focused = app.studio_pane == StudioPane::Stage && app.studio_stage_idx == ctrl_idx;
+
+    let mut left_col = column![
+        text(label.into())
+            .size(16.5)
+            .font(theme::font_bold())
+            .color(Color::WHITE),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+    if let Some(sub) = subtitle {
+        left_col = left_col.push(
+            text(sub)
+                .size(13)
+                .line_height(1.4)
+                .color(theme::TEXT_MUTED),
+        );
+    }
+
+    container(
+        row![left_col, right_ctrl]
+            .spacing(16)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([15, 18])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(if focused {
+            Color::from_rgb(0.185, 0.145, 0.265)
+        } else {
+            Color::from_rgb(0.125, 0.098, 0.175)
+        })),
+        border: Border {
+            radius: 13.0.into(),
+            width: if focused { 2.2 } else { 1.0 },
+            color: if focused {
+                Color::WHITE
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.07)
+            },
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn toggle_switch<'a>(on: bool, on_press: Message) -> Element<'a, Message> {
+    let mint = Color::from_rgb(0.494, 0.886, 0.659);
+    let knob = container(Space::with_width(24).height(24)).style(move |_| container::Style {
+        background: Some(Background::Color(if on {
+            mint
+        } else {
+            Color::from_rgb(0.86, 0.82, 0.91)
+        })),
+        border: Border {
+            radius: 999.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let inner = if on {
+        row![Space::with_width(Length::Fill), knob].align_y(Alignment::Center)
+    } else {
+        row![knob, Space::with_width(Length::Fill)].align_y(Alignment::Center)
+    };
+
+    button(inner)
+        .width(62)
+        .height(34)
+        .padding(4)
+        .style(move |_, status| {
+            let hov = matches!(status, iced::widget::button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if on {
+                    Color::from_rgb(0.14, 0.27, 0.21)
+                } else if hov {
+                    Color::from_rgb(0.22, 0.19, 0.29)
+                } else {
+                    Color::from_rgb(0.18, 0.15, 0.23)
+                })),
+                border: Border {
+                    radius: 999.0.into(),
+                    width: 1.6,
+                    color: if on {
+                        mint
+                    } else if hov {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.34)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                    },
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(on_press)
+        .into()
+}
+
+fn segmented_bar<'a>(
+    options: Vec<(String, bool, Message)>,
+    preset: AccentPreset,
+) -> Element<'a, Message> {
+    let pal = theme::palette(preset);
+    let mut r = row![].spacing(4).align_y(Alignment::Center);
+    for (lbl, selected, msg) in options {
+        r = r.push(
+            button(
+                text(lbl)
+                    .size(13.5)
+                    .font(theme::font_bold())
+                    .color(if selected {
+                        Color::WHITE
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+            )
+            .padding([8, 13])
+            .style(move |_, status| {
+                let hov = matches!(status, iced::widget::button::Status::Hovered);
+                button::Style {
+                    background: if selected {
+                        Some(Background::Color(Color::from_rgb(
+                            (0.25 + pal.accent.r * 0.28).min(0.64),
+                            (0.18 + pal.accent.g * 0.24).min(0.56),
+                            (0.38 + pal.accent.b * 0.30).min(0.76),
+                        )))
+                    } else if hov {
+                        Some(Background::Color(Color::from_rgb(0.17, 0.14, 0.23)))
+                    } else {
+                        None
+                    },
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 8.0.into(),
+                        width: if selected { 1.1 } else { 0.0 },
+                        color: pal.accent_bright,
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(msg),
+        );
+    }
+
+    container(r)
+        .padding(4)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.071, 0.055, 0.102))),
+            border: Border {
+                radius: 11.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn tactile_button<'a>(
+    icon: Option<svg::Handle>,
+    label: impl Into<String>,
+    variant: BtnVariant,
+    preset: AccentPreset,
+    msg: Option<Message>,
+) -> Element<'a, Message> {
+    let pal = theme::palette(preset);
+    let enabled = msg.is_some();
+    let txt_color = match (enabled, variant) {
+        (false, _) => Color::from_rgba(
+            theme::TEXT_MUTED.r,
+            theme::TEXT_MUTED.g,
+            theme::TEXT_MUTED.b,
+            0.50,
+        ),
+        (true, BtnVariant::Danger) => Color::from_rgb(1.0, 0.72, 0.77),
+        (true, BtnVariant::Amber) => Color::from_rgb(0.992, 0.855, 0.365),
+        (true, _) => Color::WHITE,
+    };
+
+    let mut content = row![].spacing(8).align_y(Alignment::Center);
+    if let Some(ico) = icon {
+        content = content.push(svg(ico).width(16).height(16));
+    }
+    content = content.push(
+        text(label.into())
+            .size(14)
+            .font(theme::font_bold())
+            .color(txt_color),
+    );
+
+    let btn = button(content)
+        .padding([9, 16])
+        .style(move |_, status| {
+            let hov = enabled && matches!(status, iced::widget::button::Status::Hovered);
+            let bg = match (enabled, variant) {
+                (false, _) => Color::from_rgb(0.13, 0.11, 0.17),
+                (true, BtnVariant::Primary) => Color::from_rgb(
+                    (0.25 + pal.accent.r * 0.25).min(0.62),
+                    (0.18 + pal.accent.g * 0.22).min(0.55),
+                    (0.38 + pal.accent.b * 0.28).min(0.75),
+                ),
+                (true, BtnVariant::Amber) => {
+                    if hov {
+                        Color::from_rgb(0.28, 0.21, 0.10)
+                    } else {
+                        Color::from_rgb(0.21, 0.16, 0.08)
+                    }
+                }
+                (true, BtnVariant::Danger) => {
+                    if hov {
+                        Color::from_rgb(0.30, 0.14, 0.18)
+                    } else {
+                        Color::from_rgb(0.23, 0.12, 0.15)
+                    }
+                }
+                (true, BtnVariant::Normal) => {
+                    if hov {
+                        Color::from_rgb(0.24, 0.19, 0.33)
+                    } else {
+                        Color::from_rgb(0.18, 0.145, 0.25)
+                    }
+                }
+            };
+            let border_c = match (enabled, hov, variant) {
+                (false, _, _) => Color::from_rgba(1.0, 1.0, 1.0, 0.06),
+                (true, true, BtnVariant::Amber) => Color::from_rgb(0.992, 0.820, 0.280),
+                (true, false, BtnVariant::Amber) => Color::from_rgba(0.984, 0.749, 0.141, 0.46),
+                (true, true, BtnVariant::Danger) => Color::from_rgb(0.984, 0.522, 0.600),
+                (true, false, BtnVariant::Danger) => Color::from_rgba(0.984, 0.522, 0.600, 0.45),
+                (true, true, _) => Color::WHITE,
+                (true, false, BtnVariant::Primary) => pal.accent_bright,
+                (true, false, BtnVariant::Normal) => Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: txt_color,
+                border: Border {
+                    radius: 11.0.into(),
+                    width: 1.2,
+                    color: border_c,
+                },
+                ..Default::default()
+            }
+        });
+
+    match msg {
+        Some(m) => btn.on_press(m).into(),
+        None => btn.into(),
+    }
+}
+
+/// Renders rich prose where tuples marked `true` are real pressable app functions/buttons
+/// highlighted in **BOLD ALL CAPS**.
+fn action_rich_text<'a>(
+    segments: &[(&'a str, bool)],
+    size: f32,
+    line_h: f32,
+    normal_color: Color,
+) -> Element<'a, Message> {
+    let mut spans: Vec<iced::widget::text::Span<'a, Message, iced::Font>> =
+        Vec::with_capacity(segments.len());
+    for &(txt, is_btn) in segments {
+        if is_btn {
+            spans.push(
+                span(txt.to_string())
+                    .font(theme::font_bold())
+                    .color(Color::WHITE),
+            );
+        } else {
+            spans.push(span(txt.to_string()).color(normal_color));
+        }
+    }
+    rich_text(spans)
+        .size(size)
+        .line_height(line_h)
+        .into()
+}
+
+fn caution_banner<'a>(
+    title: impl Into<String>,
+    body_segments: &[(&'a str, bool)],
+) -> Element<'a, Message> {
+    container(
+        row![
+            container(svg(icons::warning_icon("#fde68a")).width(17).height(17))
+                .width(32)
+                .height(32)
+                .center_x(32)
+                .center_y(32)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        0.961, 0.620, 0.043, 0.18,
+                    ))),
+                    border: Border {
+                        radius: 9.0.into(),
+                        width: 1.0,
+                        color: Color::from_rgba(0.984, 0.749, 0.141, 0.48),
+                    },
+                    ..Default::default()
+                }),
+            column![
+                text(title.into())
+                    .size(13)
+                    .font(theme::font_bold())
+                    .color(Color::from_rgb(0.992, 0.855, 0.365)),
+                action_rich_text(
+                    body_segments,
+                    13.0,
+                    1.45,
+                    Color::from_rgb(0.90, 0.86, 0.94),
+                ),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Start),
+    )
+    .width(Length::Fill)
+    .padding([12, 15])
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            0.961, 0.620, 0.043, 0.09,
+        ))),
+        border: Border {
+            radius: 12.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(0.984, 0.749, 0.141, 0.38),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn hidden_vscroll<'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> scrollable::Scrollable<'a, Message> {
+    scrollable(content)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
                 .width(0)
                 .margin(0)
                 .scroller_width(0),
         ))
+        .style(|_, _| theme::invisible_scrollable_style())
+}
+
+pub fn is_scope_default(app: &GameshelfApp, scope: AppearanceResetScope) -> bool {
+    let ap = &app.config.appearance;
+    let dap = AppearanceConfig::default();
+    let ddisp = DisplayConfig::default();
+    match scope {
+        AppearanceResetScope::CoverSize => ap.cover_size == dap.cover_size,
+        AppearanceResetScope::CornerRadius => ap.radius == dap.radius,
+        AppearanceResetScope::CardSpacing => ap.spacing == dap.spacing,
+        AppearanceResetScope::SelectedPopOut => ap.focus_scale == dap.focus_scale,
+        AppearanceResetScope::CoverShapeAndTitles => {
+            ap.aspect == dap.aspect && ap.title_scale == dap.title_scale
+        }
+        AppearanceResetScope::AccentColor => ap.accent == dap.accent,
+        AppearanceResetScope::BackgroundStyle => ap.backdrop_mode == dap.backdrop_mode,
+        AppearanceResetScope::DisplayAndAnimations => {
+            app.config.display.start_fullscreen == ddisp.start_fullscreen
+                && ap.reduced_motion == dap.reduced_motion
+        }
+        AppearanceResetScope::ClockTimeFormat => {
+            ap.show_clock == dap.show_clock
+                && ap.clock24 == dap.clock24
+                && ap.clock_show_seconds == dap.clock_show_seconds
+        }
+        AppearanceResetScope::ClockDateAndStyle => {
+            ap.clock_date_mode == dap.clock_date_mode && ap.clock_style == dap.clock_style
+        }
+        AppearanceResetScope::ClockSizeAndPosition => {
+            ap.clock_size == dap.clock_size && ap.clock_position == dap.clock_position
+        }
+    }
+}
+
+fn scope_reset_title(scope: AppearanceResetScope, lang: Lang) -> &'static str {
+    match scope {
+        AppearanceResetScope::CoverSize => {
+            i18n::t(lang, "Reset Cover Size", "Ripristina dimensione copertine")
+        }
+        AppearanceResetScope::CornerRadius => {
+            i18n::t(lang, "Reset Corner Roundness", "Ripristina angoli schede")
+        }
+        AppearanceResetScope::CardSpacing => {
+            i18n::t(lang, "Reset Cover Spacing", "Ripristina spazio tra schede")
+        }
+        AppearanceResetScope::SelectedPopOut => {
+            i18n::t(lang, "Reset Center Pop-Out", "Ripristina ingrandimento al centro")
+        }
+        AppearanceResetScope::CoverShapeAndTitles => {
+            i18n::t(lang, "Reset Proportions & Titles", "Ripristina proporzioni e titoli")
+        }
+        AppearanceResetScope::AccentColor => {
+            i18n::t(lang, "Reset Highlight Color", "Ripristina colore d'accento")
+        }
+        AppearanceResetScope::BackgroundStyle => {
+            i18n::t(lang, "Reset Shelf Background", "Ripristina sfondo scaffale")
+        }
+        AppearanceResetScope::DisplayAndAnimations => {
+            i18n::t(lang, "Reset Screen & Animations", "Ripristina schermo e animazioni")
+        }
+        AppearanceResetScope::ClockTimeFormat => {
+            i18n::t(lang, "Reset Time Format", "Ripristina formato orario")
+        }
+        AppearanceResetScope::ClockDateAndStyle => {
+            i18n::t(lang, "Reset Date & Style", "Ripristina data e stile")
+        }
+        AppearanceResetScope::ClockSizeAndPosition => {
+            i18n::t(lang, "Reset Size & Position", "Ripristina grandezza e posizione")
+        }
+    }
+}
+
+fn scoped_reset_row<'a>(
+    app: &GameshelfApp,
+    ctrl_idx: usize,
+    scope: AppearanceResetScope,
+) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let preset = app.config.appearance.accent;
+    let already_default = is_scope_default(app, scope);
+    let btn_lbl = if already_default {
+        i18n::t(lang, "Already Default", "Già predefinito")
+    } else {
+        i18n::t(lang, "Reset", "Ripristina")
+    };
+    stage_row(
+        app,
+        ctrl_idx,
+        scope_reset_title(scope, lang),
+        Some(
+            i18n::t(
+                lang,
+                "Resets only this option back to its factory value (asks first)",
+                "Ripristina solo le impostazioni di questa scheda ai valori iniziali (con conferma)",
+            )
+            .to_string(),
+        ),
+        tactile_button(
+            Some(icons::reset_icon(if already_default {
+                "#7a7285"
+            } else {
+                "#fde68a"
+            })),
+            btn_lbl,
+            BtnVariant::Amber,
+            preset,
+            (!already_default).then_some(Message::RequestScopedReset(scope)),
+        ),
+    )
+}
+
+fn big_slider<'a>(
+    val: u16,
+    range: std::ops::RangeInclusive<u16>,
+    lbl: String,
+    preset: AccentPreset,
+    on_change: fn(u16) -> Message,
+) -> Element<'a, Message> {
+    let pal = theme::palette(preset);
+    row![
+        container(
+            slider(range, val, on_change)
+                .style(move |_, _| theme::purple_slider_style(preset, false)),
+        )
+        .width(Length::Fill),
+        container(
+            text(lbl)
+                .size(16)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+        )
+        .padding([7, 15])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.157, 0.125, 0.220))),
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.0,
+                color: pal.accent_bright,
+            },
+            ..Default::default()
+        }),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
+fn stepper_pill<'a>(
+    value_lbl: impl Into<String>,
+    preset: AccentPreset,
+    on_prev: Message,
+    on_next: Message,
+) -> Element<'a, Message> {
+    let pal = theme::palette(preset);
+    let step_btn = |sym: &'static str, msg: Message| {
+        button(
+            text(sym)
+                .size(16)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+        )
+        .padding([5, 12])
+        .style(move |_, status| {
+            let hov = matches!(status, iced::widget::button::Status::Hovered);
+            button::Style {
+                background: if hov {
+                    Some(Background::Color(Color::from_rgb(0.24, 0.19, 0.33)))
+                } else {
+                    None
+                },
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 8.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(msg)
+    };
+
+    container(
+        row![
+            step_btn("‹", on_prev),
+            text(value_lbl.into())
+                .size(14.5)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+            step_btn("›", on_next),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 8])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.071, 0.055, 0.102))),
+        border: Border {
+            radius: 11.0.into(),
+            width: 1.0,
+            color: pal.accent_bright,
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn styled_cover_specimen<'a>(
+    w: f32,
+    h: f32,
+    rad: f32,
+    focused: bool,
+    preset: AccentPreset,
+    center_lbl: Option<String>,
+) -> Element<'a, Message> {
+    let pal = theme::palette(preset);
+    let center_el: Element<'a, Message> = if let Some(lbl) = center_lbl {
+        container(
+            text(lbl)
+                .size(13)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+        )
         .width(Length::Fill)
-        .style(|_, _| theme::invisible_scrollable_style());
+        .center_x(Length::Fill)
+        .into()
+    } else {
+        container(Space::with_width(Length::Fill).height(6))
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.35))),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+    };
+    let inner_body = if focused {
+        column![
+            container(Space::with_width(Length::Fill).height(Length::FillPortion(62))).style(
+                move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        pal.accent.r,
+                        pal.accent.g,
+                        pal.accent.b,
+                        0.28,
+                    ))),
+                    border: Border {
+                        radius: (rad - 3.0).max(2.0).into(),
+                        width: 1.0,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+                    },
+                    ..Default::default()
+                }
+            ),
+            Space::with_height(Length::FillPortion(8)),
+            center_el,
+            Space::with_height(4),
+            container(Space::with_width(w * 0.45).height(4)).style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.18))),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        ]
+        .padding(8)
+        .align_x(Alignment::Center)
+    } else {
+        column![
+            Space::with_height(Length::Fill),
+            container(Space::with_width(w * 0.52).height(4)).style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14))),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        ]
+        .padding(8)
+        .align_x(Alignment::Center)
+    };
 
-    let body: Element<'_, Message> = match app.studio_section {
-        SettingsSection::LibraryAccounts => {
-            let steam_status = if app.steam_owned_count > 0 {
-                format!(
-                    "{} ({} {})",
-                    i18n::t(lang, "Connected", "Connesso"),
-                    app.steam_owned_count,
-                    i18n::t(lang, "owned titles", "giochi posseduti")
+    container(inner_body)
+        .width(w)
+        .height(h)
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(if focused {
+                Color::from_rgb(0.19, 0.145, 0.29)
+            } else {
+                Color::from_rgb(0.125, 0.098, 0.185)
+            })),
+            border: Border {
+                radius: rad.into(),
+                width: if focused { 2.4 } else { 1.1 },
+                color: if focused {
+                    Color::WHITE
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                },
+            },
+            shadow: if focused {
+                Shadow {
+                    color: Color::from_rgba(
+                        pal.accent_bright.r,
+                        pal.accent_bright.g,
+                        pal.accent_bright.b,
+                        0.28,
+                    ),
+                    offset: Vector::new(0.0, 8.0),
+                    blur_radius: 20.0,
+                }
+            } else {
+                Shadow::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn m1_preview_shell<'a>(
+    eyebrow: impl Into<String>,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let accent = Color::from_rgb(0.847, 0.737, 0.969);
+    container(
+        column![
+            text(eyebrow.into())
+                .size(11.5)
+                .font(theme::font_bold())
+                .color(accent),
+            body,
+        ]
+        .spacing(14)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([18, 22])
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.086, 0.067, 0.125))),
+        border: Border {
+            radius: 16.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn m1_cover_size_preview<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let ap = &app.config.appearance;
+    let pal = theme::palette(ap.accent);
+    let scale = (ap.cover_size as f32 / 100.0).clamp(0.75, 1.35);
+    let side_w = (54.0 * scale).clamp(40.0, 74.0);
+    let side_h = (side_w * 1.44).clamp(58.0, 108.0);
+    let foc_w = (76.0 * scale).clamp(56.0, 104.0);
+    let foc_h = (foc_w * 1.46).clamp(82.0, 152.0);
+    let rad = ((ap.radius as f32) * 0.75).clamp(4.0, 22.0);
+
+    let stage = row![
+        container(
+            row![
+                styled_cover_specimen(side_w, side_h, rad * 0.85, false, ap.accent, None),
+                styled_cover_specimen(
+                    foc_w,
+                    foc_h,
+                    rad,
+                    true,
+                    ap.accent,
+                    Some(format!("{}%", ap.cover_size)),
+                ),
+                styled_cover_specimen(side_w, side_h, rad * 0.85, false, ap.accent, None),
+            ]
+            .spacing(14)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(166.0))
+        .center_x(Length::Fill)
+        .center_y(166.0),
+        column![
+            text(i18n::t(lang, "ACTIVE SCALE", "SCALA ATTIVA"))
+                .size(11)
+                .font(theme::font_bold())
+                .color(theme::TEXT_MUTED),
+            text(format!("{}%", ap.cover_size))
+                .size(28)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+            text(format!("{} × {} px", foc_w.round(), foc_h.round()))
+                .size(12.5)
+                .color(theme::TEXT_MUTED),
+        ]
+        .spacing(4)
+        .width(Length::Fixed(140.0)),
+    ]
+    .spacing(18)
+    .align_y(Alignment::Center);
+
+    m1_preview_shell(
+        i18n::t(lang, "COVER SCALE SPECIMEN", "ANTEPRIMA GRANDEZZA COPERTINE"),
+        stage.into(),
+    )
+}
+
+struct CornerLoupeCanvas {
+    radius: f32,
+    preset: AccentPreset,
+}
+
+impl<M> canvas::Program<M> for CornerLoupeCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        use iced::widget::canvas::{Frame, Path, Stroke};
+        let mut frame = Frame::new(renderer, bounds.size());
+        let pal = theme::palette(self.preset);
+
+        // Subtle measurement grid
+        let grid_col = Color::from_rgba(1.0, 1.0, 1.0, 0.055);
+        for step in (20..bounds.width as i32).step_by(24) {
+            let x = step as f32;
+            frame.stroke(
+                &Path::line(Point::new(x, 0.0), Point::new(x, bounds.height)),
+                Stroke::default().with_width(1.0).with_color(grid_col),
+            );
+        }
+        for step in (20..bounds.height as i32).step_by(24) {
+            let y = step as f32;
+            frame.stroke(
+                &Path::line(Point::new(0.0, y), Point::new(bounds.width, y)),
+                Stroke::default().with_width(1.0).with_color(grid_col),
+            );
+        }
+
+        // Sharp 90-deg corner ghost reference (dashed corner ticks)
+        let pad_x = 34.0;
+        let pad_y = 24.0;
+        let scaled_r = (self.radius * 2.35).clamp(8.0, 74.0);
+        let ghost = Path::new(|b| {
+            b.move_to(Point::new(pad_x, pad_y + 72.0));
+            b.line_to(Point::new(pad_x, pad_y));
+            b.line_to(Point::new(pad_x + 120.0, pad_y));
+        });
+        frame.stroke(
+            &ghost,
+            Stroke::default()
+                .with_width(1.2)
+                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.22)),
+        );
+
+        // Zoomed rounded card body
+        let card_rect = Path::rounded_rectangle(
+            Point::new(pad_x, pad_y),
+            Size::new(bounds.width - pad_x + 28.0, bounds.height - pad_y + 28.0),
+            scaled_r.into(),
+        );
+        frame.fill(
+            &card_rect,
+            Color::from_rgba(pal.accent.r * 0.45 + 0.10, pal.accent.g * 0.40 + 0.08, pal.accent.b * 0.55 + 0.14, 0.92),
+        );
+        frame.stroke(
+            &card_rect,
+            Stroke::default().with_width(3.2).with_color(Color::WHITE),
+        );
+
+        // Inner glass rim & accent glow arc center marker
+        let inner = Path::rounded_rectangle(
+            Point::new(pad_x + 10.0, pad_y + 10.0),
+            Size::new(bounds.width - pad_x + 18.0, bounds.height - pad_y + 18.0),
+            (scaled_r - 8.0).max(2.0).into(),
+        );
+        frame.stroke(
+            &inner,
+            Stroke::default()
+                .with_width(1.4)
+                .with_color(Color::from_rgba(pal.accent_bright.r, pal.accent_bright.g, pal.accent_bright.b, 0.65)),
+        );
+
+        // Radius vector from corner arc center to edge
+        let cx = pad_x + scaled_r;
+        let cy = pad_y + scaled_r;
+        let dot = Path::circle(Point::new(cx, cy), 4.0);
+        frame.fill(&dot, pal.accent_bright);
+        frame.stroke(
+            &Path::line(Point::new(cx, cy), Point::new(pad_x + scaled_r * 0.29, pad_y + scaled_r * 0.29)),
+            Stroke::default().with_width(1.8).with_color(pal.accent_bright),
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+fn m1_corner_loupe_preview<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let ap = &app.config.appearance;
+    let pal = theme::palette(ap.accent);
+
+    let tag = if ap.radius <= 10 {
+        i18n::t(lang, "Crisp / Sharp", "Spigoli netti")
+    } else if ap.radius <= 20 {
+        i18n::t(lang, "Balanced Liquid Glass", "Equilibrato")
+    } else {
+        i18n::t(lang, "Ultra Soft Pill", "Molto morbido")
+    };
+
+    let loupe = container(
+        canvas(CornerLoupeCanvas {
+            radius: ap.radius as f32,
+            preset: ap.accent,
+        })
+        .width(Length::Fixed(240.0))
+        .height(Length::Fixed(152.0)),
+    )
+    .clip(true)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.055, 0.043, 0.082))),
+        border: Border {
+            radius: 14.0.into(),
+            width: 1.2,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+        },
+        ..Default::default()
+    });
+
+    m1_preview_shell(
+        i18n::t(lang, "MACRO CORNER LOUPE", "LENTE D'INGRANDIMENTO ANGOLI"),
+        row![
+            loupe,
+            column![
+                text(format!("{} px", ap.radius))
+                    .size(30)
+                    .font(theme::font_bold())
+                    .color(pal.accent_bright),
+                text(tag)
+                    .size(14.5)
+                    .font(theme::font_bold())
+                    .color(Color::WHITE),
+                text(i18n::t(
+                    lang,
+                    "Shows the exact top-left corner curve compared against a 90° square corner.",
+                    "Mostra la curvatura reale dell'angolo confrontata con uno spigolo vivo a 90°.",
+                ))
+                .size(13)
+                .line_height(1.45)
+                .color(theme::TEXT_MUTED),
+            ]
+            .spacing(6)
+            .width(Length::Fill),
+        ]
+        .spacing(22)
+        .align_y(Alignment::Center)
+        .into(),
+    )
+}
+
+struct GapRulerCanvas {
+    gap: f32,
+    preset: AccentPreset,
+}
+
+impl<M> canvas::Program<M> for GapRulerCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        use iced::widget::canvas::{Frame, Path, Stroke};
+        let mut frame = Frame::new(renderer, bounds.size());
+        let pal = theme::palette(self.preset);
+        let gap_w = (self.gap * 1.45).clamp(14.0, 96.0);
+        let y = bounds.height * 0.5;
+        let cx = bounds.width * 0.5;
+        let x1 = cx - gap_w * 0.5;
+        let x2 = cx + gap_w * 0.5;
+
+        frame.stroke(
+            &Path::line(Point::new(x1, y), Point::new(x2, y)),
+            Stroke::default().with_width(2.4).with_color(pal.accent_bright),
+        );
+        for tx in [x1, x2] {
+            frame.stroke(
+                &Path::line(Point::new(tx, y - 8.0), Point::new(tx, y + 8.0)),
+                Stroke::default().with_width(2.2).with_color(pal.accent_bright),
+            );
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+fn m1_spacing_caliper_preview<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let ap = &app.config.appearance;
+    let pal = theme::palette(ap.accent);
+    let rad = ((ap.radius as f32) * 0.70).clamp(4.0, 20.0);
+    let gap_visual = ((ap.spacing as f32) * 1.45).clamp(16.0, 98.0);
+
+    let stage = column![
+        row![
+            styled_cover_specimen(84.0, 122.0, rad, true, ap.accent, None),
+            column![
+                container(
+                    text(format!("{} px", ap.spacing))
+                        .size(13)
+                        .font(theme::font_bold())
+                        .color(Color::WHITE),
                 )
-            } else {
-                i18n::t(lang, "Local Steam client detected", "Client Steam locale rilevato")
-                    .to_string()
-            };
-            let epic_status = if app.epic_connected {
-                i18n::t(lang, "Epic Legendary connected", "Epic Legendary connesso")
-            } else {
-                i18n::t(lang, "Epic not linked", "Epic non collegato")
-            };
+                .padding([4, 10])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.24, 0.18, 0.36))),
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: 1.0,
+                        color: pal.accent_bright,
+                    },
+                    ..Default::default()
+                }),
+                canvas(GapRulerCanvas {
+                    gap: ap.spacing as f32,
+                    preset: ap.accent,
+                })
+                .width(Length::Fixed(gap_visual))
+                .height(Length::Fixed(24.0)),
+            ]
+            .width(Length::Fixed(gap_visual))
+            .align_x(Alignment::Center)
+            .spacing(2),
+            styled_cover_specimen(84.0, 122.0, rad, true, ap.accent, None),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .width(Length::Fill)
+    .align_x(Alignment::Center);
 
-            let accounts_card = group_card(
-                i18n::t(lang, "Store accounts", "Account dei negozi"),
+    m1_preview_shell(
+        i18n::t(lang, "SPACING CALIPER", "CALIBRO DISTANZA TRA SCHEDE"),
+        container(stage)
+            .width(Length::Fill)
+            .height(Length::Fixed(148.0))
+            .center_x(Length::Fill)
+            .center_y(148.0)
+            .into(),
+    )
+}
+
+fn m1_popout_stage_preview<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let ap = &app.config.appearance;
+    let pal = theme::palette(ap.accent);
+    let rad = ((ap.radius as f32) * 0.72).clamp(4.0, 20.0);
+    let pop = (ap.focus_scale as f32 / 100.0).clamp(1.05, 1.40);
+    let foc_w = (72.0 * pop).clamp(74.0, 106.0);
+    let foc_h = (104.0 * pop).clamp(108.0, 148.0);
+
+    let body = row![
+        container(
+            row![
+                styled_cover_specimen(64.0, 94.0, rad * 0.85, false, ap.accent, None),
+                styled_cover_specimen(
+                    foc_w,
+                    foc_h,
+                    rad,
+                    true,
+                    ap.accent,
+                    Some(format!("{}%", ap.focus_scale)),
+                ),
+                styled_cover_specimen(64.0, 94.0, rad * 0.85, false, ap.accent, None),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(164.0))
+        .center_x(Length::Fill)
+        .center_y(164.0),
+        column![
+            text(format!("+{}%", ap.focus_scale.saturating_sub(100)))
+                .size(28)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+            text(i18n::t(lang, "Center elevation", "Rialzo centrale"))
+                .size(14)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+            text(i18n::t(
+                lang,
+                "Active card pops out cleanly above side neighbors.",
+                "La scheda attiva emerge in avanti rispetto alle laterali.",
+            ))
+            .size(12.5)
+            .color(theme::TEXT_MUTED),
+        ]
+        .spacing(5)
+        .width(Length::Fixed(165.0)),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center);
+
+    m1_preview_shell(
+        i18n::t(lang, "DEPTH & FOCUS POP-OUT", "ZOOM E RILIEVO AL CENTRO"),
+        body.into(),
+    )
+}
+
+fn m1_shape_titles_preview<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let ap = &app.config.appearance;
+    let pal = theme::palette(ap.accent);
+    let rad = ((ap.radius as f32) * 0.72).clamp(4.0, 20.0);
+    let aspect = (ap.aspect as f32 / 100.0).clamp(0.65, 1.0);
+    let card_h = 112.0;
+    let card_w = (card_h * aspect).clamp(68.0, 114.0);
+    let title_sz = (18.0 * (ap.title_scale as f32 / 100.0)).clamp(14.0, 24.0);
+
+    let shape_label = if ap.aspect <= 74 {
+        i18n::t(lang, "Tall Poster Box Art", "Formato Verticale Classico")
+    } else if ap.aspect <= 88 {
+        i18n::t(lang, "Wide Poster Tile", "Rettangolare Largo")
+    } else {
+        i18n::t(lang, "Near Square Tile", "Quasi Quadrato")
+    };
+
+    let specimen = column![
+        styled_cover_specimen(card_w, card_h, rad, true, ap.accent, Some(format!("{}%", ap.aspect))),
+        text(i18n::t(lang, "ACTION · ADVENTURE", "AZIONE · AVVENTURA"))
+            .size(10.5)
+            .font(theme::font_bold())
+            .color(pal.accent_bright),
+        text(i18n::t(lang, "Sample Game Title", "Titolo di Esempio"))
+            .size(title_sz)
+            .font(theme::font_bold())
+            .color(Color::WHITE),
+    ]
+    .spacing(5)
+    .align_x(Alignment::Center);
+
+    m1_preview_shell(
+        i18n::t(lang, "CARD ASPECT & TITLE SPECIMEN", "PROPORZIONI E TESTO TITOLI"),
+        row![
+            container(specimen)
+                .width(Length::Fill)
+                .center_x(Length::Fill),
+            column![
+                text(shape_label)
+                    .size(14.5)
+                    .font(theme::font_bold())
+                    .color(Color::WHITE),
+                text(format!(
+                    "{}: {}%  ·  {}: {}%",
+                    i18n::t(lang, "Ratio", "Proporzioni"),
+                    ap.aspect,
+                    i18n::t(lang, "Text", "Testo"),
+                    ap.title_scale
+                ))
+                .size(13)
+                .color(pal.accent_bright),
+            ]
+            .spacing(4)
+            .width(Length::Fixed(185.0)),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .into(),
+    )
+}
+
+fn m1_accent_cluster_preview<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let ap = &app.config.appearance;
+    let pal = theme::palette(ap.accent);
+
+    let active_tab = container(
+        text(i18n::t(lang, "Active Shelf", "Scaffale Attivo"))
+            .size(13)
+            .font(theme::font_bold())
+            .color(Color::WHITE),
+    )
+    .padding([7, 16])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(
+            (0.24 + pal.accent.r * 0.24).min(0.62),
+            (0.18 + pal.accent.g * 0.22).min(0.55),
+            (0.36 + pal.accent.b * 0.28).min(0.75),
+        ))),
+        border: Border {
+            radius: 999.0.into(),
+            width: 1.5,
+            color: pal.accent_bright,
+        },
+        ..Default::default()
+    });
+
+    let focus_card = container(
+        text(i18n::accent_label(lang, ap.accent))
+            .size(13.5)
+            .font(theme::font_bold())
+            .color(pal.accent_bright),
+    )
+    .padding([10, 18])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.16, 0.13, 0.23))),
+        border: Border {
+            radius: 12.0.into(),
+            width: 2.0,
+            color: pal.accent_bright,
+        },
+        ..Default::default()
+    });
+
+    let progress_bar = container(
+        row![
+            container(Space::with_width(Length::FillPortion(68)).height(8)).style(move |_| {
+                container::Style {
+                    background: Some(Background::Color(pal.accent_bright)),
+                    border: Border {
+                        radius: 999.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }),
+            Space::with_width(Length::FillPortion(32)),
+        ]
+        .width(Length::Fill),
+    )
+    .width(Length::Fixed(180.0))
+    .height(8)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.12))),
+        border: Border {
+            radius: 999.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    m1_preview_shell(
+        i18n::t(lang, "LIVE ACCENT UI CLUSTER", "ELEMENTI CON IL COLORE SCELTO"),
+        row![active_tab, focus_card, progress_bar]
+            .spacing(16)
+            .align_y(Alignment::Center)
+            .into(),
+    )
+}
+
+fn m1_backdrop_viewport_preview<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let ap = &app.config.appearance;
+    let pal = theme::palette(ap.accent);
+
+    let wave_bg: Element<'_, Message> = canvas(DefaultThemeBackdrop {
+        preset: ap.theme_preset,
+        time: app.wave_time,
+        parallax: 0.0,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(148.0))
+    .into();
+
+    let mode_overlay: Element<'_, Message> = match ap.backdrop_mode {
+        BackdropMode::Game => container(
+            row![
+                styled_cover_specimen(52.0, 74.0, 10.0, true, ap.accent, None),
                 column![
-                    row![
-                        button(text(i18n::t(lang, "Connect Steam (browser)", "Collega Steam (browser)")).size(13))
-                            .padding([9, 15])
-                            .style(move |_, _| theme::card_button_style(false, false, preset))
-                            .on_press(Message::ConnectSteamBrowser),
-                        button(text(i18n::t(lang, "Connect Epic (Legendary)", "Collega Epic (Legendary)")).size(13))
-                            .padding([9, 15])
-                            .style(move |_, _| theme::card_button_style(false, false, preset))
-                            .on_press(Message::ConnectEpicLegendary),
-                    ]
-                    .spacing(10),
+                    text(i18n::t(lang, "Game Wallpaper Layer", "Sfondo del gioco attivo"))
+                        .size(15)
+                        .font(theme::font_bold())
+                        .color(Color::WHITE),
                     text(i18n::t(
                         lang,
-                        "Connect Steam (browser) is incomplete (opens Steam account page only — use the Web API key below for sync). Connect Epic (Legendary) is experimental (uses console sign-in).",
-                        "Collega Steam (browser) è incompleto (apre solo la pagina Steam — usa la chiave Web API sotto per sincronizzare). Collega Epic (Legendary) è sperimentale.",
+                        "Fills screen behind covers with the active game's artwork",
+                        "Mostra l'artwork del gioco selezionato a tutto schermo dietro le schede",
                     ))
+                    .size(12.5)
+                    .color(Color::from_rgb(0.86, 0.82, 0.94)),
+                ]
+                .spacing(4),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(148.0))
+        .padding([16, 20])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                pal.accent.r * 0.25,
+                pal.accent.g * 0.18,
+                pal.accent.b * 0.34,
+                0.55,
+            ))),
+            ..Default::default()
+        })
+        .into(),
+        BackdropMode::Dark => container(
+            text(i18n::t(lang, "Dimmed Purple Veil", "Viola scuro attenuato"))
+                .size(16)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(148.0))
+        .center_x(Length::Fill)
+        .center_y(148.0)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.05, 0.04, 0.07, 0.62))),
+            ..Default::default()
+        })
+        .into(),
+        BackdropMode::Pure => container(
+            text(i18n::t(lang, "Luminous Theme Waves", "Onde luminose del tema"))
+                .size(16)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(148.0))
+        .center_x(Length::Fill)
+        .center_y(148.0)
+        .into(),
+    };
+
+    let viewport = container(stack![wave_bg, mode_overlay].width(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fixed(148.0))
+        .clip(true)
+        .style(|_| container::Style {
+            border: Border {
+                radius: 13.0.into(),
+                width: 1.2,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            },
+            ..Default::default()
+        });
+
+    m1_preview_shell(
+        i18n::t(lang, "BACKDROP PREVIEW", "ANTEPRIMA SFONDO"),
+        viewport.into(),
+    )
+}
+
+struct MotionMonitorCanvas {
+    time: f32,
+    reduced_motion: bool,
+    fullscreen: bool,
+    preset: AccentPreset,
+}
+
+impl<M> canvas::Program<M> for MotionMonitorCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        use iced::widget::canvas::{Frame, Path, Stroke};
+        let mut frame = Frame::new(renderer, bounds.size());
+        let pal = theme::palette(self.preset);
+
+        let track_y = bounds.height * 0.56;
+        let phase = if self.reduced_motion {
+            0.5
+        } else {
+            0.5 + 0.42 * (self.time * 2.2).sin()
+        };
+
+        // Track
+        let track = Path::rounded_rectangle(
+            Point::new(24.0, track_y - 3.0),
+            Size::new((bounds.width - 48.0).max(20.0), 6.0),
+            3.0.into(),
+        );
+        frame.fill(&track, Color::from_rgba(1.0, 1.0, 1.0, 0.12));
+
+        // Gliding miniature card indicator
+        let card_x = 28.0 + (bounds.width - 96.0).max(20.0) * phase;
+        let card = Path::rounded_rectangle(
+            Point::new(card_x, track_y - 26.0),
+            Size::new(40.0, 52.0),
+            8.0.into(),
+        );
+        frame.fill(&card, Color::from_rgb(0.28, 0.21, 0.42));
+        frame.stroke(&card, Stroke::default().with_width(2.0).with_color(pal.accent_bright));
+
+        // Fullscreen corner brackets when fullscreen enabled
+        if self.fullscreen {
+            let b_col = Color::from_rgb(0.494, 0.886, 0.659);
+            let st = Stroke::default().with_width(2.2).with_color(b_col);
+            let m = 10.0;
+            let len = 14.0;
+            let w = bounds.width;
+            let h = bounds.height;
+            for pts in [
+                [(m, m + len), (m, m), (m + len, m)],
+                [(w - m - len, m), (w - m, m), (w - m, m + len)],
+                [(m, h - m - len), (m, h - m), (m + len, h - m)],
+                [(w - m - len, h - m), (w - m, h - m), (w - m, h - m - len)],
+            ] {
+                let p = Path::new(|b| {
+                    b.move_to(Point::new(pts[0].0, pts[0].1));
+                    b.line_to(Point::new(pts[1].0, pts[1].1));
+                    b.line_to(Point::new(pts[2].0, pts[2].1));
+                });
+                frame.stroke(&p, st);
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+fn m1_motion_monitor_preview<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let ap = &app.config.appearance;
+    let full = app.config.display.start_fullscreen;
+    let monitor = container(
+        canvas(MotionMonitorCanvas {
+            time: app.wave_time,
+            reduced_motion: ap.reduced_motion,
+            fullscreen: full,
+            preset: ap.accent,
+        })
+        .width(Length::Fixed(240.0))
+        .height(Length::Fixed(128.0)),
+    )
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.055, 0.043, 0.082))),
+        border: Border {
+            radius: 12.0.into(),
+            width: 1.5,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+        },
+        ..Default::default()
+    });
+
+    m1_preview_shell(
+        i18n::t(lang, "SCREEN & MOTION SPECIMEN", "SCHERMO E ANIMAZIONI"),
+        row![
+            monitor,
+            column![
+                text(if full {
+                    i18n::t(lang, "Borderless Fullscreen", "Schermo Intero")
+                } else {
+                    i18n::t(lang, "Windowed Mode", "Finestra")
+                })
+                .size(15)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+                text(if ap.reduced_motion {
+                    i18n::t(lang, "Instant Snaps (Animations Off)", "Passaggi istantanei (Animazioni off)")
+                } else {
+                    i18n::t(lang, "Smooth 360 Hz Glide Active", "Scorrimento fluido attivo")
+                })
+                .size(13.5)
+                .color(Color::from_rgb(0.494, 0.886, 0.659)),
+            ]
+            .spacing(6),
+        ]
+        .spacing(20)
+        .align_y(Alignment::Center)
+        .into(),
+    )
+}
+
+fn m1_clock_hero_preview<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let ap = &app.config.appearance;
+    let pal = theme::palette(ap.accent);
+
+    let specimen: Element<'_, Message> = if !ap.show_clock {
+        container(
+            text(i18n::t(lang, "Clock Hidden", "Orologio Nascosto"))
+                .size(20)
+                .font(theme::font_bold())
+                .color(theme::TEXT_MUTED),
+        )
+        .padding([12, 20])
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
+            border: Border {
+                radius: 12.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+            },
+            ..Default::default()
+        })
+        .into()
+    } else {
+        let now_str = topbar::format_clock_display(ap, lang, &chrono::Local::now());
+        let hero_sz = match ap.clock_size {
+            ClockSize::Small => 22.0,
+            ClockSize::Medium => 30.0,
+            ClockSize::Large => 38.0,
+        };
+        let clock_lbl = text(now_str)
+            .size(hero_sz)
+            .font(theme::font_bold())
+            .color(Color::WHITE);
+        match ap.clock_style {
+            ClockStyle::Pill => container(clock_lbl)
+                .padding([12, 22])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.16, 0.13, 0.24, 0.90))),
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: 1.4,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                    },
+                    ..Default::default()
+                })
+                .into(),
+            ClockStyle::Plain => container(clock_lbl).padding([8, 4]).into(),
+        }
+    };
+
+    // 16:9 Screen Corner Radar showing exact screen corner placement
+    let pill_badge = |active: bool| {
+        container(
+            text(if active { "12:00" } else { "" })
+                .size(9.5)
+                .font(theme::font_bold())
+                .color(Color::from_rgb(0.10, 0.08, 0.14)),
+        )
+        .width(if active { 46 } else { 1 })
+        .height(if active { 18 } else { 1 })
+        .center_x(if active { 46 } else { 1 })
+        .center_y(if active { 18 } else { 1 })
+        .style(move |_| container::Style {
+            background: if active {
+                Some(Background::Color(pal.accent_bright))
+            } else {
+                None
+            },
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    };
+
+    let radar = container(
+        column![
+            row![
+                pill_badge(ap.show_clock && ap.clock_position == ClockPosition::TopLeft),
+                Space::with_width(Length::Fill),
+                pill_badge(ap.show_clock && ap.clock_position == ClockPosition::TopRight),
+            ],
+            Space::with_height(Length::Fill),
+            row![
+                Space::with_width(Length::Fill),
+                container(Space::with_width(22).height(30)).style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.09))),
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                container(Space::with_width(28).height(38)).style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.18))),
+                    border: Border {
+                        radius: 5.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                container(Space::with_width(22).height(30)).style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.09))),
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                Space::with_width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            Space::with_height(Length::Fill),
+            row![
+                Space::with_width(Length::Fill),
+                pill_badge(ap.show_clock && ap.clock_position == ClockPosition::BottomRight),
+            ],
+        ]
+        .padding(9)
+        .height(Length::Fill),
+    )
+    .width(Length::Fixed(186.0))
+    .height(Length::Fixed(106.0))
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.055, 0.043, 0.082))),
+        border: Border {
+            radius: 12.0.into(),
+            width: 1.5,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+        },
+        ..Default::default()
+    });
+
+    m1_preview_shell(
+        i18n::t(lang, "LIVE CLOCK & SCREEN CORNER", "OROLOGIO DAL VIVO E POSIZIONE"),
+        row![
+            container(specimen).width(Length::Fill),
+            radar,
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center)
+        .into(),
+    )
+}
+
+fn library_3d_preview_diorama<'a>(app: &GameshelfApp) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let pal = theme::palette(app.config.appearance.accent);
+    let sample_titles: Vec<String> = app
+        .games
+        .iter()
+        .filter(|g| !app.config.ui.hidden.contains(&g.id))
+        .take(6)
+        .map(|g| g.title.chars().take(11).collect())
+        .collect();
+
+    let case_box = |idx: usize, tilted_hero: bool| -> Element<'_, Message> {
+        let lbl = sample_titles
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| format!("Game {}", idx + 1));
+        let (w, h) = if tilted_hero { (64.0, 86.0) } else { (28.0, 74.0) };
+        container(
+            container(
+                text(lbl)
+                    .size(if tilted_hero { 10.5 } else { 8.5 })
+                    .font(theme::font_bold())
+                    .color(Color::WHITE)
+                    .align_x(Alignment::Center),
+            )
+            .width(w)
+            .height(h)
+            .padding(4)
+            .center_x(w)
+            .center_y(h),
+        )
+        .width(w)
+        .height(h)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(if tilted_hero {
+                Color::from_rgb(0.28, 0.20, 0.42)
+            } else {
+                Color::from_rgb(
+                    0.16 + (idx as f32 * 0.02),
+                    0.12,
+                    0.24 + ((idx % 3) as f32 * 0.03),
+                )
+            })),
+            border: Border {
+                radius: 5.0.into(),
+                width: if tilted_hero { 1.8 } else { 1.0 },
+                color: if tilted_hero {
+                    pal.accent_bright
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                },
+            },
+            ..Default::default()
+        })
+        .into()
+    };
+
+    let shelf_plank = |cases: Element<'a, Message>| -> Element<'a, Message> {
+        column![
+            cases,
+            container(Space::with_width(Length::Fill).height(8)).style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.23, 0.17, 0.31))),
+                border: Border {
+                    radius: 4.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+                },
+                ..Default::default()
+            }),
+        ]
+        .spacing(0)
+        .width(Length::Fill)
+        .into()
+    };
+
+    let tier1 = shelf_plank(
+        row![
+            case_box(0, false),
+            case_box(1, false),
+            case_box(2, true),
+            case_box(3, false),
+        ]
+        .spacing(10)
+        .align_y(Alignment::End)
+        .into(),
+    );
+    let tier2 = shelf_plank(
+        row![
+            case_box(4, false),
+            case_box(5, false),
+            container(
+                text(i18n::t(lang, "3D Room View", "Vista Stanza 3D"))
+                    .size(11)
+                    .font(theme::font_bold())
+                    .color(pal.accent_bright),
+            )
+            .padding([6, 12]),
+        ]
+        .spacing(12)
+        .align_y(Alignment::End)
+        .into(),
+    );
+
+    container(
+        row![
+            container(
+                column![tier1, tier2]
+                    .spacing(16)
+                    .width(Length::Fill),
+            )
+            .width(Length::Fixed(270.0))
+            .padding([16, 18])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.068, 0.052, 0.105))),
+                border: Border {
+                    radius: 12.0.into(),
+                    width: 1.2,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                },
+                ..Default::default()
+            }),
+            column![
+                text(i18n::t(lang, "CONCEPT · TO BE IMPLEMENTED", "ANTEPRIMA CONCETTO · DA IMPLEMENTARE"))
                     .size(11.5)
-                    .color(theme::TEXT_MUTED),
-                    text(format!("Steam: {steam_status}  ·  Epic: {epic_status}"))
-                        .size(12.5)
-                        .color(pal.accent_bright),
-                    row![
-                        checkbox(i18n::t(lang, "Steam games", "Giochi Steam"), app.config.steam.enabled)
-                            .on_toggle(Message::ToggleSteam),
-                        checkbox("Epic Games", app.config.stores.epic)
-                            .on_toggle(Message::ToggleEpic),
-                        checkbox("GOG", app.config.stores.gog)
-                            .on_toggle(Message::ToggleGog),
-                        checkbox("Ubisoft", app.config.stores.ubisoft)
-                            .on_toggle(Message::ToggleUbisoft),
-                        checkbox("EA App", app.config.stores.ea)
-                            .on_toggle(Message::ToggleEa),
-                        checkbox("Xbox", app.config.stores.xbox)
-                            .on_toggle(Message::ToggleXbox),
-                    ]
-                    .spacing(16),
-                    text(i18n::t(
-                        lang,
-                        "Non-Steam stores (Epic, GOG, Ubisoft, EA, Xbox) are partial: they scan locally installed games only, without achievements or full owned-library sync.",
-                        "I negozi non-Steam (Epic, GOG, Ubisoft, EA, Xbox) sono parziali: scansionano solo i giochi installati in locale, senza obiettivi o libreria completa.",
-                    ))
-                    .size(11.5)
-                    .color(theme::TEXT_MUTED),
-                    row![
-                        button(text(i18n::t(lang, "Edit Steam Web API key", "Modifica chiave Steam Web API")).size(12.5))
-                            .padding([8, 14])
-                            .style(move |_, _| theme::card_button_style(false, false, preset))
-                            .on_press(Message::OpenKeyboard(KeyboardTarget::SteamApiKey)),
-                        text(if app.config.steam.web_api_key.is_empty() {
-                            i18n::t(lang, "Not set", "Non impostata")
-                        } else {
-                            i18n::t(lang, "Configured", "Configurata")
-                        })
-                        .size(12.5)
+                    .font(theme::font_bold())
+                    .color(Color::from_rgb(0.992, 0.855, 0.365)),
+                text(i18n::t(
+                    lang,
+                    "Physical Virtual Library Room",
+                    "Stanza con Scaffali Fisici",
+                ))
+                .size(18)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+                text(i18n::t(
+                    lang,
+                    "Each shelf tier holds real 3D boxes matching your installed games and categories so you can browse like a real collection.",
+                    "Ogni ripiano mostrerà le custodie reali dei tuoi giochi e delle tue categorie, come su una libreria fisica da esplorare.",
+                ))
+                .size(13.5)
+                .line_height(1.45)
+                .color(theme::TEXT_MUTED),
+            ]
+            .spacing(6)
+            .width(Length::Fill),
+        ]
+        .spacing(22)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([18, 20])
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.086, 0.067, 0.125))),
+        border: Border {
+            radius: 16.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(0.984, 0.749, 0.141, 0.24),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn stage_box<'a>(app: &GameshelfApp, body: Element<'a, Message>) -> Element<'a, Message> {
+    let pal = theme::palette(app.config.appearance.accent);
+    let in_stage = app.studio_pane == StudioPane::Stage;
+    container(body)
+        .width(Length::Fill)
+        .padding([22, 24])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.098, 0.078, 0.141))),
+            border: Border {
+                radius: 16.0.into(),
+                width: if in_stage { 1.6 } else { 1.0 },
+                color: if in_stage {
+                    pal.accent_bright
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                },
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+// Removed inline_reset_row in favor of per-submenu scoped_reset_row.
+
+fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
+    let lang = app.config.language;
+    let preset = app.config.appearance.accent;
+    let pal = theme::palette(preset);
+    let ap = &app.config.appearance;
+    let wp = &app.config.wallpaper_search;
+    let in_stage = app.studio_pane == StudioPane::Stage;
+
+    let stage_badge = container(
+        text(i18n::t(lang, "DETAILS & CONTROLS", "DETTAGLI E CONTROLLI"))
+            .size(12)
+            .font(theme::font_bold())
+            .color(if in_stage {
+                Color::WHITE
+            } else {
+                pal.accent_bright
+            }),
+    )
+    .padding([5, 13])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(if in_stage {
+            Color::from_rgb(0.28, 0.21, 0.41)
+        } else {
+            Color::from_rgb(0.15, 0.115, 0.22)
+        })),
+        border: Border {
+            radius: 999.0.into(),
+            width: 1.0,
+            color: pal.accent_bright,
+        },
+        ..Default::default()
+    });
+
+    let desc_el: Element<'_, Message> = match item {
+        StudioItem::CoverSize => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Controls how large every game cover appears on your shelves. Larger covers read better from couch distance; smaller covers show more titles at once.",
+                    "Regola la grandezza delle copertine sugli scaffali. Più grandi sono più comode dal divano; più piccole mostrano più giochi insieme.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::CornerRadius => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Adjusts how rounded the four corners of every game card appear across the shelf.",
+                    "Regola quanto sono arrotondati gli angoli di tutte le copertine sugli scaffali.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::CardSpacing => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Sets the horizontal gap separating neighboring game covers on screen.",
+                    "Imposta la distanza orizzontale tra una copertina e l'altra sullo scaffale.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::SelectedPopOut => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Controls how much larger the centered game pops forward compared to adjacent titles.",
+                    "Decide quanto si ingrandisce la copertina selezionata al centro rispetto a quelle vicine.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::CoverShapeAndTitles => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Adjusts cover proportions (from tall vertical box art to square tiles) and scales the title text shown underneath.",
+                    "Regola le proporzioni delle copertine (da verticale a quadrata) e la grandezza del titolo sotto la scheda.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::AccentColor => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Changes the signature accent color used for focused rims, sliders, pills, and active shelf tabs.",
+                    "Cambia il colore principale usato per bordi attivi, cursori, pulsanti e schede selezionate.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::BackgroundStyle => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Switch between each game's real wallpaper behind the shelf, a darker tinted backdrop, or the animated theme background.",
+                    "Scegli se mostrare lo sfondo reale del gioco selezionato, una tinta più scura oppure lo sfondo animato del tema.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::DisplayAndAnimations => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Open Gameshelf in borderless fullscreen on startup, or disable smooth carousel glides and crossfades for instant snaps.",
+                    "Avvia Gameshelf a schermo intero senza bordi oppure disattiva scorrimenti e dissolvenze per passare subito da una scheda all'altra.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::Library3dEnvironment => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Upcoming interactive view: browse a virtual 3D room where your games sit on physical shelves matching your real library.",
+                    "Funzione in arrivo: esplora una stanza 3D con i tuoi giochi disposti su veri scaffali fisici che rispecchiano la tua libreria.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::ClockTimeFormat => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Show or hide the live clock on the main shelf and switch between 12-hour (AM/PM) and 24-hour time with optional seconds.",
+                    "Mostra o nascondi l'orologio sullo scaffale principale e scegli tra formato 12 ore, 24 ore e secondi visibili.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::ClockDateAndStyle => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Add today's date next to the clock and pick either a frosted pill frame or clean floating text.",
+                    "Aggiungi la data di oggi vicino all'ora e scegli tra il riquadro a pillola o solo testo pulito.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::ClockSizeAndPosition => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Set how large the clock appears and move it to your preferred corner of the shelf screen.",
+                    "Imposta la grandezza dell'orologio e scegli in quale angolo dello schermo posizionarlo.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::ManageShelves => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("First stop for organizing your top bar: reorder tabs Left/Right, toggle visibility, or add shelves with ", false),
+                    ("+ NEW CATEGORY", true),
+                    (" and ", false),
+                    ("IMPORT STEAM TAGS", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Riordina le schede della barra in alto, scegli quali mostrare oppure aggiungine di nuove con ", false),
+                    ("+ NUOVA CATEGORIA", true),
+                    (" e ", false),
+                    ("IMPORTA DA STEAM", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::SortAndFilter => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Configure every option for a single shelf or category in one place: Sort Order, Quick Filter, Visibility, Auto-Hide Empty (Uncategorized), plus ", false),
+                    ("RENAME", true),
+                    (" and ", false),
+                    ("DELETE", true),
+                    (" for custom categories.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Configura tutte le opzioni di un singolo scaffale o categoria in un posto solo: ordine, filtro rapido, visibilità, nascondi automatica se vuota, ", false),
+                    ("RINOMINA", true),
+                    (" ed ", false),
+                    ("ELIMINA", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::StartupShelfPlanned => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Upcoming option: choose which shelf opens automatically every time you start Gameshelf (Home, Switch, PC, or a custom category).",
+                    "Funzione in arrivo: scegli quale scaffale aprire automaticamente all'avvio di Gameshelf (Home, Switch, PC o una categoria).",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::SteamSetup => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Configure your Steam folder and optional Web API key so installed and owned games sync when you open the app or press ", false),
+                    ("RESCAN LIBRARY", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Configura la cartella di Steam e l'eventuale chiave Web API per sincronizzare i giochi installati o posseduti all'avvio o premendo ", false),
+                    ("SCANSIONA ORA", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::OtherPcStores => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Choose which other PC launchers Gameshelf checks for locally installed games. Cloud sync for uninstalled games on these stores is partial or planned.",
+                    "Scegli da quali altri launcher PC rilevare i giochi installati sul computer. La libreria cloud non installata per questi store non è ancora completa.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::ScanAndManualExe => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Refresh your entire library immediately with ", false),
+                    ("RESCAN LIBRARY", true),
+                    (", or manually add any standalone game ", false),
+                    (".exe", true),
+                    (" to the Switch shelf with ", false),
+                    ("ADD TO SWITCH", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Aggiorna subito l'intera libreria con ", false),
+                    ("SCANSIONA ORA", true),
+                    (", oppure aggiungi a mano un gioco ", false),
+                    (".exe", true),
+                    (" allo scaffale Switch con ", false),
+                    ("AGGIUNGI A SWITCH", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::RestoreHiddenGames => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Lists every title you previously removed from your shelves using ", false),
+                    ("HIDE", true),
+                    (" inside ", false),
+                    ("MANAGE GAME", true),
+                    (". Pressing ", false),
+                    ("RESTORE ALL", true),
+                    (" brings them back immediately without changing local files.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Mostra tutti i giochi rimossi dagli scaffali con il tasto ", false),
+                    ("NASCONDI", true),
+                    (" dentro ", false),
+                    ("GESTISCI", true),
+                    (". Premendo ", false),
+                    ("RIPRISTINA TUTTI", true),
+                    (" tornano subito visibili senza toccare i file locali.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::EmulatorsAndScan => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Automatically finds installed console emulators (Dolphin, Cemu, PCSX2, RPCS3, Eden) and adds their detected ROMs as dedicated shelves.",
+                    "Cerca automaticamente gli emulatori installati (Dolphin, Cemu, PCSX2, RPCS3, Eden) e crea uno scaffale dedicato per le rispettive ROM.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::CustomRomFoldersPlanned => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Upcoming feature: pick custom emulator executables, ROM folders, and per-emulator launch arguments yourself.",
+                    "Funzione in arrivo: scegli manualmente gli eseguibili degli emulatori, le cartelle delle ROM e i parametri di avvio.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::AutoScanSchedulePlanned => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Upcoming feature: choose whether library detection runs only on launch, on a background timer, or manually.",
+                    "Funzione in arrivo: scegli se scansionare la libreria solo all'avvio, a intervalli regolari oppure solo manualmente.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::DownloadsTrackerPlanned => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Upcoming Downloads Hub: monitor active installs and updates with real-time download speed and progress bars on New Games covers.",
+                    "Funzione in arrivo: segui installazioni e aggiornamenti in tempo reale con velocità e barre di avanzamento direttamente sulle copertine.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::WallpaperQuality => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Sets the minimum resolution and target aspect ratio applied every time you press ", false),
+                    ("FIND NEW", true),
+                    (" in ", false),
+                    ("WALLPAPERS", true),
+                    (". Low-resolution thumbnails under 1000 px wide are always blocked.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Imposta la risoluzione minima e il formato usati quando premi ", false),
+                    ("CERCA NUOVO", true),
+                    (" nella sezione ", false),
+                    ("SFONDI", true),
+                    (". Le miniature sotto i 1000 px di larghezza vengono sempre scartate.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::WallpaperSources => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Choose which online catalogs ", false),
+                    ("FIND NEW", true),
+                    (" searches (including real Internet search on Wallhaven, plus Steam, GOG, Nintendo, and SteamGridDB) and whether previously rejected images stay skipped.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Scegli dove ", false),
+                    ("CERCA NUOVO", true),
+                    (" cerca gli sfondi (ricerca web su Wallhaven oltre ai cataloghi Steam, GOG, Nintendo e SteamGridDB) e se saltare quelli già scartati.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::SteamGridDbKey => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Add an optional free SteamGridDB API key so ", false),
+                    ("FIND NEW", true),
+                    (" can pull curated HD hero artwork for Switch, emulator, and non-Steam games.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Inserisci una chiave API gratuita di SteamGridDB per permettere a ", false),
+                    ("CERCA NUOVO", true),
+                    (" di trovare sfondi ufficiali HD anche per Switch, emulatori e giochi non Steam.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::MutedReminders => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Games where you clicked Don't remind me again appear below, separated by alert type, so you can re-enable single alerts or press ", false),
+                    ("UNMUTE ALL", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("I giochi in cui hai disattivato gli avvisi compaiono qui sotto divisi per tipo, così puoi riattivarli uno per uno oppure usare ", false),
+                    ("RIATTIVA TUTTI", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::AudioAndVolume => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Turn controller navigation sound effects on or off and control overall UI sound volume.",
+                    "Attiva o disattiva gli effetti sonori dei menu e regola il volume generale.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::SoundPacksPlanned => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Upcoming sound customization: switch between Minimal, Console, and Retro audio themes with separate menu and launch levels.",
+                    "Funzione in arrivo: scegli tra temi sonori Minimal, Console o Retro e regola separatamente i suoni dei menu e dell'avvio.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::Language => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Switches all menus, notifications, dates, and store game genres immediately between English and Italiano.",
+                    "Cambia subito la lingua di tutta l'interfaccia, delle date, degli avvisi e dei generi dei giochi.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::ControllerAndInGame => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Hold both thumbsticks (L3 + R3) while playing to exit emulators or custom games back to Gameshelf. Does not close Steam or other PC store titles.",
+                    "Tieni premuti entrambi gli stick (L3 + R3) mentre giochi per chiudere emulatori o titoli manuali e tornare subito su Gameshelf (non chiude i giochi Steam o di altri store PC).",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::ControllerOverridesPlanned => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Upcoming controller options: manually lock button prompts to Xbox/PlayStation/Nintendo, tune stick deadzone, and toggle rumble.",
+                    "Funzione in arrivo: scegli manualmente lo stile dei tasti (Xbox/PlayStation/Nintendo), regola la zona morta degli stick e attiva la vibrazione.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::AchievementPopupsPlanned => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Upcoming overlay: show an unobtrusive notification inside your game the moment a Steam achievement unlocks.",
+                    "Funzione in arrivo: mostra una notifica elegante sullo schermo mentre giochi appena sblocchi un obiettivo.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::PauseWhilePlaying => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Minimizes Gameshelf, stops frame rendering (0% GPU/CPU), and frees cached cover memory while a game is running, then restores instantly on exit.",
+                    "Riduce a zero l'uso di GPU e CPU e libera le immagini in memoria mentre stai giocando, poi riapre subito Gameshelf appena esci dal gioco.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::SteamLaunchBehavior => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Starts Steam without pop-up chat/store windows and optionally keeps Steam pre-loaded in the background for noticeably faster game launches.",
+                    "Avvia Steam in modo silenzioso evitando chat e finestre inutili, con possibilità di pre-caricarlo all'apertura per avviare i giochi più velocemente.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::SetupAndBackup => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Re-open the initial language & store guide with ", false),
+                    ("RUN SETUP WIZARD", true),
+                    (", or jump straight to your saved config, covers, and wallpapers using ", false),
+                    ("OPEN FOLDER", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Riapri la guida iniziale per lingua e launcher con ", false),
+                    ("AVVIA GUIDA", true),
+                    (", oppure apri subito la cartella locale con configurazione, copertine e sfondi premendo ", false),
+                    ("APRI CARTELLA", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::LibraryBackupPlanned => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Upcoming backup tool: save or restore a single portable archive containing your categories, custom covers, wallpapers, and settings.",
+                    "Funzione in arrivo: salva o ripristina in un unico archivio portatile le tue categorie, copertine, sfondi e impostazioni.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+    };
+
+    let caution_el: Option<Element<'_, Message>> = match item {
+        StudioItem::SteamSetup if !app.config.steam.enabled => Some(caution_banner(
+            i18n::t(lang, "STEAM DISABLED", "STEAM DISATTIVATO"),
+            &[(
+                i18n::t(
+                    lang,
+                    "With Steam scanning turned off, all Steam games remain hidden from Home, PC, and Search until turned back on.",
+                    "Con Steam disattivato tutti i giochi Steam restano nascosti dagli scaffali e dalla Ricerca finché non lo riattivi.",
+                ),
+                false,
+            )],
+        )),
+        StudioItem::SteamSetup => Some(caution_banner(
+            i18n::t(lang, "NOTE ON STEAM SCANNING", "NOTA SU STEAM"),
+            &[(
+                i18n::t(
+                    lang,
+                    "Turning off Steam hides your Steam games from all shelves without deleting any game files or categories.",
+                    "Disattivare Steam nasconde i giochi Steam dagli scaffali senza eliminare salvataggi, file o categorie.",
+                ),
+                false,
+            )],
+        )),
+        StudioItem::WallpaperQuality => match lang {
+            Lang::En => Some(caution_banner(
+                "FILTER NOTE",
+                &[
+                    ("Selecting 4K or a strict ratio while disabling lower-resolution fallback can cause ", false),
+                    ("FIND NEW", true),
+                    (" to return zero wallpapers for older or indie titles.", false),
+                ],
+            )),
+            Lang::It => Some(caution_banner(
+                "NOTA SUI FILTRI",
+                &[
+                    ("Impostare 4K o proporzioni molto rigide disattivando le risoluzioni più basse può far fallire ", false),
+                    ("CERCA NUOVO", true),
+                    (" sui titoli più vecchi o indie.", false),
+                ],
+            )),
+        },
+        StudioItem::ControllerAndInGame => match lang {
+            Lang::En => Some(caution_banner(
+                "UNSAVED PROGRESS WARNING",
+                &[(
+                    "Holding L3 + R3 force-closes the emulator or game immediately — save your game first so unsaved progress is not lost.",
+                    false,
+                )],
+            )),
+            Lang::It => Some(caution_banner(
+                "ATTENZIONE AI SALVATAGGI",
+                &[(
+                    "Tenere premuto L3 + R3 chiude subito il gioco o l'emulatore: salva sempre la partita prima di usarlo per non perdere i progressi.",
+                    false,
+                )],
+            )),
+        },
+        StudioItem::PauseWhilePlaying => Some(caution_banner(
+            i18n::t(lang, "WHAT THIS DOES", "EFFETTO DURANTE IL GIOCO"),
+            &[(
+                i18n::t(
+                    lang,
+                    "While minimized during gameplay, cached cover thumbnails are cleared and reload cleanly in a few milliseconds when you return.",
+                    "Quando il gioco si chiude e Gameshelf torna in primo piano, le copertine vengono ricaricate automaticamente in pochi millisecondi.",
+                ),
+                false,
+            )],
+        )),
+        _ => None,
+    };
+
+    let controls_box: Element<'_, Message> = match item {
+        StudioItem::CoverSize => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Cover Scale", "Scala copertine"),
+                    None,
+                    big_slider(
+                        ap.cover_size,
+                        75..=135,
+                        format!("{}%", ap.cover_size),
+                        preset,
+                        Message::SetCoverSize,
+                    ),
+                ),
+                row![
+                    text(i18n::t(lang, "Quick presets:", "Scelte rapide:"))
+                        .size(13)
                         .color(theme::TEXT_MUTED),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "Compact (85%)", "Compatte (85%)"),
+                        if ap.cover_size == 85 { BtnVariant::Primary } else { BtnVariant::Normal },
+                        preset,
+                        Some(Message::SetCoverSize(85)),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "Default (108%)", "Predefinite (108%)"),
+                        if ap.cover_size == 108 { BtnVariant::Primary } else { BtnVariant::Normal },
+                        preset,
+                        Some(Message::SetCoverSize(108)),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "Large (125%)", "Grandi (125%)"),
+                        if ap.cover_size == 125 { BtnVariant::Primary } else { BtnVariant::Normal },
+                        preset,
+                        Some(Message::SetCoverSize(125)),
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                scoped_reset_row(app, 1, AppearanceResetScope::CoverSize),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::CornerRadius => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Corner Radius", "Raggio angoli"),
+                    None,
+                    big_slider(
+                        ap.radius,
+                        4..=30,
+                        format!("{} px", ap.radius),
+                        preset,
+                        Message::SetRadius,
+                    ),
+                ),
+                row![
+                    text(i18n::t(lang, "Quick presets:", "Scelte rapide:"))
+                        .size(13)
+                        .color(theme::TEXT_MUTED),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "Sharp (6 px)", "Squadrati (6 px)"),
+                        if ap.radius == 6 { BtnVariant::Primary } else { BtnVariant::Normal },
+                        preset,
+                        Some(Message::SetRadius(6)),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "Balanced (16 px)", "Bilanciati (16 px)"),
+                        if ap.radius == 16 { BtnVariant::Primary } else { BtnVariant::Normal },
+                        preset,
+                        Some(Message::SetRadius(16)),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "Soft (26 px)", "Morbido (26 px)"),
+                        if ap.radius == 26 { BtnVariant::Primary } else { BtnVariant::Normal },
+                        preset,
+                        Some(Message::SetRadius(26)),
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                scoped_reset_row(app, 1, AppearanceResetScope::CornerRadius),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::CardSpacing => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Space Between Covers", "Spazio tra le schede"),
+                    None,
+                    big_slider(
+                        ap.spacing,
+                        12..=64,
+                        format!("{} px", ap.spacing),
+                        preset,
+                        Message::SetSpacing,
+                    ),
+                ),
+                scoped_reset_row(app, 1, AppearanceResetScope::CardSpacing),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::SelectedPopOut => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Selected Cover Pop-Out", "Ingrandimento al centro"),
+                    None,
+                    big_slider(
+                        ap.focus_scale,
+                        105..=140,
+                        format!("{}%", ap.focus_scale),
+                        preset,
+                        Message::SetFocusScale,
+                    ),
+                ),
+                scoped_reset_row(app, 1, AppearanceResetScope::SelectedPopOut),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::CoverShapeAndTitles => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Cover Proportions", "Proporzioni copertine"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Lower percentages look taller like box art; 100% is square",
+                            "Valori più bassi creano copertine più verticali; 100% le rende quadrate",
+                        )
+                        .to_string(),
+                    ),
+                    big_slider(
+                        ap.aspect,
+                        65..=100,
+                        format!("{}%", ap.aspect),
+                        preset,
+                        Message::SetAspect,
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Game Title Size", "Dimensione dei titoli"),
+                    None,
+                    big_slider(
+                        ap.title_scale,
+                        80..=130,
+                        format!("{}%", ap.title_scale),
+                        preset,
+                        Message::SetTitleScale,
+                    ),
+                ),
+                scoped_reset_row(app, 2, AppearanceResetScope::CoverShapeAndTitles),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::AccentColor => {
+            let mut swatches = row![].spacing(10).align_y(Alignment::Center);
+            for a_preset in [
+                AccentPreset::Lavender,
+                AccentPreset::Violet,
+                AccentPreset::Rose,
+                AccentPreset::Mint,
+            ] {
+                let selected = ap.accent == a_preset;
+                let pal_i = theme::palette(a_preset);
+                swatches = swatches.push(
+                    button(
+                        row![
+                            container(Space::with_width(20).height(20)).style(move |_| {
+                                container::Style {
+                                    background: Some(Background::Color(pal_i.accent)),
+                                    border: Border {
+                                        radius: 6.0.into(),
+                                        width: 1.2,
+                                        color: Color::WHITE,
+                                    },
+                                    ..Default::default()
+                                }
+                            }),
+                            text(i18n::accent_label(lang, a_preset))
+                                .size(14)
+                                .font(theme::font_bold())
+                                .color(Color::WHITE),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([10, 14])
+                    .style(move |_, _| button::Style {
+                        background: Some(Background::Color(if selected {
+                            Color::from_rgb(0.24, 0.18, 0.34)
+                        } else {
+                            Color::from_rgb(0.14, 0.11, 0.20)
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 11.0.into(),
+                            width: if selected { 1.8 } else { 1.0 },
+                            color: if selected {
+                                Color::WHITE
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+                            },
+                        },
+                        ..Default::default()
+                    })
+                    .on_press(Message::SetAccent(a_preset)),
+                );
+            }
+            stage_box(
+                app,
+                column![
+                    stage_row(
+                        app,
+                        0,
+                        i18n::t(lang, "Highlight Color", "Colore d'accento"),
+                        None,
+                        swatches.into(),
+                    ),
+                    scoped_reset_row(app, 1, AppearanceResetScope::AccentColor),
+                ]
+                .spacing(12)
+                .into(),
+            )
+        }
+        StudioItem::BackgroundStyle => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Shelf Background", "Sfondo dello scaffale"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Selected game uses each title's active wallpaper; other modes show the Night Purple theme backdrop",
+                            "Sfondo del gioco mostra l'immagine del titolo attivo; le altre opzioni usano lo sfondo animato del tema",
+                        )
+                        .to_string(),
+                    ),
+                    segmented_bar(
+                        vec![
+                            (
+                                i18n::backdrop_label(lang, BackdropMode::Game).to_string(),
+                                ap.backdrop_mode == BackdropMode::Game,
+                                Message::SetBackdropMode(BackdropMode::Game),
+                            ),
+                            (
+                                i18n::backdrop_label(lang, BackdropMode::Dark).to_string(),
+                                ap.backdrop_mode == BackdropMode::Dark,
+                                Message::SetBackdropMode(BackdropMode::Dark),
+                            ),
+                            (
+                                i18n::backdrop_label(lang, BackdropMode::Pure).to_string(),
+                                ap.backdrop_mode == BackdropMode::Pure,
+                                Message::SetBackdropMode(BackdropMode::Pure),
+                            ),
+                        ],
+                        preset,
+                    ),
+                ),
+                scoped_reset_row(app, 1, AppearanceResetScope::BackgroundStyle),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::DisplayAndAnimations => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Start in Fullscreen", "Avvia a schermo intero"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Takes effect immediately and saves for the next app launch",
+                            "Ha effetto immediato e resta salvato per i prossimi avvii",
+                        )
+                        .to_string(),
+                    ),
+                    toggle_switch(
+                        app.config.display.start_fullscreen,
+                        Message::ToggleFullscreen(!app.config.display.start_fullscreen),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Disable Animations", "Disattiva animazioni"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Turns off smooth carousel glides, ambient wave motion, and crossfades",
+                            "Disattiva scorrimenti fluidi, onde di sfondo e dissolvenze",
+                        )
+                        .to_string(),
+                    ),
+                    toggle_switch(
+                        ap.reduced_motion,
+                        Message::ToggleReducedMotion(!ap.reduced_motion),
+                    ),
+                ),
+                scoped_reset_row(app, 2, AppearanceResetScope::DisplayAndAnimations),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::Library3dEnvironment => stage_box(
+            app,
+            planned_feature_card(
+                i18n::t(
+                    lang,
+                    "3D Real-Library Environment",
+                    "Stanza con Libreria 3D Reale",
+                ),
+                i18n::t(
+                    lang,
+                    "Walk or pan through a 3D library room with your games displayed on real physical shelves reflecting your actual owned collection.",
+                    "Esplora una stanza 3D dove i tuoi giochi sono esposti su scaffali fisici che rispecchiano la tua libreria reale.",
+                ),
+                lang,
+            ),
+        ),
+        StudioItem::ClockTimeFormat => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Show Clock on Screen", "Mostra orologio sullo schermo"),
+                    None,
+                    toggle_switch(ap.show_clock, Message::ToggleShowClock(!ap.show_clock)),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Hour Format", "Formato orario"),
+                    None,
+                    segmented_bar(
+                        vec![
+                            ("12h (AM/PM)".to_string(), !ap.clock24, Message::ToggleClock24(false)),
+                            ("24h".to_string(), ap.clock24, Message::ToggleClock24(true)),
+                        ],
+                        preset,
+                    ),
+                ),
+                stage_row(
+                    app,
+                    2,
+                    i18n::t(lang, "Show Seconds", "Mostra i secondi"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Includes live seconds beside hours and minutes",
+                            "Mostra anche i secondi accanto a ore e minuti",
+                        )
+                        .to_string(),
+                    ),
+                    toggle_switch(
+                        ap.clock_show_seconds,
+                        Message::ToggleClockSeconds(!ap.clock_show_seconds),
+                    ),
+                ),
+                scoped_reset_row(app, 3, AppearanceResetScope::ClockTimeFormat),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::ClockDateAndStyle => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Show Date Beside Time", "Mostra data"),
+                    None,
+                    segmented_bar(
+                        vec![
+                            (
+                                i18n::t(lang, "Off", "Nascosta").to_string(),
+                                ap.clock_date_mode == ClockDateMode::Off,
+                                Message::SetClockDateMode(ClockDateMode::Off),
+                            ),
+                            (
+                                i18n::t(lang, "Short (Dec 14)", "Breve (14 dic)").to_string(),
+                                ap.clock_date_mode == ClockDateMode::Short,
+                                Message::SetClockDateMode(ClockDateMode::Short),
+                            ),
+                            (
+                                i18n::t(lang, "Weekday (Mon, Dec 14)", "Giorno + Data").to_string(),
+                                ap.clock_date_mode == ClockDateMode::Weekday,
+                                Message::SetClockDateMode(ClockDateMode::Weekday),
+                            ),
+                        ],
+                        preset,
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Clock Style", "Stile grafico"),
+                    None,
+                    segmented_bar(
+                        vec![
+                            (
+                                i18n::t(lang, "Translucent Pill", "Pillola traslucida").to_string(),
+                                ap.clock_style == ClockStyle::Pill,
+                                Message::SetClockStyle(ClockStyle::Pill),
+                            ),
+                            (
+                                i18n::t(lang, "Clean Text Only", "Solo testo").to_string(),
+                                ap.clock_style == ClockStyle::Plain,
+                                Message::SetClockStyle(ClockStyle::Plain),
+                            ),
+                        ],
+                        preset,
+                    ),
+                ),
+                scoped_reset_row(app, 2, AppearanceResetScope::ClockDateAndStyle),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::ClockSizeAndPosition => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Clock Size", "Grandezza orologio"),
+                    None,
+                    segmented_bar(
+                        vec![
+                            (
+                                i18n::t(lang, "Small", "Piccolo").to_string(),
+                                ap.clock_size == ClockSize::Small,
+                                Message::SetClockSize(ClockSize::Small),
+                            ),
+                            (
+                                i18n::t(lang, "Medium", "Medio").to_string(),
+                                ap.clock_size == ClockSize::Medium,
+                                Message::SetClockSize(ClockSize::Medium),
+                            ),
+                            (
+                                i18n::t(lang, "Large", "Grande").to_string(),
+                                ap.clock_size == ClockSize::Large,
+                                Message::SetClockSize(ClockSize::Large),
+                            ),
+                        ],
+                        preset,
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Screen Position", "Angolo sullo schermo"),
+                    None,
+                    segmented_bar(
+                        vec![
+                            (
+                                i18n::t(lang, "Top Right", "In alto a destra").to_string(),
+                                ap.clock_position == ClockPosition::TopRight,
+                                Message::SetClockPosition(ClockPosition::TopRight),
+                            ),
+                            (
+                                i18n::t(lang, "Top Left", "In alto a sinistra").to_string(),
+                                ap.clock_position == ClockPosition::TopLeft,
+                                Message::SetClockPosition(ClockPosition::TopLeft),
+                            ),
+                            (
+                                i18n::t(lang, "Bottom Right", "In basso a destra").to_string(),
+                                ap.clock_position == ClockPosition::BottomRight,
+                                Message::SetClockPosition(ClockPosition::BottomRight),
+                            ),
+                        ],
+                        preset,
+                    ),
+                ),
+                scoped_reset_row(app, 2, AppearanceResetScope::ClockSizeAndPosition),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::SortAndFilter => {
+            let all_shelves =
+                scanners::build_all_candidate_shelves(&app.games, &app.config, &app.history);
+            let target_idx = all_shelves
+                .iter()
+                .position(|s| s.id == app.sort_target_shelf_id)
+                .unwrap_or(0);
+            let target_shelf = all_shelves.get(target_idx);
+            let target_id = target_shelf
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| "home".to_string());
+            let target_name = target_shelf
+                .map(|s| match lang {
+                    Lang::En => s.name_en.as_str(),
+                    Lang::It => s.name_it.as_str(),
+                })
+                .unwrap_or("Home");
+            let prev_id = if all_shelves.is_empty() {
+                "home".to_string()
+            } else {
+                all_shelves[(target_idx + all_shelves.len() - 1) % all_shelves.len()]
+                    .id
+                    .clone()
+            };
+            let next_id = if all_shelves.is_empty() {
+                "home".to_string()
+            } else {
+                all_shelves[(target_idx + 1) % all_shelves.len()].id.clone()
+            };
+            let cur_sort = app
+                .config
+                .ui
+                .sorts
+                .get(&target_id)
+                .copied()
+                .unwrap_or(SortMode::Recent);
+            let cur_filter = app
+                .config
+                .ui
+                .filters
+                .get(&target_id)
+                .copied()
+                .unwrap_or(FilterMode::All);
+            let is_visible = !app.config.ui.hidden_shelves.contains(&target_id);
+
+            let mut rows = column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Selected Shelf / Category", "Scaffale o Categoria"),
+                    target_shelf.map(|s| {
+                        format!(
+                            "{} {}",
+                            s.games.len(),
+                            i18n::t(lang, "games", "giochi")
+                        )
+                    }),
+                    stepper_pill(
+                        target_name,
+                        preset,
+                        Message::SetSortTargetShelf(prev_id),
+                        Message::SetSortTargetShelf(next_id),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Sort Order", "Ordine dei giochi"),
+                    (cur_sort == SortMode::Release).then(|| {
+                        i18n::t(
+                            lang,
+                            "Basic: alphabetical on store release date text",
+                            "Basilare: alfabetico sulla data di uscita",
+                        )
+                        .to_string()
+                    }),
+                    stepper_pill(
+                        i18n::sort_label(lang, cur_sort),
+                        preset,
+                        Message::SetShelfSort(prev_next_sort(cur_sort, false)),
+                        Message::SetShelfSort(prev_next_sort(cur_sort, true)),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    2,
+                    i18n::t(lang, "Filter Games", "Filtra giochi"),
+                    None,
+                    segmented_bar(
+                        vec![
+                            (
+                                i18n::filter_label(lang, FilterMode::All).to_string(),
+                                cur_filter == FilterMode::All,
+                                Message::SetShelfFilter(FilterMode::All),
+                            ),
+                            (
+                                i18n::filter_label(lang, FilterMode::Favorites).to_string(),
+                                cur_filter == FilterMode::Favorites,
+                                Message::SetShelfFilter(FilterMode::Favorites),
+                            ),
+                            (
+                                i18n::filter_label(lang, FilterMode::Played).to_string(),
+                                cur_filter == FilterMode::Played,
+                                Message::SetShelfFilter(FilterMode::Played),
+                            ),
+                            (
+                                i18n::filter_label(lang, FilterMode::Unplayed).to_string(),
+                                cur_filter == FilterMode::Unplayed,
+                                Message::SetShelfFilter(FilterMode::Unplayed),
+                            ),
+                        ],
+                        preset,
+                    ),
+                ),
+                stage_row(
+                    app,
+                    3,
+                    i18n::t(lang, "Show on Top Bar", "Mostra nella barra in alto"),
+                    None,
+                    toggle_switch(is_visible, Message::ToggleShelfVisible(target_id.clone())),
+                ),
+            ]
+            .spacing(12);
+
+            if target_id == "uncategorized" {
+                rows = rows.push(stage_row(
+                    app,
+                    4,
+                    i18n::t(
+                        lang,
+                        "Auto-Hide When Empty",
+                        "Nascondi automaticamente se vuota",
+                    ),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Hides Uncategorized from your top bar when all games belong to a category",
+                            "Nasconde Senza categoria quando tutti i giochi sono già categorizzati",
+                        )
+                        .to_string(),
+                    ),
+                    toggle_switch(
+                        app.config.ui.hide_uncategorized_when_empty,
+                        Message::ToggleHideUncategorizedWhenEmpty,
+                    ),
+                ));
+            } else if let Some(cid) = target_id.strip_prefix("cat:") {
+                let cid_ren = cid.to_string();
+                let cid_del = cid.to_string();
+                rows = rows
+                    .push(stage_row(
+                        app,
+                        4,
+                        i18n::t(lang, "Rename Category", "Rinomina categoria"),
+                        None,
+                        tactile_button(
+                            Some(icons::rename_icon()),
+                            i18n::t(lang, "Rename", "Rinomina"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::OpenKeyboard(KeyboardTarget::RenameCategory(cid_ren))),
+                        ),
+                    ))
+                    .push(stage_row(
+                        app,
+                        5,
+                        i18n::t(lang, "Delete Custom Category", "Elimina categoria"),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Asks first; your games remain safely in Home and store shelves",
+                                "Chiede conferma prima; i tuoi giochi restano intatti negli altri scaffali",
+                            )
+                            .to_string(),
+                        ),
+                        tactile_button(
+                            Some(icons::close_x_icon("#ffb6c3")),
+                            i18n::t(lang, "Delete", "Elimina"),
+                            BtnVariant::Danger,
+                            preset,
+                            Some(Message::RequestDeleteCategory(cid_del)),
+                        ),
+                    ));
+            }
+
+            stage_box(app, rows.into())
+        }
+        StudioItem::ManageShelves => {
+            let all_shelves =
+                scanners::build_all_candidate_shelves(&app.games, &app.config, &app.history);
+            let total = all_shelves.len();
+
+            let top_actions = row![
+                container(stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "New Category", "Nuova categoria"),
+                    None,
+                    tactile_button(
+                        None,
+                        format!("+ {}", i18n::t(lang, "Create", "Crea")),
+                        BtnVariant::Primary,
+                        preset,
+                        Some(Message::OpenKeyboard(KeyboardTarget::NewCategory)),
+                    ),
+                ))
+                .width(Length::FillPortion(1)),
+                container(stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Steam Collections", "Collezioni Steam"),
+                    None,
+                    tactile_button(
+                        Some(icons::library_icon("#ffffff")),
+                        i18n::t(lang, "Import Steam Tags", "Importa da Steam"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::ImportSteamCategories),
+                    ),
+                ))
+                .width(Length::FillPortion(1)),
+            ]
+            .spacing(12);
+
+            // Spacious 2-column rearrangement grid with ZERO overlapping scrollbar
+            let mut grid_rows = column![top_actions].spacing(10);
+            for chunk in all_shelves.chunks(2) {
+                let mut pair_row = row![].spacing(10);
+                for (offset, sh) in chunk.iter().enumerate() {
+                    let base_idx = all_shelves.iter().position(|s| s.id == sh.id).unwrap_or(0);
+                    let _ = offset;
+                    let focused = app.studio_pane == StudioPane::Stage
+                        && app.studio_stage_idx == 2 + base_idx;
+                    let lbl = match lang {
+                        Lang::En => sh.name_en.clone(),
+                        Lang::It => sh.name_it.clone(),
+                    };
+                    let is_hidden = app.config.ui.hidden_shelves.contains(&sh.id);
+                    let is_custom = sh.id.starts_with("cat:");
+                    let kind_txt = if is_custom {
+                        i18n::t(lang, "Custom", "Personale")
+                    } else {
+                        i18n::t(lang, "Built-in", "Predefinito")
+                    };
+
+                    let tile = container(
+                        row![
+                            column![
+                                text(format!("#{} · {lbl}", base_idx + 1))
+                                    .size(14.5)
+                                    .font(theme::font_bold())
+                                    .color(Color::WHITE)
+                                    .wrapping(Wrapping::None),
+                                text(format!(
+                                    "{kind_txt} · {} {}",
+                                    sh.games.len(),
+                                    i18n::t(lang, "games", "giochi")
+                                ))
+                                .size(12)
+                                .color(theme::TEXT_MUTED),
+                            ]
+                            .spacing(3)
+                            .width(Length::Fill),
+                            tactile_button(
+                                None,
+                                if is_hidden {
+                                    i18n::t(lang, "Hidden", "Nascosta")
+                                } else {
+                                    i18n::t(lang, "Visible", "Visibile")
+                                },
+                                if !is_hidden {
+                                    BtnVariant::Primary
+                                } else {
+                                    BtnVariant::Normal
+                                },
+                                preset,
+                                Some(Message::ToggleShelfVisible(sh.id.clone())),
+                            ),
+                            tactile_button(
+                                None,
+                                "↑",
+                                BtnVariant::Normal,
+                                preset,
+                                (base_idx > 0).then(|| Message::MoveShelfUp(sh.id.clone())),
+                            ),
+                            tactile_button(
+                                None,
+                                "↓",
+                                BtnVariant::Normal,
+                                preset,
+                                (base_idx + 1 < total)
+                                    .then(|| Message::MoveShelfDown(sh.id.clone())),
+                            ),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::FillPortion(1))
+                    .padding([12, 14])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(if focused {
+                            Color::from_rgb(0.185, 0.145, 0.265)
+                        } else {
+                            Color::from_rgb(0.125, 0.098, 0.175)
+                        })),
+                        border: Border {
+                            radius: 13.0.into(),
+                            width: if focused { 2.2 } else { 1.0 },
+                            color: if focused {
+                                Color::WHITE
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                            },
+                        },
+                        ..Default::default()
+                    });
+                    pair_row = pair_row.push(tile);
+                }
+                if chunk.len() == 1 {
+                    pair_row = pair_row.push(Space::with_width(Length::FillPortion(1)));
+                }
+                grid_rows = grid_rows.push(pair_row);
+            }
+
+            stage_box(app, grid_rows.into())
+        }
+        StudioItem::StartupShelfPlanned => stage_box(
+            app,
+            planned_feature_card(
+                i18n::t(lang, "Default Startup Shelf", "Scaffale predefinito all'avvio"),
+                i18n::t(
+                    lang,
+                    "Choose which shelf opens automatically when launching Gameshelf (Home, Switch, PC, or a custom shelf).",
+                    "Scegli su quale scheda aprire automaticamente Gameshelf all'avvio.",
+                ),
+                lang,
+            ),
+        ),
+        StudioItem::SteamSetup => {
+            let path_sub = scanners::steam::resolve_steam_path(&app.config.steam)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| {
+                    i18n::t(lang, "Not found automatically", "Non trovata").to_string()
+                });
+            stage_box(
+                app,
+                column![
+                    stage_row(
+                        app,
+                        0,
+                        i18n::t(lang, "Scan Steam Games", "Attiva libreria Steam"),
+                        Some(if app.steam_owned_count > 0 {
+                            format!("{} owned titles", app.steam_owned_count)
+                        } else {
+                            path_sub.clone()
+                        }),
+                        toggle_switch(
+                            app.config.steam.enabled,
+                            Message::ToggleSteam(!app.config.steam.enabled),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        1,
+                        i18n::t(lang, "Steam Install Folder", "Cartella Steam"),
+                        Some(path_sub),
+                        tactile_button(
+                            Some(icons::folder_icon()),
+                            i18n::t(lang, "Browse Folder", "Sfoglia"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::BrowseSteamFolder),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        2,
+                        i18n::t(lang, "Steam Web API Key", "Chiave Steam Web API"),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Lists uninstalled Steam games inside New Games",
+                                "Mostra giochi Steam non installati in Nuovi giochi",
+                            )
+                            .to_string(),
+                        ),
+                        tactile_button(
+                            Some(icons::key_icon("#ffffff")),
+                            if app.config.steam.web_api_key.trim().is_empty() {
+                                i18n::t(lang, "Set API Key", "Imposta chiave")
+                            } else {
+                                i18n::t(lang, "API Key Set", "API configurata")
+                            },
+                            if !app.config.steam.web_api_key.trim().is_empty() {
+                                BtnVariant::Primary
+                            } else {
+                                BtnVariant::Normal
+                            },
+                            preset,
+                            Some(Message::OpenKeyboard(KeyboardTarget::SteamApiKey)),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        3,
+                        i18n::t(lang, "Browser Sign-In", "Accesso via Browser"),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Incomplete: Web API key above is recommended instead",
+                                "Incompleto: consigliata la chiave Web API sopra",
+                            )
+                            .to_string(),
+                        ),
+                        tactile_button(
+                            None,
+                            i18n::t(lang, "Open Browser", "Apri browser"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::ConnectSteamBrowser),
+                        ),
+                    ),
                 ]
                 .spacing(10)
                 .into(),
-            );
-
-            let emu_summary = if app.detected_emulators.is_empty() {
-                i18n::t(
-                    lang,
-                    "Auto-detection active. Any installed emulator (Dolphin, Cemu, PCSX2, RPCS3, Eden…) appears automatically.",
-                    "Rilevamento automatico attivo. Gli emulatori installati (Dolphin, Cemu, PCSX2, RPCS3, Eden…) appariranno da soli.",
-                )
-                .to_string()
+            )
+        }
+        StudioItem::OtherPcStores => {
+            let epic_ctrl: Element<'_, Message> = if app.config.stores.epic {
+                row![
+                    tactile_button(
+                        None,
+                        if app.epic_connected {
+                            i18n::t(lang, "Legendary Linked", "Legendary OK")
+                        } else {
+                            i18n::t(lang, "Legendary (Beta)", "Legendary (Beta)")
+                        },
+                        if app.epic_connected { BtnVariant::Primary } else { BtnVariant::Normal },
+                        preset,
+                        Some(Message::ConnectEpicLegendary),
+                    ),
+                    toggle_switch(true, Message::ToggleEpic(false)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                toggle_switch(false, Message::ToggleEpic(true))
+            };
+            stage_box(
+                app,
+                column![
+                    stage_row(app, 0, "Epic Games (Installed)", None, epic_ctrl),
+                    stage_row(
+                        app,
+                        1,
+                        "GOG Galaxy (Installed)",
+                        None,
+                        toggle_switch(app.config.stores.gog, Message::ToggleGog(!app.config.stores.gog)),
+                    ),
+                    stage_row(
+                        app,
+                        2,
+                        "Ubisoft Connect (Installed)",
+                        None,
+                        toggle_switch(
+                            app.config.stores.ubisoft,
+                            Message::ToggleUbisoft(!app.config.stores.ubisoft),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        3,
+                        "EA App (Installed)",
+                        None,
+                        toggle_switch(app.config.stores.ea, Message::ToggleEa(!app.config.stores.ea)),
+                    ),
+                    stage_row(
+                        app,
+                        4,
+                        "Xbox App / PC Game Pass (Installed)",
+                        None,
+                        toggle_switch(
+                            app.config.stores.xbox,
+                            Message::ToggleXbox(!app.config.stores.xbox),
+                        ),
+                    ),
+                ]
+                .spacing(10)
+                .into(),
+            )
+        }
+        StudioItem::EmulatorsAndScan => {
+            let sub = if app.detected_emulators.is_empty() {
+                "Dolphin, Cemu, PCSX2, RPCS3, Eden".to_string()
             } else {
                 app.detected_emulators
                     .iter()
@@ -805,772 +4685,1023 @@ fn view_settings(app: &GameshelfApp) -> Element<'_, Message> {
                     .collect::<Vec<_>>()
                     .join(" · ")
             };
-
-            let library_tools = group_card(
-                i18n::t(lang, "Zero-maintenance library & emulators", "Libreria automatica ed emulatori"),
-                column![
-                    checkbox(
+            stage_box(
+                app,
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Auto-Detect Emulators & ROMs", "Rileva automaticamente emulatori e ROM"),
+                    Some(sub),
+                    toggle_switch(
+                        app.config.emulators.auto_detect,
+                        Message::ToggleAutoEmulators(!app.config.emulators.auto_detect),
+                    ),
+                ),
+            )
+        }
+        StudioItem::CustomRomFoldersPlanned => stage_box(
+            app,
+            planned_feature_card(
+                i18n::t(lang, "Custom Emulator & ROM Folders", "Cartelle Emulatori e ROM Personalizzate"),
+                i18n::t(
+                    lang,
+                    "Pick custom emulator .exe executables, add ROM folders manually, and customize launch flags per system.",
+                    "Seleziona a mano gli eseguibili .exe degli emulatori, aggiungi cartelle ROM e personalizza i comandi di avvio.",
+                ),
+                lang,
+            ),
+        ),
+        StudioItem::AutoScanSchedulePlanned => stage_box(
+            app,
+            planned_feature_card(
+                i18n::t(lang, "Automatic Background Scan Schedule", "Frequenza Scansione Automatica"),
+                i18n::t(
+                    lang,
+                    "Choose whether Gameshelf refreshes launchers on startup, on a background schedule, or manually only.",
+                    "Scegli se aggiornare giochi e store a ogni avvio, a intervalli in background oppure solo manualmente.",
+                ),
+                lang,
+            ),
+        ),
+        StudioItem::ScanAndManualExe => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Scan All Launchers Now", "Scansiona libreria ora"),
+                    None,
+                    tactile_button(
+                        Some(icons::refresh_icon("#ffffff")),
+                        i18n::t(lang, "Rescan Library", "Scansiona ora"),
+                        BtnVariant::Primary,
+                        preset,
+                        Some(Message::RescanLibrary),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Manual Switch Shortcut Title", "Titolo scorciatoia Switch"),
+                    None,
+                    row![
+                        container(
+                            text_input(
+                                i18n::t(lang, "Game title", "Titolo gioco"),
+                                &app.new_custom_title,
+                            )
+                            .on_input(|s| Message::KeyboardEvent(iced::keyboard::Event::KeyPressed {
+                                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F24),
+                                modified_key: iced::keyboard::Key::Named(
+                                    iced::keyboard::key::Named::F24
+                                ),
+                                physical_key: iced::keyboard::key::Physical::Unidentified(
+                                    iced::keyboard::key::NativeCode::Windows(0),
+                                ),
+                                location: iced::keyboard::Location::Standard,
+                                modifiers: iced::keyboard::Modifiers::empty(),
+                                text: Some(s.into()),
+                            }))
+                            .padding([8, 12]),
+                        )
+                        .width(180),
+                        tactile_button(
+                            Some(icons::rename_icon()),
+                            i18n::t(lang, "Keyboard", "Tastiera"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::OpenKeyboard(KeyboardTarget::CustomGameTitle)),
+                        ),
+                    ]
+                    .spacing(8)
+                    .into(),
+                ),
+                stage_row(
+                    app,
+                    2,
+                    i18n::t(lang, "Game Executable (.exe)", "Eseguibile (.exe)"),
+                    Some(if app.new_custom_exe.is_empty() {
+                        i18n::t(lang, "No file selected", "Nessun file selezionato").to_string()
+                    } else {
+                        app.new_custom_exe.clone()
+                    }),
+                    tactile_button(
+                        Some(icons::folder_icon()),
+                        i18n::t(lang, "Browse .exe", "Sfoglia .exe"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::BrowseCustomGameExe),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    3,
+                    i18n::t(lang, "Add Manual .exe to Switch Shelf", "Aggiungi a Switch"),
+                    Some(
                         i18n::t(
                             lang,
-                            "Automatically detect installed emulators & ROM folders",
-                            "Rileva automaticamente emulatori e cartelle ROM installate",
-                        ),
-                        app.config.emulators.auto_detect,
-                    )
-                    .on_toggle(Message::ToggleAutoEmulators),
-                    text(emu_summary).size(12.5).color(theme::TEXT_MUTED),
-                    row![
-                        button(text(i18n::t(lang, "Rescan library now", "Scansiona libreria ora")).size(13))
-                            .padding([9, 16])
-                            .style(move |_, _| theme::card_button_style(false, false, preset))
-                            .on_press(Message::RescanLibrary),
-                        button(text(format!(
-                            "{} ({})",
-                            i18n::t(lang, "Restore hidden games", "Mostra giochi nascosti"),
-                            app.config.ui.hidden.len()
-                        )).size(13))
-                            .padding([9, 16])
-                            .style(move |_, _| theme::card_button_style(false, false, preset))
-                            .on_press(Message::UnhideAllGames),
-                    ]
-                    .spacing(10),
-                    text(if app.config.ui.hidden.is_empty() {
-                        i18n::t(lang, "Hidden titles: none", "Titoli nascosti: nessuno").to_string()
-                    } else {
-                        format!(
-                            "{}: {}",
-                            i18n::t(lang, "Hidden", "Nascosti"),
-                            app.config.ui.hidden.join(", ")
+                            "Basic: only adds shortcuts to the Switch shelf",
+                            "Basilare: aggiunge solo allo scaffale Switch",
                         )
-                    })
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-                ]
-                .spacing(10)
-                .into(),
-            );
-
-            let add_custom = group_card(
-                i18n::t(lang, "Add custom / Switch game", "Aggiungi gioco Switch / personalizzato"),
-                column![
-                    row![
-                        text_input(
-                            i18n::t(lang, "Game title", "Titolo gioco"),
-                            &app.new_custom_title,
-                        )
-                        .on_input(|s| Message::KeyboardEvent(iced::keyboard::Event::KeyPressed {
-                            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F24),
-                            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F24),
-                            physical_key: iced::keyboard::key::Physical::Unidentified(iced::keyboard::key::NativeCode::Windows(0)),
-                            location: iced::keyboard::Location::Standard,
-                            modifiers: iced::keyboard::Modifiers::empty(),
-                            text: Some(s.into()),
-                        }))
-                        .padding([8, 12]),
-                        button(text(i18n::t(lang, "Type title", "Scrivi titolo")).size(12.5))
-                            .padding([8, 12])
-                            .style(move |_, _| theme::card_button_style(false, false, preset))
-                            .on_press(Message::OpenKeyboard(KeyboardTarget::CustomGameTitle)),
-                    ]
-                    .spacing(8),
-                    row![
-                        text(if app.new_custom_exe.is_empty() {
-                            i18n::t(lang, "No executable selected", "Nessun eseguibile selezionato")
-                        } else {
-                            app.new_custom_exe.as_str()
-                        })
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED)
-                        .width(Length::Fill),
-                        button(text(i18n::t(lang, "Browse .exe", "Sfoglia .exe")).size(12.5))
-                            .padding([8, 14])
-                            .style(move |_, _| theme::card_button_style(false, false, preset))
-                            .on_press(Message::BrowseCustomGameExe),
-                        button(text(i18n::t(lang, "Add to Switch", "Aggiungi a Switch")).size(12.5))
-                            .padding([8, 14])
-                            .style(move |_, _| theme::card_button_style(true, false, preset))
-                            .on_press(Message::SaveNewCustomGame),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                    text(i18n::t(
+                        .to_string(),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "Add to Switch", "Aggiungi"),
+                        BtnVariant::Primary,
+                        preset,
+                        Some(Message::SaveNewCustomGame),
+                    ),
+                ),
+            ]
+            .spacing(10)
+            .into(),
+        ),
+        StudioItem::RestoreHiddenGames => stage_box(
+            app,
+            stage_row(
+                app,
+                0,
+                i18n::t(lang, "Restore Hidden Games", "Ripristina giochi nascosti"),
+                Some(if app.config.ui.hidden.is_empty() {
+                    i18n::t(
                         lang,
-                        "Basic: adds custom shortcuts to the Switch shelf only (shelf selection and custom launch args UI are not implemented yet).",
-                        "Basilare: aggiunge scorciatoie solo nello scaffale Switch (selezione scaffale e parametri di avvio non ancora presenti).",
-                    ))
-                    .size(11.5)
-                    .color(theme::TEXT_MUTED),
-                ]
-                .spacing(10)
-                .into(),
-            );
-
-            column![accounts_card, library_tools, add_custom]
-                .spacing(14)
-                .into()
-        }
-        SettingsSection::Categories => {
-            let all_shelves = crate::scanners::build_all_candidate_shelves(&app.games, &app.config, &app.history);
-            let mut topbar_col = column![].spacing(8);
-            let total_shelves = all_shelves.len();
-            for (s_idx, sh) in all_shelves.iter().enumerate() {
-                let sh_label = match lang {
-                    Lang::En => sh.name_en.clone(),
-                    Lang::It => sh.name_it.clone(),
-                };
-                let is_hidden = app.config.ui.hidden_shelves.contains(&sh.id);
-                let kind_badge = if sh.id.starts_with("cat:") {
-                    i18n::t(lang, "Category", "Categoria")
+                        "No games are currently hidden.",
+                        "Al momento non ci sono giochi nascosti.",
+                    )
+                    .to_string()
                 } else {
-                    i18n::t(lang, "Built-in", "Predefinito")
+                    format!(
+                        "{}: {}",
+                        i18n::t(lang, "Hidden", "Nascosti"),
+                        app.config.ui.hidden.join(", ")
+                    )
+                }),
+                tactile_button(
+                    Some(icons::visibility_icon()),
+                    format!(
+                        "{} ({})",
+                        i18n::t(lang, "Restore All", "Ripristina tutti"),
+                        app.config.ui.hidden.len()
+                    ),
+                    BtnVariant::Primary,
+                    preset,
+                    (!app.config.ui.hidden.is_empty()).then_some(Message::UnhideAllGames),
+                ),
+            ),
+        ),
+        StudioItem::DownloadsTrackerPlanned => stage_box(
+            app,
+            planned_feature_card(
+                i18n::t(
+                    lang,
+                    "Real-Time Downloads & Install Progress",
+                    "Download e Installazioni in Tempo Reale",
+                ),
+                i18n::t(
+                    lang,
+                    "Watch live Steam download speed, MB downloaded, and updating game progress bars right inside Gameshelf.",
+                    "Segui velocità di download Steam, avanzamento e barre di aggiornamento in tempo reale dentro Gameshelf.",
+                ),
+                lang,
+            ),
+        ),
+        StudioItem::WallpaperQuality => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Minimum Resolution", "Risoluzione minima"),
+                    None,
+                    segmented_bar(
+                        vec![
+                            (
+                                WallpaperMinRes::Any.short_label(lang).to_string(),
+                                wp.min_resolution == WallpaperMinRes::Any,
+                                Message::SetWallpaperMinRes(WallpaperMinRes::Any),
+                            ),
+                            (
+                                WallpaperMinRes::Hd720.short_label(lang).to_string(),
+                                wp.min_resolution == WallpaperMinRes::Hd720,
+                                Message::SetWallpaperMinRes(WallpaperMinRes::Hd720),
+                            ),
+                            (
+                                WallpaperMinRes::Fhd1080.short_label(lang).to_string(),
+                                wp.min_resolution == WallpaperMinRes::Fhd1080,
+                                Message::SetWallpaperMinRes(WallpaperMinRes::Fhd1080),
+                            ),
+                            (
+                                WallpaperMinRes::Qhd1440.short_label(lang).to_string(),
+                                wp.min_resolution == WallpaperMinRes::Qhd1440,
+                                Message::SetWallpaperMinRes(WallpaperMinRes::Qhd1440),
+                            ),
+                            (
+                                WallpaperMinRes::Uhd4k.short_label(lang).to_string(),
+                                wp.min_resolution == WallpaperMinRes::Uhd4k,
+                                Message::SetWallpaperMinRes(WallpaperMinRes::Uhd4k),
+                            ),
+                        ],
+                        preset,
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Target Aspect Ratio", "Proporzioni"),
+                    None,
+                    stepper_pill(
+                        wp.aspect_ratio.label(lang),
+                        preset,
+                        Message::SetWallpaperAspect(prev_next_wp_aspect(wp.aspect_ratio, false)),
+                        Message::SetWallpaperAspect(prev_next_wp_aspect(wp.aspect_ratio, true)),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    2,
+                    i18n::t(
+                        lang,
+                        "Accept Smaller Wallpapers If Needed",
+                        "Accetta sfondi più piccoli se necessario",
+                    ),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Still requires at least 1000 px wide (blocks tiny thumbnails)",
+                            "Richiede sempre almeno 1000 px di larghezza (blocca le miniature)",
+                        )
+                        .to_string(),
+                    ),
+                    toggle_switch(
+                        wp.allow_lower_res_fallback,
+                        Message::ToggleWallpaperLowerResFallback(!wp.allow_lower_res_fallback),
+                    ),
+                ),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::WallpaperSources => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(
+                        lang,
+                        "Internet Wallpaper Search (Wallhaven)",
+                        "Ricerca Internet (Wallhaven)",
+                    ),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Searches <Game Name> wallpaper at your chosen resolution & ratio, stepping 1st → 2nd → 3rd",
+                            "Cerca <Titolo> wallpaper alla risoluzione scelta, passando dal 1° al 2°, 3° risultato",
+                        )
+                        .to_string(),
+                    ),
+                    toggle_switch(
+                        wp.include_web_wallpaper_search,
+                        Message::ToggleWallpaperWebSearch(!wp.include_web_wallpaper_search),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Steam Store Screenshots", "Screenshot Store Steam"),
+                    None,
+                    toggle_switch(
+                        wp.include_steam_screenshots,
+                        Message::ToggleWallpaperSteamShots(!wp.include_steam_screenshots),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    2,
+                    i18n::t(lang, "Official Hero & Gallery Art", "Hero ufficiali e gallerie"),
+                    None,
+                    toggle_switch(
+                        wp.include_official_artwork,
+                        Message::ToggleWallpaperOfficialArt(!wp.include_official_artwork),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    3,
+                    i18n::t(
+                        lang,
+                        "Non-Steam Game Catalogs",
+                        "Cataloghi per giochi non Steam",
+                    ),
+                    Some("Steam title lookup · GOG · Nintendo · SteamGridDB".to_string()),
+                    toggle_switch(
+                        wp.include_non_steam_sources,
+                        Message::ToggleWallpaperNonSteamSources(!wp.include_non_steam_sources),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    4,
+                    i18n::t(
+                        lang,
+                        "Don't Repeat Skipped Wallpapers",
+                        "Non ripetere sfondi già provati",
+                    ),
+                    None,
+                    toggle_switch(
+                        wp.skip_seen_urls,
+                        Message::ToggleWallpaperSkipSeen(!wp.skip_seen_urls),
+                    ),
+                ),
+            ]
+            .spacing(10)
+            .into(),
+        ),
+        StudioItem::SteamGridDbKey => stage_box(
+            app,
+            stage_row(
+                app,
+                0,
+                i18n::t(lang, "SteamGridDB API Key", "Chiave API SteamGridDB"),
+                Some(if wp.steamgriddb_api_key.trim().is_empty() {
+                    i18n::t(lang, "No key configured", "Nessuna chiave configurata").to_string()
+                } else {
+                    i18n::t(lang, "Configured and active", "Configurata e attiva").to_string()
+                }),
+                tactile_button(
+                    Some(icons::key_icon("#ffffff")),
+                    if wp.steamgriddb_api_key.trim().is_empty() {
+                        i18n::t(lang, "Enter API Key", "Inserisci chiave")
+                    } else {
+                        i18n::t(lang, "Edit API Key", "Modifica chiave")
+                    },
+                    BtnVariant::Primary,
+                    preset,
+                    Some(Message::OpenKeyboard(KeyboardTarget::SteamGridDbApiKey)),
+                ),
+            ),
+        ),
+        StudioItem::MutedReminders => {
+            let entries = muted_reminder_entries(app);
+            let total = entries.len();
+            let mut col = column![stage_row(
+                app,
+                0,
+                i18n::t(lang, "Unmute All Game Alerts", "Riattiva tutti gli avvisi"),
+                Some(if total == 0 {
+                    i18n::t(
+                        lang,
+                        "All per-game Max-5 Limit & Search Help reminders are active.",
+                        "Tutti gli avvisi dei singoli giochi sono attualmente attivi.",
+                    )
+                    .to_string()
+                } else {
+                    format!(
+                        "{total} {}",
+                        i18n::t(lang, "muted alert(s)", "avvisi disattivati")
+                    )
+                }),
+                tactile_button(
+                    Some(icons::reset_icon("#ffffff")),
+                    format!("{} ({total})", i18n::t(lang, "Unmute All", "Riattiva tutti")),
+                    BtnVariant::Primary,
+                    preset,
+                    (total > 0).then_some(Message::ResetWallpaperReminders),
+                ),
+            )]
+            .spacing(10);
+
+            for (idx, (gid, title, is_limit)) in entries.into_iter().enumerate() {
+                let focused = app.studio_pane == StudioPane::Stage && app.studio_stage_idx == 1 + idx;
+                let badge_lbl = if is_limit {
+                    i18n::t(lang, "MAX-5 LIMIT", "LIMITE 5 SFONDI")
+                } else {
+                    i18n::t(lang, "SEARCH HELP", "AIUTO RICERCA")
                 };
-                let mut row_items = row![
-                    column![
-                        text(sh_label)
-                            .size(15)
+                let kind_explain = if is_limit {
+                    i18n::t(
+                        lang,
+                        "Skips the warning before replacing the oldest wallpaper when adding a 6th",
+                        "Salta l'avviso prima di sostituire lo sfondo più vecchio al 6° salvataggio",
+                    )
+                } else {
+                    i18n::t(
+                        lang,
+                        "Skips the filter tip when wallpaper search returns no match",
+                        "Salta il consiglio sui filtri quando la ricerca non trova sfondi",
+                    )
+                };
+                let badge_pill = container(
+                    row![
+                        svg(if is_limit {
+                            icons::warning_icon("#fde68a")
+                        } else {
+                            icons::info_icon("#99f6e4")
+                        })
+                        .width(12)
+                        .height(12),
+                        text(badge_lbl)
+                            .size(10.5)
                             .font(theme::font_bold())
-                            .color(if is_hidden { theme::TEXT_MUTED } else { theme::TEXT_PRIMARY }),
-                        text(format!("{} · {} {}", kind_badge, sh.games.len(), i18n::t(lang, "games", "giochi")))
-                            .size(12)
-                            .color(theme::TEXT_MUTED),
+                            .color(if is_limit {
+                                Color::from_rgb(0.992, 0.855, 0.365)
+                            } else {
+                                Color::from_rgb(0.600, 0.965, 0.894)
+                            }),
                     ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center);
-
-                if sh.id == "uncategorized" {
-                    let hide_empty = app.config.ui.hide_uncategorized_when_empty;
-                    row_items = row_items.push(
-                        button(
-                            text(i18n::t(lang, "Hide when empty", "Nascondi se vuota"))
-                                .size(12.5)
-                                .font(theme::font_bold()),
-                        )
-                        .padding([6, 13])
-                        .style(move |_, _| theme::card_button_style(hide_empty, false, preset))
-                        .on_press(Message::ToggleHideUncategorizedWhenEmpty),
-                    );
-                }
-
-                row_items = row_items
-                    .push(
-                        button(
-                            text(if is_hidden {
-                                i18n::t(lang, "Show", "Mostra")
-                            } else {
-                                i18n::t(lang, "Visible", "Visibile")
-                            })
-                            .size(12.5)
-                            .font(theme::font_bold()),
-                        )
-                        .padding([6, 13])
-                        .style(move |_, _| theme::card_button_style(!is_hidden, false, preset))
-                        .on_press(Message::ToggleShelfVisible(sh.id.clone())),
-                    )
-                    .push(
-                        button(text("↑").size(14).font(theme::font_bold()))
-                            .padding([6, 11])
-                            .style(move |_, _| theme::card_button_style(false, false, preset))
-                            .on_press_maybe(if s_idx > 0 {
-                                Some(Message::MoveShelfUp(sh.id.clone()))
-                            } else {
-                                None
-                            }),
-                    )
-                    .push(
-                        button(text("↓").size(14).font(theme::font_bold()))
-                            .padding([6, 11])
-                            .style(move |_, _| theme::card_button_style(false, false, preset))
-                            .on_press_maybe(if s_idx + 1 < total_shelves {
-                                Some(Message::MoveShelfDown(sh.id.clone()))
-                            } else {
-                                None
-                            }),
-                    );
-
-                let sh_row = container(row_items)
-                .padding([10, 14])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(theme::CARD_SURFACE)),
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 8])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if is_limit {
+                        Color::from_rgba(0.961, 0.620, 0.043, 0.17)
+                    } else {
+                        Color::from_rgba(0.200, 0.720, 0.620, 0.16)
+                    })),
                     border: Border {
-                        radius: 12.0.into(),
+                        radius: 999.0.into(),
                         width: 1.0,
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                        color: if is_limit {
+                            Color::from_rgba(0.984, 0.749, 0.141, 0.48)
+                        } else {
+                            Color::from_rgba(0.450, 0.900, 0.780, 0.45)
+                        },
                     },
                     ..Default::default()
                 });
-                topbar_col = topbar_col.push(sh_row);
-            }
-
-            let topbar_card = group_card(
-                i18n::t(lang, "Top Bar Tabs (Removable & Reorderable)", "Schede Barra Superiore (Rimovibili e Riordinabili)"),
-                column![
-                    text(i18n::t(
-                        lang,
-                        "Hide or reorder every top-bar tab — including Home, Switch, PC, Uncategorized, New Games, or pinned categories.",
-                        "Nascondi o riordina ogni scheda della barra superiore, incluse Home, Switch, PC, Senza categoria e Nuovi giochi.",
-                    ))
-                    .size(12.5)
-                    .color(theme::TEXT_MUTED),
-                    topbar_col,
-                ]
-                .spacing(10)
-                .into(),
-            );
-
-            let top_actions = group_card(
-                i18n::t(lang, "Categories & Steam Collections", "Categorie e Collezioni Steam"),
-                column![
-                    text(i18n::t(
-                        lang,
-                        "Import your Steam library collections, create custom categories, reorder them, or pin any category to the top bar.",
-                        "Importa le collezioni da Steam, crea categorie personalizzate, riordinale o fissale nella barra superiore.",
-                    ))
-                    .size(13)
-                    .color(theme::TEXT_MUTED),
-                    row![
-                        button(
-                            text(format!("+  {}", i18n::t(lang, "New Category", "Nuova Categoria")))
-                                .size(13)
-                                .font(theme::font_semibold())
-                                .color(pal.accent_bright),
-                        )
-                        .padding([9, 16])
-                        .style(move |_, status| {
-                            let hovered = matches!(status, iced::widget::button::Status::Hovered);
-                            button::Style {
-                                background: if hovered {
-                                    Some(Background::Color(Color::from_rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.16)))
-                                } else {
-                                    None
-                                },
-                                text_color: pal.accent_bright,
-                                border: Border {
-                                    radius: 999.0.into(),
-                                    width: 1.0,
-                                    color: Color::from_rgba(pal.accent_bright.r, pal.accent_bright.g, pal.accent_bright.b, 0.35),
-                                },
-                                ..Default::default()
-                            }
-                        })
-                        .on_press(Message::OpenKeyboard(KeyboardTarget::NewCategory)),
-                        button(
-                            text(i18n::t(lang, "Import / Sync from Steam", "Importa / Sincronizza da Steam"))
-                                .size(13)
-                                .font(theme::font_bold()),
-                        )
-                        .padding([9, 16])
-                        .style(move |_, _| theme::card_button_style(false, false, preset))
-                        .on_press(Message::ImportSteamCategories),
-                    ]
-                    .spacing(10),
-                ]
-                .spacing(10)
-                .into(),
-            );
-
-            let mut list_col = column![].spacing(10);
-            if app.config.ui.categories.is_empty() {
-                list_col = list_col.push(
-                    text(i18n::t(
-                        lang,
-                        "No categories yet. Click New Category or Import / Sync from Steam above.",
-                        "Nessuna categoria. Clicca Nuova Categoria o Importa / Sincronizza da Steam qui sopra.",
-                    ))
-                    .size(14)
-                    .color(theme::TEXT_MUTED),
-                );
-            } else {
-                let total_cats = app.config.ui.categories.len();
-                for (idx, cat) in app.config.ui.categories.iter().enumerate() {
-                    let focused = app.category_focus_idx == idx;
-                    let card = container(
+                let msg = if is_limit {
+                    Message::UnmuteWallpaperLimitGame(gid)
+                } else {
+                    Message::UnmuteWallpaperHelpGame(gid)
+                };
+                col = col.push(
+                    container(
                         row![
                             column![
                                 row![
-                                    text(&cat.name)
+                                    text(title)
                                         .size(15.5)
                                         .font(theme::font_bold())
-                                        .color(theme::TEXT_PRIMARY),
-                                    if cat.steam_collection_id.is_some() {
-                                        container(
-                                            text("Steam")
-                                                .size(11.5)
-                                                .font(theme::font_bold())
-                                                .color(pal.accent_bright),
-                                        )
-                                        .padding([2, 8])
-                                        .style(|_| theme::subtle_card_style())
-                                    } else {
-                                        container(Space::with_width(0))
-                                    },
+                                        .color(Color::WHITE),
+                                    badge_pill,
                                 ]
-                                .spacing(8)
+                                .spacing(10)
                                 .align_y(Alignment::Center),
-                                text(format!(
-                                    "{} {}{}",
-                                    cat.game_ids.len(),
-                                    i18n::t(lang, "games", "giochi"),
-                                    if cat.pinned {
-                                        i18n::t(lang, " · Pinned to Top Bar", " · Nella barra in alto")
-                                    } else {
-                                        ""
-                                    }
-                                ))
-                                .size(12.5)
-                                .color(theme::TEXT_MUTED),
+                                text(kind_explain)
+                                    .size(12.5)
+                                    .color(theme::TEXT_MUTED),
                             ]
-                            .spacing(3)
+                            .spacing(4)
                             .width(Length::Fill),
-                            button(
-                                text(if cat.pinned {
-                                    i18n::t(lang, "Pinned", "Fissata")
-                                } else {
-                                    i18n::t(lang, "Pin", "Fissa")
-                                })
-                                .size(12.5)
-                                .font(theme::font_bold()),
-                            )
-                            .padding([7, 13])
-                            .style(move |_, _| theme::card_button_style(cat.pinned, focused, preset))
-                            .on_press(Message::ToggleCategoryPinned(cat.id.clone())),
-                            button(text("↑").size(14).font(theme::font_bold()))
-                                .padding([7, 11])
-                                .style(move |_, _| theme::card_button_style(false, false, preset))
-                                .on_press_maybe(if idx > 0 {
-                                    Some(Message::MoveCategoryUp(cat.id.clone()))
-                                } else {
-                                    None
-                                }),
-                            button(text("↓").size(14).font(theme::font_bold()))
-                                .padding([7, 11])
-                                .style(move |_, _| theme::card_button_style(false, false, preset))
-                                .on_press_maybe(if idx + 1 < total_cats {
-                                    Some(Message::MoveCategoryDown(cat.id.clone()))
-                                } else {
-                                    None
-                                }),
-                            button(text(i18n::t(lang, "Rename", "Rinomina")).size(12.5))
-                                .padding([7, 12])
-                                .style(move |_, _| theme::card_button_style(false, false, preset))
-                                .on_press(Message::OpenKeyboard(KeyboardTarget::RenameCategory(cat.id.clone()))),
-                            button(text(i18n::t(lang, "Delete", "Elimina")).size(12.5))
-                                .padding([7, 12])
-                                .style(move |_, _| theme::card_button_style(false, false, preset))
-                                .on_press(Message::RequestDeleteCategory(cat.id.clone())),
+                            tactile_button(
+                                None,
+                                i18n::t(lang, "Unmute", "Riattiva"),
+                                BtnVariant::Normal,
+                                preset,
+                                Some(msg),
+                            ),
                         ]
-                        .spacing(8)
+                        .spacing(14)
                         .align_y(Alignment::Center),
                     )
-                    .padding([12, 16])
+                    .width(Length::Fill)
+                    .padding([13, 16])
                     .style(move |_| container::Style {
                         background: Some(Background::Color(if focused {
-                            theme::CARD_HOVER
+                            Color::from_rgb(0.185, 0.145, 0.265)
                         } else {
-                            theme::CARD_SURFACE
+                            Color::from_rgb(0.125, 0.098, 0.175)
                         })),
                         border: Border {
-                            radius: 14.0.into(),
-                            width: if focused { 1.8 } else { 1.0 },
+                            radius: 13.0.into(),
+                            width: if focused { 2.2 } else { 1.0 },
                             color: if focused {
-                                pal.accent_bright
+                                Color::WHITE
+                            } else if is_limit {
+                                Color::from_rgba(0.984, 0.749, 0.141, 0.24)
                             } else {
-                                Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+                                Color::from_rgba(0.450, 0.900, 0.780, 0.22)
                             },
                         },
                         ..Default::default()
-                    });
-                    list_col = list_col.push(card);
-                }
-            }
-
-            let hint = prompts::footer_bar(
-                vec![
-                    prompts::pair(
-                        app.controller_brand,
-                        PromptBtn::X,
-                        i18n::t(lang, "Move Up", "Sposta su"),
-                        pal.accent_bright,
-                        12.0,
-                    ),
-                    prompts::pair(
-                        app.controller_brand,
-                        PromptBtn::Y,
-                        i18n::t(lang, "Sync Steam", "Sincronizza Steam"),
-                        pal.accent_bright,
-                        12.0,
-                    ),
-                ],
-                1.0,
-            );
-
-            column![
-                topbar_card,
-                top_actions,
-                group_card(
-                    i18n::t(lang, "Your Categories (order = Top Bar order)", "Le tue Categorie (ordine = barra superiore)"),
-                    column![list_col, hint].spacing(12).into(),
-                ),
-            ]
-            .spacing(14)
-            .into()
-        }
-        SettingsSection::Display => {
-            let mut theme_row = row![].spacing(8);
-            for tp in [
-                ThemePreset::NightPurple,
-                ThemePreset::MidnightIndigo,
-                ThemePreset::ObsidianRose,
-                ThemePreset::DeepEmerald,
-                ThemePreset::GraphiteGlass,
-            ] {
-                let selected = app.config.appearance.theme_preset == tp;
-                theme_row = theme_row.push(
-                    button(text(i18n::theme_preset_label(lang, tp)).size(12.5))
-                        .padding([8, 12])
-                        .style(move |_, _| theme::card_button_style(selected, false, preset))
-                        .on_press(Message::SetThemePreset(tp)),
+                    }),
                 );
             }
-
-            column![
-                group_card(
-                    i18n::t(lang, "Launcher Theme", "Tema predefinito"),
-                    column![
-                        text(i18n::t(
-                            lang,
-                            "Fallback ambient theme shown when a game has no custom wallpaper (or in Theme Background mode).",
-                            "Tema mostrato quando un gioco non ha uno sfondo proprio (o in modalità Sfondo tema).",
-                        ))
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                        theme_row,
-                    ]
-                    .spacing(10)
-                    .into(),
-                ),
-                group_card(
-                    i18n::t(lang, "Display & Window", "Schermo e finestra"),
-                    column![
-                        checkbox(
-                            i18n::t(lang, "Start in fullscreen", "Avvia a schermo intero"),
-                            app.config.display.start_fullscreen,
-                        )
-                        .on_toggle(Message::ToggleFullscreen),
-                        text(i18n::t(
-                            lang,
-                            "Native DirectX 12 / wgpu rendering adapts automatically up to 360 Hz.",
-                            "Rendering nativo DirectX 12 / wgpu con adattamento automatico fino a 360 Hz.",
-                        ))
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                    ]
-                    .spacing(12)
-                    .into(),
-                ),
-            ]
-            .spacing(14)
-            .into()
+            stage_box(
+                app,
+                hidden_vscroll(col).height(Length::Fixed(340.0)).into(),
+            )
         }
-        SettingsSection::Wallpapers => {
-            let wp_cfg = &app.config.wallpaper_search;
-            let mut res_row = row![].spacing(8);
-            for r in [
-                WallpaperMinRes::Any,
-                WallpaperMinRes::Hd720,
-                WallpaperMinRes::Fhd1080,
-                WallpaperMinRes::Qhd1440,
-                WallpaperMinRes::Uhd4k,
-            ] {
-                let selected = wp_cfg.min_resolution == r;
-                res_row = res_row.push(
-                    button(text(r.short_label(lang)).size(12.5).font(theme::font_bold()))
-                        .padding([8, 13])
-                        .style(move |_, _| theme::card_button_style(selected, false, preset))
-                        .on_press(Message::SetWallpaperMinRes(r)),
-                );
-            }
-
-            let mut asp_row = row![].spacing(8);
-            for a in [
-                WallpaperAspect::Ratio16x9,
-                WallpaperAspect::Ratio16x10,
-                WallpaperAspect::Ratio21x9,
-                WallpaperAspect::AnyLandscape,
-                WallpaperAspect::Any,
-            ] {
-                let selected = wp_cfg.aspect_ratio == a;
-                asp_row = asp_row.push(
-                    button(text(a.label(lang)).size(12.5).font(theme::font_bold()))
-                        .padding([8, 13])
-                        .style(move |_, _| theme::card_button_style(selected, false, preset))
-                        .on_press(Message::SetWallpaperAspect(a)),
-                );
-            }
-
-            column![
-                group_card(
-                    i18n::t(lang, "Resolution & Aspect Ratio", "Risoluzione e Proporzioni"),
-                    column![
-                        text(i18n::t(
-                            lang,
-                            "Choose which wallpaper resolutions and aspect ratios \"Find new\" accepts (so 1080p or ultrawide displays are not locked out).",
-                            "Scegli quali risoluzioni e proporzioni accetta \"Cerca nuovo\" (per non escludere schermi 1080p o ultrawide).",
-                        ))
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
-                        column![
-                            text(i18n::t(lang, "Minimum resolution", "Risoluzione minima"))
-                                .size(12.5)
-                                .font(theme::font_bold())
-                                .color(pal.accent_bright),
-                            res_row,
-                        ]
-                        .spacing(6),
-                        column![
-                            text(i18n::t(lang, "Aspect ratio", "Proporzioni"))
-                                .size(12.5)
-                                .font(theme::font_bold())
-                                .color(pal.accent_bright),
-                            asp_row,
-                        ]
-                        .spacing(6),
-                        checkbox(
-                            i18n::t(
-                                lang,
-                                "Fallback to best available lower resolution if no exact match is found",
-                                "Usa la migliore risoluzione disponibile se nessuna soddisfa il minimo",
-                            ),
-                            wp_cfg.allow_lower_res_fallback,
-                        )
-                        .on_toggle(Message::ToggleWallpaperLowerResFallback),
-                    ]
-                    .spacing(12)
-                    .into(),
-                ),
-                group_card(
-                    i18n::t(lang, "Sources & History", "Fonti e Cronologia"),
-                    column![
-                        checkbox(
-                            i18n::t(
-                                lang,
-                                "Include Steam store screenshots",
-                                "Includi screenshot dello store Steam",
-                            ),
-                            wp_cfg.include_steam_screenshots,
-                        )
-                        .on_toggle(Message::ToggleWallpaperSteamShots),
-                        checkbox(
-                            i18n::t(
-                                lang,
-                                "Include official hero & gallery artwork",
-                                "Includi hero ufficiali e illustrazioni di galleria",
-                            ),
-                            wp_cfg.include_official_artwork,
-                        )
-                        .on_toggle(Message::ToggleWallpaperOfficialArt),
-                        checkbox(
-                            i18n::t(
-                                lang,
-                                "Skip previously tried images when clicking Find new",
-                                "Salta immagini già provate quando premi Cerca nuovo",
-                            ),
-                            wp_cfg.skip_seen_urls,
-                        )
-                        .on_toggle(Message::ToggleWallpaperSkipSeen),
-                        {
-                            let muted_limit = app.config.ui.muted_wp_limit_games.len();
-                            let muted_help = app.config.ui.muted_wp_help_games.len();
-                            let total_muted = muted_limit + muted_help;
-                            let summary = if total_muted == 0 {
-                                i18n::t(
-                                    lang,
-                                    "Wallpaper reminders: active for all games",
-                                    "Avvisi sfondi: attivi per tutti i giochi",
-                                )
-                                .to_string()
-                            } else {
-                                match lang {
-                                    Lang::En => format!(
-                                        "Dismissed reminders: {muted_limit} game(s) max-5 limit · {muted_help} game(s) search help"
-                                    ),
-                                    Lang::It => format!(
-                                        "Avvisi disattivati: {muted_limit} giochi limite 5 · {muted_help} giochi aiuto ricerca"
-                                    ),
-                                }
-                            };
-                            row![
-                                text(summary).size(12.5).color(theme::TEXT_MUTED),
-                                Space::with_width(Length::Fill),
-                                button(
-                                    text(i18n::t(lang, "Reset reminders", "Ripristina avvisi"))
-                                        .size(12)
-                                        .font(theme::font_bold()),
-                                )
-                                .padding([6, 12])
-                                .style(move |_, _| theme::card_button_style(false, false, preset))
-                                .on_press_maybe(
-                                    (total_muted > 0).then_some(Message::ResetWallpaperReminders),
-                                ),
-                            ]
-                            .spacing(10)
-                            .align_y(Alignment::Center)
-                        },
-                    ]
-                    .spacing(10)
-                    .into(),
-                ),
-            ]
-            .spacing(14)
-            .into()
-        }
-        SettingsSection::Audio => group_card(
-            i18n::t(lang, "UI Sounds & Haptics", "Suoni interfaccia e vibrazione"),
-            column![
-                checkbox(
-                    i18n::t(lang, "Enable navigation sound effects", "Attiva suoni di navigazione"),
-                    app.config.audio.sound_enabled,
-                )
-                .on_toggle(Message::ToggleSound),
-                column![
-                    row![
-                        text(i18n::t(lang, "Volume", "Volume")).size(13).color(theme::TEXT_MUTED),
-                        Space::with_width(Length::Fill),
-                        text(format!("{}%", (app.config.audio.volume * 100.0).round() as u32))
-                            .size(13)
-                            .color(theme::TEXT_PRIMARY),
+        StudioItem::Language => stage_box(
+            app,
+            stage_row(
+                app,
+                0,
+                i18n::t(lang, "Interface Language", "Lingua interfaccia"),
+                None,
+                segmented_bar(
+                    vec![
+                        ("English".to_string(), lang == Lang::En, Message::SetLanguage(Lang::En)),
+                        ("Italiano".to_string(), lang == Lang::It, Message::SetLanguage(Lang::It)),
                     ],
-                    slider(0..=100, (app.config.audio.volume * 100.0).round() as u16, |v| {
-                        Message::SetVolume(v as f32 / 100.0)
-                    })
-                    .style(move |_, _| theme::purple_slider_style(preset, false)),
-                ]
-                .spacing(6),
-                checkbox(
-                    i18n::t(
-                        lang,
-                        "Controller rumble feedback (To be implemented)",
-                        "Vibrazione controller (Da implementare)",
+                    preset,
+                ),
+            ),
+        ),
+        StudioItem::AudioAndVolume => {
+            let vol_pct = (app.config.audio.volume * 100.0).round() as u16;
+            stage_box(
+                app,
+                column![
+                    stage_row(
+                        app,
+                        0,
+                        i18n::t(lang, "UI Navigation Sounds", "Suoni di navigazione"),
+                        None,
+                        toggle_switch(
+                            app.config.audio.sound_enabled,
+                            Message::ToggleSound(!app.config.audio.sound_enabled),
+                        ),
                     ),
-                    app.config.audio.rumble,
-                )
-                .on_toggle(move |_| {
-                    Message::ShowTodoNotice(
+                    stage_row(
+                        app,
+                        1,
+                        i18n::t(lang, "Master Volume", "Volume audio"),
+                        None,
+                        big_slider(
+                            vol_pct,
+                            0..=100,
+                            format!("{vol_pct}%"),
+                            preset,
+                            |v| Message::SetVolume(v as f32 / 100.0),
+                        ),
+                    ),
+                ]
+                .spacing(12)
+                .into(),
+            )
+        }
+        StudioItem::SoundPacksPlanned => stage_box(
+            app,
+            planned_feature_card(
+                i18n::t(lang, "UI Sound Packs & Mixer", "Pacchetti Suoni e Mixer"),
+                i18n::t(
+                    lang,
+                    "Switch between Minimal, Console, and Retro sound packs and adjust click vs. game-launch sound levels separately.",
+                    "Scegli tra temi sonori Minimal, Console o Retro e regola separatamente clic e avvio giochi.",
+                ),
+                lang,
+            ),
+        ),
+        StudioItem::PauseWhilePlaying => {
+            let lcfg = &app.config.launch;
+            stage_box(
+                app,
+                column![
+                    stage_row(
+                        app,
+                        0,
                         i18n::t(
                             lang,
-                            "Controller rumble haptics are not implemented yet and will be added in a future update.",
-                            "La vibrazione aptica del controller è ancora da implementare e sarà aggiunta in un prossimo aggiornamento.",
-                        )
-                        .to_string(),
-                    )
-                }),
-            ]
-            .spacing(12)
-            .into(),
-        ),
-        SettingsSection::Controller => group_card(
-            i18n::t(lang, "Universal Controller Navigation", "Navigazione universale controller"),
-            column![
-                text(if app.controller_connected {
+                            "Pause App & Release Memory While Playing",
+                            "Sospendi app e libera memoria in gioco",
+                        ),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Drops Gameshelf GPU & CPU usage to 0% while any game runs",
+                                "Azzera l'uso di GPU e CPU finché il gioco resta aperto",
+                            )
+                            .to_string(),
+                        ),
+                        toggle_switch(
+                            lcfg.true_sleep_mode,
+                            Message::ToggleTrueSleep(!lcfg.true_sleep_mode),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        1,
+                        i18n::t(lang, "Startup Splash Speed", "Velocità schermata iniziale"),
+                        None,
+                        segmented_bar(
+                            vec![
+                                (
+                                    i18n::t(lang, "Instant", "Istantanea").to_string(),
+                                    lcfg.intro_ms == 0,
+                                    Message::SetIntroMs(0),
+                                ),
+                                (
+                                    i18n::t(lang, "Fast (180 ms)", "Rapida (180 ms)").to_string(),
+                                    lcfg.intro_ms == 180,
+                                    Message::SetIntroMs(180),
+                                ),
+                                (
+                                    i18n::t(lang, "Smooth (350 ms)", "Fluida (350 ms)").to_string(),
+                                    lcfg.intro_ms >= 300,
+                                    Message::SetIntroMs(350),
+                                ),
+                            ],
+                            preset,
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        2,
+                        i18n::t(lang, "Ambient Background Waves", "Onde animate sullo sfondo"),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Turn off for zero idle GPU draw on battery / handhelds while keeping carousel glides",
+                                "Disattiva per risparmiare GPU e batteria mantenendo gli scorrimenti delle schede",
+                            )
+                            .to_string(),
+                        ),
+                        toggle_switch(
+                            lcfg.ambient_backdrop_waves,
+                            Message::ToggleAmbientWaves(!lcfg.ambient_backdrop_waves),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        3,
+                        i18n::t(lang, "Cover Pre-Loading Range", "Pre-caricamento copertine"),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Minimal uses less RAM; Wide keeps fast scrolling instant",
+                                "Minimo usa meno RAM; Ampio mantiene fluido lo scorrimento veloce",
+                            )
+                            .to_string(),
+                        ),
+                        segmented_bar(
+                            vec![
+                                (
+                                    i18n::t(lang, "Minimal", "Minimo").to_string(),
+                                    lcfg.cover_preload_depth == CoverPreloadDepth::Minimal,
+                                    Message::SetCoverPreloadDepth(CoverPreloadDepth::Minimal),
+                                ),
+                                (
+                                    i18n::t(lang, "Balanced", "Bilanciato").to_string(),
+                                    lcfg.cover_preload_depth == CoverPreloadDepth::Balanced,
+                                    Message::SetCoverPreloadDepth(CoverPreloadDepth::Balanced),
+                                ),
+                                (
+                                    i18n::t(lang, "Wide", "Ampio").to_string(),
+                                    lcfg.cover_preload_depth == CoverPreloadDepth::Wide,
+                                    Message::SetCoverPreloadDepth(CoverPreloadDepth::Wide),
+                                ),
+                            ],
+                            preset,
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        4,
+                        i18n::t(lang, "Achievement Auto-Refresh", "Aggiornamento obiettivi"),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "How often Gameshelf checks for newly unlocked Steam achievements",
+                                "Frequenza con cui Gameshelf controlla i nuovi obiettivi sbloccati",
+                            )
+                            .to_string(),
+                        ),
+                        segmented_bar(
+                            vec![
+                                (
+                                    i18n::t(lang, "Off", "Spento").to_string(),
+                                    lcfg.ach_poll_secs == 0,
+                                    Message::SetAchPollSecs(0),
+                                ),
+                                (
+                                    i18n::t(lang, "Every 3s", "Ogni 3s").to_string(),
+                                    lcfg.ach_poll_secs == 3,
+                                    Message::SetAchPollSecs(3),
+                                ),
+                                (
+                                    i18n::t(lang, "Every 10s", "Ogni 10s").to_string(),
+                                    lcfg.ach_poll_secs >= 10,
+                                    Message::SetAchPollSecs(10),
+                                ),
+                            ],
+                            preset,
+                        ),
+                    ),
+                ]
+                .spacing(10)
+                .into(),
+            )
+        }
+        StudioItem::ControllerAndInGame => stage_box(
+            app,
+            stage_row(
+                app,
+                0,
+                i18n::t(
+                    lang,
+                    "Force-Close Emulator / Custom Game (Hold L3 + R3)",
+                    "Chiudi emulatore / gioco manuale (Tieni L3 + R3)",
+                ),
+                Some(if app.controller_connected {
                     format!(
-                        "{}: {:?}",
-                        i18n::t(lang, "Active controller", "Controller attivo"),
-                        app.controller_brand
+                        "{:?} · {}",
+                        app.controller_brand,
+                        i18n::t(
+                            lang,
+                            "Does not close Steam or PC store games",
+                            "Non chiude i giochi Steam o di altri store PC",
+                        )
                     )
                 } else {
                     i18n::t(
                         lang,
-                        "No controller detected yet (Xbox, PlayStation, Switch Pro, and generic gamepads work automatically).",
-                        "Nessun controller rilevato (Xbox, PlayStation, Switch Pro e gamepad generici funzionano in automatico).",
+                        "Does not close Steam or PC store games",
+                        "Non chiude i giochi Steam o di altri store PC",
                     )
                     .to_string()
-                })
-                .size(13.5)
-                .color(pal.accent_bright),
-                checkbox(
+                }),
+                toggle_switch(
+                    app.config.launch.quit_combo_l3_r3,
+                    Message::ToggleQuitCombo(!app.config.launch.quit_combo_l3_r3),
+                ),
+            ),
+        ),
+        StudioItem::ControllerOverridesPlanned => stage_box(
+            app,
+            planned_feature_card(
+                i18n::t(
+                    lang,
+                    "Controller Prompt Override, Deadzone & Rumble",
+                    "Stile Tasti Controller, Zona Morta e Vibrazione",
+                ),
+                i18n::t(
+                    lang,
+                    "Manually choose Xbox/PlayStation/Nintendo button prompts, calibrate stick deadzones, and toggle haptic rumble.",
+                    "Scegli manualmente lo stile dei tasti (Xbox/PS/Nintendo), regola la zona morta e attiva la vibrazione.",
+                ),
+                lang,
+            ),
+        ),
+        StudioItem::AchievementPopupsPlanned => stage_box(
+            app,
+            planned_feature_card(
+                i18n::t(
+                    lang,
+                    "In-Game Achievement Pop-Ups",
+                    "Notifiche Obiettivi In-Gioco",
+                ),
+                i18n::t(
+                    lang,
+                    "Show a clean achievement toast overlay inside your game whenever you unlock an achievement.",
+                    "Mostra una notifica elegante sullo schermo mentre giochi appena sblocchi un obiettivo.",
+                ),
+                lang,
+            ),
+        ),
+        StudioItem::SteamLaunchBehavior => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
                     i18n::t(
                         lang,
-                        "Hold L3 + R3 in-game to close custom/emulator games (Partial: custom & emulator titles only)",
-                        "Tieni premuto L3 + R3 in gioco per chiudere giochi personalizzati/emulatori (Parziale: solo giochi personalizzati ed emulatori)",
+                        "Steam Launch Speed & Pop-Ups",
+                        "Velocità e finestre all'avvio Steam",
                     ),
-                    app.config.launch.quit_combo_l3_r3,
-                )
-                .on_toggle(Message::ToggleQuitCombo),
-                text(i18n::t(
-                    lang,
-                    "Note: Steam, Epic, GOG, Ubisoft, EA, and Xbox games are not force-closed by L3 + R3.",
-                    "Nota: i giochi Steam, Epic, GOG, Ubisoft, EA e Xbox non vengono chiusi da L3 + R3.",
-                ))
-                .size(11.5)
-                .color(theme::TEXT_MUTED),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Fastest skips Steam pop-ups & startup checks; Normal shows full Steam",
+                            "Rapido salta pop-up e controlli iniziali; Normale apre Steam normalmente",
+                        )
+                        .to_string(),
+                    ),
+                    segmented_bar(
+                        vec![
+                            (
+                                i18n::t(lang, "Fastest & Quiet", "Rapido e silenzioso").to_string(),
+                                app.config.launch.steam_launch_mode == SteamLaunchMode::FastestQuiet,
+                                Message::SetSteamLaunchMode(SteamLaunchMode::FastestQuiet),
+                            ),
+                            (
+                                i18n::t(lang, "Quiet Only", "Solo silenzioso").to_string(),
+                                app.config.launch.steam_launch_mode == SteamLaunchMode::QuietOnly,
+                                Message::SetSteamLaunchMode(SteamLaunchMode::QuietOnly),
+                            ),
+                            (
+                                i18n::t(lang, "Normal Steam", "Steam normale").to_string(),
+                                app.config.launch.steam_launch_mode == SteamLaunchMode::Normal,
+                                Message::SetSteamLaunchMode(SteamLaunchMode::Normal),
+                            ),
+                        ],
+                        preset,
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(
+                        lang,
+                        "Keep Steam Ready in Background",
+                        "Tieni Steam pronto in background",
+                    ),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Starts Steam quietly when Gameshelf opens so your first game launches ~10s faster",
+                            "Avvia Steam in silenzio all'apertura dell'app per avviare i giochi ~10s più velocemente",
+                        )
+                        .to_string(),
+                    ),
+                    toggle_switch(
+                        app.config.launch.steam_prewarm,
+                        Message::ToggleSteamPrewarm(!app.config.launch.steam_prewarm),
+                    ),
+                ),
             ]
             .spacing(12)
             .into(),
         ),
-        SettingsSection::System => group_card(
-            i18n::t(lang, "Language, Speed & Sleep Mode", "Lingua, velocità e sospensione"),
+        StudioItem::SetupAndBackup => stage_box(
+            app,
             column![
-                row![
-                    text(i18n::t(lang, "Language", "Lingua"))
-                        .size(13.5)
-                        .color(theme::TEXT_PRIMARY),
-                    Space::with_width(Length::Fill),
-                    button(text("English").size(13))
-                        .padding([7, 16])
-                        .style(move |_, _| theme::card_button_style(lang == Lang::En, false, preset))
-                        .on_press(Message::SetLanguage(Lang::En)),
-                    button(text("Italiano").size(13))
-                        .padding([7, 16])
-                        .style(move |_, _| theme::card_button_style(lang == Lang::It, false, preset))
-                        .on_press(Message::SetLanguage(Lang::It)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                checkbox(
-                    i18n::t(
-                        lang,
-                        "Fast silent Steam launch (-silent -nofriendsui -nochatui)",
-                        "Avvio rapido Steam silenzioso (-silent -nofriendsui -nochatui)",
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "First-Time Setup Wizard", "Configurazione iniziale guidata"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Re-select language and enabled launchers",
+                            "Scegli di nuovo lingua e launcher attivi",
+                        )
+                        .to_string(),
                     ),
-                    app.config.launch.steam_silent_launch,
-                )
-                .on_toggle(Message::ToggleSteamSilent),
-                checkbox(
-                    i18n::t(
-                        lang,
-                        "Pre-warm Steam silently in background on Gameshelf startup",
-                        "Pre-carica Steam in silenzio all'avvio di Gameshelf",
+                    tactile_button(
+                        Some(icons::sliders_icon("#ffffff")),
+                        i18n::t(lang, "Run Setup Wizard", "Avvia guida"),
+                        BtnVariant::Primary,
+                        preset,
+                        Some(Message::OpenOnboarding),
                     ),
-                    app.config.launch.steam_prewarm,
-                )
-                .on_toggle(Message::ToggleSteamPrewarm),
-                checkbox(
-                    i18n::t(
-                        lang,
-                        "True Sleep Mode while playing (0% GPU/CPU & release cached textures)",
-                        "Sospensione totale in gioco (0% GPU/CPU e rilascio texture dalla memoria)",
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Portable Data Folder", "Cartella dati locale"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Opens local covers, wallpapers, and config.json",
+                            "Apre copertine, sfondi salvati e config.json",
+                        )
+                        .to_string(),
                     ),
-                    app.config.launch.true_sleep_mode,
-                )
-                .on_toggle(Message::ToggleTrueSleep),
-                row![
-                    button(text(i18n::t(lang, "Open portable data folder", "Apri cartella dati portatile")).size(13))
-                        .padding([9, 16])
-                        .style(move |_, _| theme::card_button_style(false, false, preset))
-                        .on_press(Message::OpenDataFolder),
-                    button(text(i18n::t(lang, "Run first-time setup", "Avvia configurazione iniziale")).size(13))
-                        .padding([9, 16])
-                        .style(move |_, _| theme::card_button_style(false, false, preset))
-                        .on_press(Message::OpenOnboarding),
-                ]
-                .spacing(10),
+                    tactile_button(
+                        Some(icons::folder_icon()),
+                        i18n::t(lang, "Open Folder", "Apri cartella"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::OpenDataFolder),
+                    ),
+                ),
             ]
             .spacing(12)
             .into(),
+        ),
+        StudioItem::LibraryBackupPlanned => stage_box(
+            app,
+            planned_feature_card(
+                i18n::t(lang, "Backup & Export Library", "Backup ed Esportazione Libreria"),
+                i18n::t(
+                    lang,
+                    "Export or restore your categories, custom covers, wallpapers, and settings in one portable archive.",
+                    "Esporta o ripristina categorie, copertine, sfondi e impostazioni in un unico file portatile.",
+                ),
+                lang,
+            ),
         ),
     };
 
-    column![sec_bar, body].spacing(14).into()
+    // Custom setting-specific M1 live preview ONLY where visual/spatial feedback clarifies the option
+    let lower_preview: Option<Element<'_, Message>> = match item {
+        StudioItem::CoverSize => Some(m1_cover_size_preview(app)),
+        StudioItem::CornerRadius => Some(m1_corner_loupe_preview(app)),
+        StudioItem::CardSpacing => Some(m1_spacing_caliper_preview(app)),
+        StudioItem::SelectedPopOut => Some(m1_popout_stage_preview(app)),
+        StudioItem::CoverShapeAndTitles => Some(m1_shape_titles_preview(app)),
+        StudioItem::AccentColor => Some(m1_accent_cluster_preview(app)),
+        StudioItem::BackgroundStyle => Some(m1_backdrop_viewport_preview(app)),
+        StudioItem::DisplayAndAnimations => Some(m1_motion_monitor_preview(app)),
+        StudioItem::Library3dEnvironment => Some(library_3d_preview_diorama(app)),
+        StudioItem::ClockTimeFormat
+        | StudioItem::ClockDateAndStyle
+        | StudioItem::ClockSizeAndPosition => Some(m1_clock_hero_preview(app)),
+        StudioItem::WallpaperQuality => {
+            let (fw, fh) = match wp.aspect_ratio {
+                WallpaperAspect::Ratio21x9 => (290.0, 124.0),
+                WallpaperAspect::Ratio16x10 => (240.0, 150.0),
+                WallpaperAspect::Any => (210.0, 145.0),
+                WallpaperAspect::Ratio16x9 | WallpaperAspect::AnyLandscape => (256.0, 144.0),
+            };
+            let aspect_bg: Element<'_, Message> = canvas(DefaultThemeBackdrop {
+                preset: ap.theme_preset,
+                time: app.wave_time,
+                parallax: 0.0,
+            })
+            .width(fw)
+            .height(fh)
+            .into();
+            let frame = container(
+                stack![
+                    aspect_bg,
+                    container(
+                        column![
+                            text(wp.min_resolution.short_label(lang))
+                                .size(24)
+                                .font(theme::font_bold())
+                                .color(Color::WHITE),
+                            text(wp.aspect_ratio.label(lang))
+                                .size(13.5)
+                                .font(theme::font_semibold())
+                                .color(pal.accent_bright),
+                        ]
+                        .spacing(3)
+                        .align_x(Alignment::Center),
+                    )
+                    .width(fw)
+                    .height(fh)
+                    .center_x(fw)
+                    .center_y(fh),
+                ]
+                .width(fw)
+                .height(fh),
+            )
+            .width(fw)
+            .height(fh)
+            .clip(true)
+            .style(move |_| container::Style {
+                border: Border {
+                    radius: 12.0.into(),
+                    width: 2.0,
+                    color: pal.accent_bright,
+                },
+                ..Default::default()
+            });
+            Some(m1_preview_shell(
+                i18n::t(lang, "WALLPAPER TARGET FRAME", "FORMATO SFONDO RICHIESTO"),
+                row![
+                    frame,
+                    column![
+                        text(format!(
+                            "{} · {}",
+                            wp.min_resolution.short_label(lang),
+                            wp.aspect_ratio.label(lang)
+                        ))
+                        .size(18)
+                        .font(theme::font_bold())
+                        .color(Color::WHITE),
+                        text(i18n::t(
+                            lang,
+                            "Shows the exact screen shape and pixel floor searched whenever you look for new artwork.",
+                            "Mostra le proporzioni esatte e la risoluzione minima usate quando cerchi nuovi sfondi.",
+                        ))
+                        .size(13.5)
+                        .line_height(1.45)
+                        .color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(22)
+                .align_y(Alignment::Center)
+                .into(),
+            ))
+        }
+        _ => None,
+    };
+
+    let mut stage_col = column![
+        stage_badge,
+        text(item_title(item, lang))
+            .size(30)
+            .font(theme::font_bold())
+            .color(Color::WHITE),
+        desc_el,
+    ]
+    .spacing(14)
+    .width(Length::Fill);
+
+    if let Some(caut) = caution_el {
+        stage_col = stage_col.push(caut);
+    }
+
+    stage_col = stage_col.push(controls_box);
+    if let Some(prev) = lower_preview {
+        stage_col = stage_col.push(prev);
+    }
+    stage_col.into()
 }

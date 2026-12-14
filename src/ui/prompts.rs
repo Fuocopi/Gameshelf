@@ -16,6 +16,7 @@ pub enum PromptBtn {
     NextTab,
     View,
     Menu,
+    R3,
 }
 
 pub fn btn_color(brand: ControllerBrand, btn: PromptBtn, accent_bright: Color) -> Color {
@@ -25,18 +26,22 @@ pub fn btn_color(brand: ControllerBrand, btn: PromptBtn, accent_bright: Color) -
             PromptBtn::Back => Color::from_rgb(0.984, 0.522, 0.600),    // #fb8599 (○ coral)
             PromptBtn::X => Color::from_rgb(0.961, 0.592, 0.780),       // #f597c7 (□ pink)
             PromptBtn::Y => Color::from_rgb(0.455, 0.867, 0.710),       // #74ddb5 (△ mint)
-            PromptBtn::PrevTab | PromptBtn::NextTab | PromptBtn::View | PromptBtn::Menu => {
-                accent_bright
-            }
+            PromptBtn::PrevTab
+            | PromptBtn::NextTab
+            | PromptBtn::View
+            | PromptBtn::Menu
+            | PromptBtn::R3 => accent_bright,
         },
         ControllerBrand::Xbox | ControllerBrand::Nintendo | ControllerBrand::Generic => match btn {
             PromptBtn::Confirm => Color::from_rgb(0.494, 0.886, 0.659), // #7ee2a8
             PromptBtn::Back => Color::from_rgb(0.984, 0.522, 0.600),    // #fb8599
             PromptBtn::X => Color::from_rgb(0.541, 0.722, 0.984),       // #8ab8fb
             PromptBtn::Y => Color::from_rgb(0.984, 0.827, 0.424),       // #fbd36c
-            PromptBtn::PrevTab | PromptBtn::NextTab | PromptBtn::View | PromptBtn::Menu => {
-                accent_bright
-            }
+            PromptBtn::PrevTab
+            | PromptBtn::NextTab
+            | PromptBtn::View
+            | PromptBtn::Menu
+            | PromptBtn::R3 => accent_bright,
         },
     }
 }
@@ -52,6 +57,7 @@ pub fn btn_label(brand: ControllerBrand, btn: PromptBtn) -> &'static str {
         PromptBtn::NextTab => p.next_tab,
         PromptBtn::View => p.view,
         PromptBtn::Menu => p.menu,
+        PromptBtn::R3 => p.r3,
     }
 }
 

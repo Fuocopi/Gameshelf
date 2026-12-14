@@ -205,6 +205,10 @@ impl WallpaperAspect {
     }
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WallpaperSearchConfig {
@@ -213,6 +217,12 @@ pub struct WallpaperSearchConfig {
     pub allow_lower_res_fallback: bool,
     pub include_steam_screenshots: bool,
     pub include_official_artwork: bool,
+    #[serde(default = "default_true_bool")]
+    pub include_non_steam_sources: bool,
+    #[serde(default = "default_true_bool")]
+    pub include_web_wallpaper_search: bool,
+    #[serde(default)]
+    pub steamgriddb_api_key: String,
     pub skip_seen_urls: bool,
 }
 
@@ -224,6 +234,9 @@ impl Default for WallpaperSearchConfig {
             allow_lower_res_fallback: true,
             include_steam_screenshots: true,
             include_official_artwork: true,
+            include_non_steam_sources: true,
+            include_web_wallpaper_search: true,
+            steamgriddb_api_key: String::new(),
             skip_seen_urls: true,
         }
     }
@@ -344,6 +357,41 @@ impl Default for EmulatorSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClockDateMode {
+    #[default]
+    Off,
+    Short,
+    Weekday,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClockSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClockPosition {
+    #[default]
+    TopRight,
+    TopLeft,
+    BottomRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClockStyle {
+    Plain,
+    #[default]
+    Pill,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppearanceConfig {
@@ -359,6 +407,16 @@ pub struct AppearanceConfig {
     pub wrap_around: bool,
     pub clock24: bool,
     pub show_clock: bool,
+    #[serde(default)]
+    pub clock_show_seconds: bool,
+    #[serde(default)]
+    pub clock_date_mode: ClockDateMode,
+    #[serde(default)]
+    pub clock_size: ClockSize,
+    #[serde(default)]
+    pub clock_position: ClockPosition,
+    #[serde(default)]
+    pub clock_style: ClockStyle,
     pub home_style: HomeStyle,
     #[serde(default)]
     pub theme_preset: ThemePreset,
@@ -381,6 +439,11 @@ impl Default for AppearanceConfig {
             wrap_around: false,
             clock24: true,
             show_clock: false,
+            clock_show_seconds: false,
+            clock_date_mode: ClockDateMode::Off,
+            clock_size: ClockSize::Medium,
+            clock_position: ClockPosition::TopRight,
+            clock_style: ClockStyle::Pill,
             home_style: HomeStyle::Carousel,
             theme_preset: ThemePreset::NightPurple,
             outline_style: CoverOutlineStyle::LiquidGlassBezel,
@@ -388,24 +451,68 @@ impl Default for AppearanceConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SteamLaunchMode {
+    #[default]
+    FastestQuiet,
+    QuietOnly,
+    Normal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum CoverPreloadDepth {
+    Minimal,
+    #[default]
+    Balanced,
+    Wide,
+}
+
+impl CoverPreloadDepth {
+    pub fn neighbor_radius(self) -> usize {
+        match self {
+            Self::Minimal => 2,
+            Self::Balanced => 6,
+            Self::Wide => 10,
+        }
+    }
+}
+
+fn default_ach_poll_secs() -> u64 {
+    3
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LaunchConfig {
     pub steam_silent_launch: bool,
+    #[serde(default)]
+    pub steam_launch_mode: SteamLaunchMode,
     pub steam_prewarm: bool,
     pub true_sleep_mode: bool,
     pub quit_combo_l3_r3: bool,
     pub intro_ms: u64,
+    #[serde(default = "default_true_bool")]
+    pub ambient_backdrop_waves: bool,
+    #[serde(default)]
+    pub cover_preload_depth: CoverPreloadDepth,
+    #[serde(default = "default_ach_poll_secs")]
+    pub ach_poll_secs: u64,
 }
 
 impl Default for LaunchConfig {
     fn default() -> Self {
         Self {
             steam_silent_launch: true,
+            steam_launch_mode: SteamLaunchMode::FastestQuiet,
             steam_prewarm: false,
             true_sleep_mode: true,
             quit_combo_l3_r3: true,
             intro_ms: 180,
+            ambient_backdrop_waves: true,
+            cover_preload_depth: CoverPreloadDepth::Balanced,
+            ach_poll_secs: 3,
         }
     }
 }
@@ -617,13 +724,52 @@ pub enum StudioTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
     #[default]
-    LibraryAccounts,
-    Categories,
+    Covers,
     Display,
+    Clock,
+    ShelvesSort,
+    Library,
+    Emulators,
+    Downloads,
     Wallpapers,
     Audio,
+    Language,
     Controller,
-    System,
+    Performance,
+    SetupData,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 13] = [
+        Self::Covers,
+        Self::Display,
+        Self::Clock,
+        Self::ShelvesSort,
+        Self::Library,
+        Self::Emulators,
+        Self::Downloads,
+        Self::Wallpapers,
+        Self::Audio,
+        Self::Language,
+        Self::Controller,
+        Self::Performance,
+        Self::SetupData,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppearanceResetScope {
+    CoverSize,
+    CornerRadius,
+    CardSpacing,
+    SelectedPopOut,
+    CoverShapeAndTitles,
+    AccentColor,
+    BackgroundStyle,
+    DisplayAndAnimations,
+    ClockTimeFormat,
+    ClockDateAndStyle,
+    ClockSizeAndPosition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -641,6 +787,7 @@ pub enum KeyboardTarget {
     Search,
     RenameGame(String),
     SteamApiKey,
+    SteamGridDbApiKey,
     CustomGameTitle,
     CustomGameExe,
     CustomGameArgs,

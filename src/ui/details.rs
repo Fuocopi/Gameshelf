@@ -442,15 +442,15 @@ pub fn view(app: &GameshelfApp, tab: DetailsTab) -> Element<'_, Message> {
         // NOTE: Keep restore instructions in sync if Settings -> Restore hidden games changes later
         let warning_lead = i18n::t(
             lang,
-            "This title will be hidden from all shelves, categories, and Search. Your local files and saves stay untouched.",
-            "Questo gioco verrà nascosto da tutti gli scaffali, le categorie e la Ricerca. I file locali e i salvataggi restano intatti.",
+            "This game will be hidden from all shelves, categories, and Search. Your local files and saves stay safe.",
+            "Questo gioco non comparirà più negli scaffali, nelle categorie e nella Ricerca. I file locali e i salvataggi restano intatti.",
         );
         let restore_path = prompts::settings_path(
-            Some(i18n::t(lang, "Restore anytime:", "Ripristina:")),
+            Some(i18n::t(lang, "Restore anytime:", "Per ripristinarlo:")),
             &[
                 i18n::t(lang, "Settings", "Impostazioni"),
-                i18n::t(lang, "Library & Accounts", "Libreria e Account"),
-                i18n::t(lang, "Restore hidden games", "Mostra giochi nascosti"),
+                i18n::t(lang, "Game Stores", "Store e Libreria"),
+                i18n::t(lang, "Restore Hidden Games", "Ripristina giochi nascosti"),
             ],
             pal.accent_bright,
         );

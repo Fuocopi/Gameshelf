@@ -19,6 +19,7 @@ use crate::model::*;
 use crate::sound::UiSound;
 use crate::state::{
     AppDialog, DialogAction, DialogKind, FeedbackKind, GameshelfApp, Message, PendingWallpaperAdd,
+    StudioPane,
 };
 use iced::keyboard::key::Named;
 use iced::keyboard::{Event as KeyEvent, Key};
@@ -270,8 +271,13 @@ impl GameshelfApp {
             wallpapers: Vec::new(),
             keep_current_on_delete: true,
             busy_banner: None,
-            studio_section: SettingsSection::LibraryAccounts,
-            studio_focus_idx: 0,
+            studio_section: SettingsSection::Covers,
+            studio_pane: StudioPane::Categories,
+            studio_item_idx: 0,
+            studio_stage_idx: 0,
+            studio_preview_game_id: None,
+            studio_preview_backdrop: None,
+            loading_studio_preview_for: None,
             search_query: String::new(),
             search_focus_idx: 0,
             search_scroll_id: iced::widget::scrollable::Id::new("gameshelf-search-scroll"),
@@ -407,11 +413,21 @@ impl GameshelfApp {
         {
             return true;
         }
-        // PS4 wave dynamic backdrop animates only when visible (no full-screen game wallpaper covering it)
+        // PS4 wave dynamic backdrop animates only when visible and enabled
+        let studio_anim_visible = matches!(self.active_modal, ActiveModal::Studio(_))
+            && matches!(
+                self.studio_section,
+                SettingsSection::Covers
+                    | SettingsSection::Display
+                    | SettingsSection::Clock
+                    | SettingsSection::Wallpapers
+            );
         let wave_visible = !self.sleeping
             && !self.config.appearance.reduced_motion
-            && (self.config.appearance.backdrop_mode != BackdropMode::Game
-                || self.backdrop.is_none());
+            && ((self.config.launch.ambient_backdrop_waves
+                && (self.config.appearance.backdrop_mode != BackdropMode::Game
+                    || self.backdrop.is_none()))
+                || studio_anim_visible);
         if wave_visible {
             return true;
         }
@@ -422,6 +438,10 @@ impl GameshelfApp {
         self.active_appearance_control = Some(ctrl);
         self.appearance_peek_until = Some(Instant::now() + Duration::from_millis(850));
         self.anim_last_tick = Instant::now();
+    }
+
+    fn sync_studio_preview_media_task(&mut self) -> Task<Message> {
+        Task::none()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -464,12 +484,16 @@ impl GameshelfApp {
         if matches!(self.active_modal, ActiveModal::Launching) {
             subs.push(iced::time::every(Duration::from_millis(16)).map(Message::LaunchTick));
         }
-        if self
-            .active_details_or_current_game()
-            .map(|g| g.source == GameSource::Steam)
-            .unwrap_or(false)
+        let poll_secs = self.config.launch.ach_poll_secs;
+        if poll_secs > 0
+            && self
+                .active_details_or_current_game()
+                .map(|g| g.source == GameSource::Steam)
+                .unwrap_or(false)
         {
-            subs.push(iced::time::every(Duration::from_millis(2500)).map(|_| Message::StatsPollTick));
+            subs.push(
+                iced::time::every(Duration::from_secs(poll_secs)).map(|_| Message::StatsPollTick),
+            );
         }
         // Demand-driven display-vsync animation loop (runs up to 360 Hz only during transitions)
         if self.has_active_animations() {
@@ -685,13 +709,16 @@ impl GameshelfApp {
 
         let total = sh.games.len();
         let sel = self.selected_game_idx.min(total - 1);
+        let radius = self.config.launch.cover_preload_depth.neighbor_radius() as isize;
         let mut indices = vec![sel];
-        for off in [1isize, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6] {
-            let pos = sel as isize + off;
-            if pos >= 0 && (pos as usize) < total {
-                let idx = pos as usize;
-                if !indices.contains(&idx) {
-                    indices.push(idx);
+        for off in 1..=radius {
+            for signed in [off, -off] {
+                let pos = sel as isize + signed;
+                if pos >= 0 && (pos as usize) < total {
+                    let idx = pos as usize;
+                    if !indices.contains(&idx) {
+                        indices.push(idx);
+                    }
                 }
             }
         }
@@ -1048,7 +1075,7 @@ impl GameshelfApp {
                         opts.aspect_ratio.label(lang)
                     ),
                     Lang::It => format!(
-                        "Attualmente richiede {} ({}). Abbassa il minimo o attiva il ripiego per schermi 1080p/ultrawide.",
+                        "Al momento è impostato {} ({}). Abbassa il minimo oppure consenti risoluzioni più basse per schermi 1080p o ultrawide.",
                         opts.min_resolution.short_label(lang),
                         opts.aspect_ratio.label(lang)
                     ),
@@ -1059,7 +1086,7 @@ impl GameshelfApp {
                 i18n::t(
                     lang,
                     "Enable Steam screenshots / official gallery artwork or turn off \"Skip previously tried images\".",
-                    "Attiva screenshot Steam / gallerie ufficiali oppure disattiva \"Salta immagini già provate\".",
+                    "Attiva gli screenshot di Steam e le gallerie ufficiali oppure disattiva l'opzione per saltare gli sfondi già scartati.",
                 )
                 .to_string(),
             ),
@@ -1070,7 +1097,7 @@ impl GameshelfApp {
                 i18n::t(
                     lang,
                     "Turn on lower-resolution fallback so the best available landscape image still applies.",
-                    "Attiva il ripiego a risoluzione inferiore per usare comunque la migliore immagine disponibile.",
+                    "Attiva l'opzione per accettare sfondi più piccoli, così verrà scelta comunque la migliore immagine disponibile.",
                 )
                 .to_string(),
             ));
@@ -1087,7 +1114,7 @@ impl GameshelfApp {
                 i18n::t(lang, "Wallpaper Search", "Ricerca Sfondi").to_string(),
             ],
             extra_label: Some(
-                i18n::t(lang, "Don't remind me again", "Non ricordarmelo più").to_string(),
+                i18n::t(lang, "Don't remind me again", "Non mostrare più per questo gioco").to_string(),
             ),
             extra_action: Some(DialogAction::SuppressWallpaperHelpForGame(
                 game_id.to_string(),
@@ -1128,7 +1155,7 @@ impl GameshelfApp {
                     g.title
                 ),
                 Lang::It => format!(
-                    "\"{}\" ha già 5 sfondi salvati. Aggiungendone un altro verrà sostituito il più vecchio.",
+                    "\"{}\" ha già 5 sfondi salvati. Aggiungendone un altro verrà sostituito quello più vecchio.",
                     g.title
                 ),
             },
@@ -1138,7 +1165,7 @@ impl GameshelfApp {
                     i18n::t(
                         lang,
                         "The oldest non-active wallpaper is deleted automatically unless you remove one yourself first.",
-                        "Lo sfondo più vecchio non attivo viene eliminato automaticamente, a meno che tu non ne elimini uno prima.",
+                        "Lo sfondo più vecchio non attivo viene eliminato automaticamente, a meno che tu non ne tolga prima uno a mano.",
                     )
                     .to_string(),
                 ),
@@ -1147,7 +1174,7 @@ impl GameshelfApp {
                     i18n::t(
                         lang,
                         "Your currently active wallpaper is never deleted by automatic cleanup.",
-                        "Lo sfondo attualmente attivo non viene mai eliminato dalla pulizia automatica.",
+                        "Lo sfondo attivo al momento non viene mai eliminato in automatico.",
                     )
                     .to_string(),
                 ),
@@ -1158,7 +1185,7 @@ impl GameshelfApp {
                 i18n::t(lang, "Wallpaper Search", "Ricerca Sfondi").to_string(),
             ],
             extra_label: Some(
-                i18n::t(lang, "Don't remind me again", "Non ricordarmelo più").to_string(),
+                i18n::t(lang, "Don't remind me again", "Non mostrare più per questo gioco").to_string(),
             ),
             extra_action: Some(DialogAction::ProceedWallpaperAdd {
                 kind,
@@ -1234,9 +1261,12 @@ impl GameshelfApp {
                 self.kb_return_to_manage = false;
                 self.wp_discover_attempts = 0;
                 self.studio_section = sec;
+                self.studio_pane = StudioPane::Items;
+                self.studio_item_idx = 0;
+                self.studio_stage_idx = 0;
                 self.top_bar_focus = TopBarFocus::Tools;
                 self.active_modal = ActiveModal::Studio(StudioTab::Settings);
-                Task::none()
+                self.sync_studio_preview_media_task()
             }
             DialogAction::EnableHideUncategorizedWhenEmpty => {
                 if !self.config.ui.hide_uncategorized_when_empty {
@@ -1256,6 +1286,9 @@ impl GameshelfApp {
             }
             DialogAction::ConfirmResetAppearance => {
                 self.update(Message::ResetAppearance)
+            }
+            DialogAction::ConfirmScopedAppearanceReset(scope) => {
+                self.update(Message::ApplyScopedReset(scope))
             }
             DialogAction::ProceedWallpaperAdd {
                 kind,
@@ -1334,6 +1367,9 @@ impl GameshelfApp {
             self.appearance_peek_alpha = 1.0;
             self.appearance_peek_until = None;
         } else {
+            self.studio_pane = StudioPane::Categories;
+            self.studio_item_idx = 0;
+            self.studio_stage_idx = 0;
             self.top_bar_focus = TopBarFocus::Tools;
             self.active_modal = ActiveModal::Studio(StudioTab::Settings);
         }
@@ -1540,6 +1576,9 @@ impl GameshelfApp {
                 if matches!(self.active_modal, ActiveModal::Search) {
                     tasks.push(self.warmup_search_covers_task());
                 }
+                if matches!(self.active_modal, ActiveModal::Studio(_)) {
+                    tasks.push(self.sync_studio_preview_media_task());
+                }
                 Task::batch(tasks)
             }
             Message::SteamEnrichCompleted(enriched) => {
@@ -1633,6 +1672,13 @@ impl GameshelfApp {
                     self.prev_backdrop = None;
                 }
                 self.backdrop = handle.map(|h| (game_id, h));
+                Task::none()
+            }
+            Message::StudioPreviewBackdropLoaded { game_id, handle } => {
+                self.loading_studio_preview_for = None;
+                if self.studio_preview_game_id.as_deref() == Some(game_id.as_str()) {
+                    self.studio_preview_backdrop = handle.map(|h| (game_id, h));
+                }
                 Task::none()
             }
             Message::HeroBannerLoaded { game_id, handle } => {
@@ -1840,9 +1886,12 @@ impl GameshelfApp {
                         self.bar_anim_start = Some(now);
                     }
                 }
+                self.studio_pane = StudioPane::Categories;
+                self.studio_item_idx = 0;
+                self.studio_stage_idx = 0;
                 self.top_bar_focus = TopBarFocus::Tools;
                 self.active_modal = ActiveModal::Studio(tab);
-                Task::none()
+                self.sync_studio_preview_media_task()
             }
             Message::OpenSearch => {
                 sound::play(
@@ -2328,35 +2377,45 @@ impl GameshelfApp {
                                 if saved.used_fallback {
                                     let msg = match (lang, saved.became_active) {
                                         (Lang::En, true) => format!(
-                                            "No {res_lbl} found — applied {}×{} fallback",
-                                            saved.width, saved.height
+                                            "No {res_lbl} found — applied {}×{} fallback ({})",
+                                            saved.width, saved.height, saved.source_label
                                         ),
                                         (Lang::En, false) => format!(
-                                            "No {res_lbl} found — added {}×{} fallback",
-                                            saved.width, saved.height
+                                            "No {res_lbl} found — added {}×{} fallback ({})",
+                                            saved.width, saved.height, saved.source_label
                                         ),
                                         (Lang::It, true) => format!(
-                                            "Nessun {res_lbl} trovato — applicato ripiego {}×{}",
-                                            saved.width, saved.height
+                                            "Nessun {res_lbl} trovato — applicato ripiego {}×{} ({})",
+                                            saved.width, saved.height, saved.source_label
                                         ),
                                         (Lang::It, false) => format!(
-                                            "Nessun {res_lbl} trovato — aggiunto ripiego {}×{}",
-                                            saved.width, saved.height
+                                            "Nessun {res_lbl} trovato — aggiunto ripiego {}×{} ({})",
+                                            saved.width, saved.height, saved.source_label
                                         ),
                                     };
                                     self.show_toast(msg);
                                 } else if saved.became_active {
-                                    self.show_toast(i18n::t(
-                                        lang,
-                                        "New wallpaper applied!",
-                                        "Nuovo sfondo applicato!",
-                                    ));
+                                    self.show_toast(match lang {
+                                        Lang::En => format!(
+                                            "Applied {}×{} wallpaper ({})",
+                                            saved.width, saved.height, saved.source_label
+                                        ),
+                                        Lang::It => format!(
+                                            "Sfondo {}×{} applicato ({})",
+                                            saved.width, saved.height, saved.source_label
+                                        ),
+                                    });
                                 } else {
-                                    self.show_toast(i18n::t(
-                                        lang,
-                                        "New wallpaper added",
-                                        "Nuovo sfondo aggiunto",
-                                    ));
+                                    self.show_toast(match lang {
+                                        Lang::En => format!(
+                                            "Added {}×{} wallpaper ({})",
+                                            saved.width, saved.height, saved.source_label
+                                        ),
+                                        Lang::It => format!(
+                                            "Sfondo {}×{} aggiunto ({})",
+                                            saved.width, saved.height, saved.source_label
+                                        ),
+                                    });
                                 }
                                 if saved.became_active {
                                     self.backdrop = None;
@@ -2599,6 +2658,9 @@ impl GameshelfApp {
                         .map(|g| g.title.clone())
                         .unwrap_or_default(),
                     KeyboardTarget::SteamApiKey => self.config.steam.web_api_key.clone(),
+                    KeyboardTarget::SteamGridDbApiKey => {
+                        self.config.wallpaper_search.steamgriddb_api_key.clone()
+                    }
                     KeyboardTarget::CustomGameTitle => self.new_custom_title.clone(),
                     KeyboardTarget::CustomGameExe => self.new_custom_exe.clone(),
                     KeyboardTarget::CustomGameArgs => self.new_custom_args.clone(),
@@ -2738,49 +2800,129 @@ impl GameshelfApp {
                     self.config.audio.volume,
                 );
                 self.active_modal = ActiveModal::Studio(tab);
-                Task::none()
+                self.sync_studio_preview_media_task()
             }
             Message::SelectSettingsSection(sec) => {
                 self.studio_section = sec;
+                self.studio_item_idx = 0;
+                self.studio_stage_idx = 0;
+                self.sync_studio_preview_media_task()
+            }
+            Message::SelectStudioItem(idx) => {
+                let max = ui::studio::section_items(self.studio_section)
+                    .len()
+                    .saturating_sub(1);
+                self.studio_item_idx = idx.min(max);
+                self.studio_stage_idx = 0;
+                self.studio_pane = StudioPane::Items;
+                Task::none()
+            }
+            Message::FocusStudioStage(idx) => {
+                let item = ui::studio::selected_item(self);
+                let max = ui::studio::stage_control_count(self, item).saturating_sub(1);
+                self.studio_stage_idx = idx.min(max);
+                self.studio_pane = StudioPane::Stage;
+                Task::none()
+            }
+            Message::CycleClockMode(forward) => {
+                let cur = if !self.config.appearance.show_clock {
+                    0u8
+                } else if !self.config.appearance.clock24 {
+                    1u8
+                } else {
+                    2u8
+                };
+                let next = if forward { (cur + 1) % 3 } else { (cur + 2) % 3 };
+                match next {
+                    0 => self.config.appearance.show_clock = false,
+                    1 => {
+                        self.config.appearance.show_clock = true;
+                        self.config.appearance.clock24 = false;
+                    }
+                    _ => {
+                        self.config.appearance.show_clock = true;
+                        self.config.appearance.clock24 = true;
+                    }
+                }
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetClockMode(show, c24) => {
+                self.config.appearance.show_clock = show;
+                self.config.appearance.clock24 = c24;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::ToggleClockSeconds(v) => {
+                self.config.appearance.clock_show_seconds = v;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetClockDateMode(m) => {
+                self.config.appearance.clock_date_mode = m;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetClockSize(sz) => {
+                self.config.appearance.clock_size = sz;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetClockPosition(pos) => {
+                self.config.appearance.clock_position = pos;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetClockStyle(st) => {
+                self.config.appearance.clock_style = st;
+                let _ = storage::save_config(&self.config);
                 Task::none()
             }
             Message::SetCoverSize(v) => {
                 self.config.appearance.cover_size = v;
+                let _ = storage::save_config(&self.config);
                 self.trigger_appearance_peek(AppearanceControl::CoverSize);
                 Task::none()
             }
             Message::SetRadius(v) => {
                 self.config.appearance.radius = v;
+                let _ = storage::save_config(&self.config);
                 self.trigger_appearance_peek(AppearanceControl::Radius);
                 self.refresh_visible_covers_in_place()
             }
             Message::SetAspect(v) => {
                 self.config.appearance.aspect = v;
+                let _ = storage::save_config(&self.config);
                 self.trigger_appearance_peek(AppearanceControl::Aspect);
                 self.refresh_visible_covers_in_place()
             }
             Message::SetSpacing(v) => {
                 self.config.appearance.spacing = v;
+                let _ = storage::save_config(&self.config);
                 self.trigger_appearance_peek(AppearanceControl::Spacing);
                 Task::none()
             }
             Message::SetFocusScale(v) => {
                 self.config.appearance.focus_scale = v;
+                let _ = storage::save_config(&self.config);
                 self.trigger_appearance_peek(AppearanceControl::FocusScale);
                 Task::none()
             }
             Message::SetTitleScale(v) => {
                 self.config.appearance.title_scale = v;
+                let _ = storage::save_config(&self.config);
                 self.trigger_appearance_peek(AppearanceControl::TitleScale);
                 Task::none()
             }
             Message::SetAccent(a) => {
                 self.config.appearance.accent = a;
+                let _ = storage::save_config(&self.config);
                 self.trigger_appearance_peek(AppearanceControl::Accent);
                 Task::none()
             }
             Message::SetBackdropMode(b) => {
                 self.config.appearance.backdrop_mode = b;
+                let _ = storage::save_config(&self.config);
                 self.trigger_appearance_peek(AppearanceControl::BackdropMode);
                 Task::none()
             }
@@ -2818,6 +2960,27 @@ impl GameshelfApp {
                 let _ = storage::save_config(&self.config);
                 Task::none()
             }
+            Message::ToggleWallpaperNonSteamSources(v) => {
+                self.config.wallpaper_search.include_non_steam_sources = v;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::ToggleWallpaperWebSearch(v) => {
+                self.config.wallpaper_search.include_web_wallpaper_search = v;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::UnmuteWallpaperLimitGame(gid) => {
+                self.config.ui.muted_wp_limit_games.retain(|id| id != &gid);
+                self.wp_limit_reminded_games.remove(&gid);
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::UnmuteWallpaperHelpGame(gid) => {
+                self.config.ui.muted_wp_help_games.retain(|id| id != &gid);
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
             Message::ToggleWallpaperSkipSeen(v) => {
                 self.config.wallpaper_search.skip_seen_urls = v;
                 let _ = storage::save_config(&self.config);
@@ -2843,35 +3006,39 @@ impl GameshelfApp {
                     self.backdrop_fade = 1.0;
                     self.prev_backdrop = None;
                 }
+                let _ = storage::save_config(&self.config);
                 Task::none()
             }
             Message::ToggleWrapAround(v) => {
                 self.config.appearance.wrap_around = v;
+                let _ = storage::save_config(&self.config);
                 Task::none()
             }
             Message::ToggleShowClock(v) => {
                 self.config.appearance.show_clock = v;
+                let _ = storage::save_config(&self.config);
                 Task::none()
             }
             Message::ToggleClock24(v) => {
                 self.config.appearance.clock24 = v;
+                let _ = storage::save_config(&self.config);
                 Task::none()
             }
             Message::RequestResetAppearance => {
                 let lang = self.config.language;
                 self.open_dialog(AppDialog {
-                    kind: DialogKind::Danger,
-                    eyebrow: i18n::t(lang, "WARNING", "ATTENZIONE").to_string(),
+                    kind: DialogKind::AmberWarning,
+                    eyebrow: i18n::t(lang, "RESET TO DEFAULT", "RIPRISTINA PREDEFINITI").to_string(),
                     title: i18n::t(
                         lang,
                         "Reset Appearance to Defaults?",
-                        "Ripristinare Aspetto Predefinito?",
+                        "Ripristinare i valori predefiniti?",
                     )
                     .to_string(),
                     lead: i18n::t(
                         lang,
-                        "All visual customizations in Studio will be reverted to factory defaults:",
-                        "Tutte le personalizzazioni visive verranno riportate ai valori predefiniti:",
+                        "All visual customizations in Appearance will revert to their original values:",
+                        "Tutte le modifiche visive torneranno ai valori originali:",
                     )
                     .to_string(),
                     bullets: vec![
@@ -2880,7 +3047,7 @@ impl GameshelfApp {
                             i18n::t(
                                 lang,
                                 "Cover size, corner radius, spacing, aspect ratio, accent preset, and theme backdrop.",
-                                "Dimensione copertine, raggio, spaziatura, proporzioni, colore e tema di sfondo.",
+                                "Dimensione copertine, arrotondamento, spaziatura, proporzioni, colore d'accento e sfondo.",
                             )
                             .to_string(),
                         ),
@@ -2899,13 +3066,228 @@ impl GameshelfApp {
                     extra_label: None,
                     extra_action: None,
                     primary_label: Some(
-                        i18n::t(lang, "Reset Appearance", "Ripristina Aspetto").to_string(),
+                        i18n::t(lang, "Reset", "Ripristina").to_string(),
                     ),
                     primary_action: Some(DialogAction::ConfirmResetAppearance),
                     cancel_label: i18n::t(lang, "Cancel", "Annulla").to_string(),
                 });
                 Task::none()
             }
+            Message::RequestScopedReset(scope) => {
+                let lang = self.config.language;
+                let (title, bullet_what) = match scope {
+                    AppearanceResetScope::CoverSize => (
+                        i18n::t(lang, "Reset Cover Size?", "Ripristinare dimensione copertine?"),
+                        i18n::t(
+                            lang,
+                            "Sets Cover Scale back to 108%.",
+                            "Riporta la scala delle copertine al valore predefinito (108%).",
+                        ),
+                    ),
+                    AppearanceResetScope::CornerRadius => (
+                        i18n::t(lang, "Reset Corner Roundness?", "Ripristinare angoli schede?"),
+                        i18n::t(
+                            lang,
+                            "Sets Corner Radius back to 16 px.",
+                            "Riporta l'arrotondamento degli angoli a 16 px.",
+                        ),
+                    ),
+                    AppearanceResetScope::CardSpacing => (
+                        i18n::t(lang, "Reset Cover Spacing?", "Ripristinare spazio tra schede?"),
+                        i18n::t(
+                            lang,
+                            "Sets Space Between Covers back to 34 px.",
+                            "Riporta lo spazio tra le copertine a 34 px.",
+                        ),
+                    ),
+                    AppearanceResetScope::SelectedPopOut => (
+                        i18n::t(
+                            lang,
+                            "Reset Center Pop-Out?",
+                            "Ripristinare ingrandimento al centro?",
+                        ),
+                        i18n::t(
+                            lang,
+                            "Sets Selected Cover Pop-Out back to 120%.",
+                            "Riporta l'ingrandimento della copertina centrale a 120%.",
+                        ),
+                    ),
+                    AppearanceResetScope::CoverShapeAndTitles => (
+                        i18n::t(
+                            lang,
+                            "Reset Proportions & Title Size?",
+                            "Ripristinare proporzioni e titoli?",
+                        ),
+                        i18n::t(
+                            lang,
+                            "Sets Cover Proportions back to 67% and Game Title Size back to 100%.",
+                            "Riporta le proporzioni al 67% e la grandezza dei titoli al 100%.",
+                        ),
+                    ),
+                    AppearanceResetScope::AccentColor => (
+                        i18n::t(
+                            lang,
+                            "Reset Highlight Color?",
+                            "Ripristinare colore d'accento?",
+                        ),
+                        i18n::t(
+                            lang,
+                            "Sets Highlight Color back to Lavender.",
+                            "Riporta il colore d'accento a Lavanda.",
+                        ),
+                    ),
+                    AppearanceResetScope::BackgroundStyle => (
+                        i18n::t(
+                            lang,
+                            "Reset Shelf Background?",
+                            "Ripristinare sfondo dello scaffale?",
+                        ),
+                        i18n::t(
+                            lang,
+                            "Sets Shelf Background back to Selected game.",
+                            "Riporta lo sfondo su Sfondo del gioco.",
+                        ),
+                    ),
+                    AppearanceResetScope::DisplayAndAnimations => (
+                        i18n::t(
+                            lang,
+                            "Reset Screen & Animations?",
+                            "Ripristinare schermo e animazioni?",
+                        ),
+                        i18n::t(
+                            lang,
+                            "Sets Start in Fullscreen back to Off and re-enables smooth animations.",
+                            "Riporta Schermo intero su Disattivo e riattiva le animazioni fluide.",
+                        ),
+                    ),
+                    AppearanceResetScope::ClockTimeFormat => (
+                        i18n::t(
+                            lang,
+                            "Reset Clock Visibility & Format?",
+                            "Ripristinare formato orologio?",
+                        ),
+                        i18n::t(
+                            lang,
+                            "Resets clock visibility to Off in 24-hour format without seconds.",
+                            "Ripristina l'orologio spento in formato 24 ore senza secondi.",
+                        ),
+                    ),
+                    AppearanceResetScope::ClockDateAndStyle => (
+                        i18n::t(lang, "Reset Date & Clock Style?", "Ripristinare data e stile?"),
+                        i18n::t(
+                            lang,
+                            "Hides the date and sets Clock Style back to Translucent Pill.",
+                            "Nasconde la data e imposta lo stile Pillola traslucida.",
+                        ),
+                    ),
+                    AppearanceResetScope::ClockSizeAndPosition => (
+                        i18n::t(
+                            lang,
+                            "Reset Clock Size & Position?",
+                            "Ripristinare grandezza e posizione?",
+                        ),
+                        i18n::t(
+                            lang,
+                            "Sets Clock Size to Medium in the Top Right corner.",
+                            "Riporta la grandezza su Medio nell'angolo in alto a destra.",
+                        ),
+                    ),
+                };
+                self.open_dialog(AppDialog {
+                    kind: DialogKind::AmberWarning,
+                    eyebrow: i18n::t(lang, "RESET OPTION", "RIPRISTINO").to_string(),
+                    title: title.to_string(),
+                    lead: i18n::t(
+                        lang,
+                        "Only this setting will return to its default value:",
+                        "Torneranno ai valori predefiniti solo le opzioni di questa schermata:",
+                    )
+                    .to_string(),
+                    bullets: vec![
+                        (
+                            i18n::t(lang, "Restored:", "Valori predefiniti:").to_string(),
+                            bullet_what.to_string(),
+                        ),
+                        (
+                            i18n::t(lang, "Unchanged:", "Non modificato:").to_string(),
+                            i18n::t(
+                                lang,
+                                "All other visual settings, games, covers, and wallpapers remain untouched.",
+                                "Tutte le altre impostazioni visive, i giochi, le copertine e gli sfondi restano intatti.",
+                            )
+                            .to_string(),
+                        ),
+                    ],
+                    path_prefix: None,
+                    path_segments: Vec::new(),
+                    extra_label: None,
+                    extra_action: None,
+                    primary_label: Some(i18n::t(lang, "Reset", "Ripristina").to_string()),
+                    primary_action: Some(DialogAction::ConfirmScopedAppearanceReset(scope)),
+                    cancel_label: i18n::t(lang, "Cancel", "Annulla").to_string(),
+                });
+                Task::none()
+            }
+            Message::ApplyScopedReset(scope) => {
+                let dap = AppearanceConfig::default();
+                let ddisp = DisplayConfig::default();
+                let mut clear_covers = false;
+                match scope {
+                    AppearanceResetScope::CoverSize => {
+                        self.config.appearance.cover_size = dap.cover_size;
+                    }
+                    AppearanceResetScope::CornerRadius => {
+                        self.config.appearance.radius = dap.radius;
+                        clear_covers = true;
+                    }
+                    AppearanceResetScope::CardSpacing => {
+                        self.config.appearance.spacing = dap.spacing;
+                    }
+                    AppearanceResetScope::SelectedPopOut => {
+                        self.config.appearance.focus_scale = dap.focus_scale;
+                    }
+                    AppearanceResetScope::CoverShapeAndTitles => {
+                        self.config.appearance.aspect = dap.aspect;
+                        self.config.appearance.title_scale = dap.title_scale;
+                        clear_covers = true;
+                    }
+                    AppearanceResetScope::AccentColor => {
+                        self.config.appearance.accent = dap.accent;
+                    }
+                    AppearanceResetScope::BackgroundStyle => {
+                        self.config.appearance.backdrop_mode = dap.backdrop_mode;
+                    }
+                    AppearanceResetScope::DisplayAndAnimations => {
+                        self.config.display.start_fullscreen = ddisp.start_fullscreen;
+                        self.config.appearance.reduced_motion = dap.reduced_motion;
+                    }
+                    AppearanceResetScope::ClockTimeFormat => {
+                        self.config.appearance.show_clock = dap.show_clock;
+                        self.config.appearance.clock24 = dap.clock24;
+                        self.config.appearance.clock_show_seconds = dap.clock_show_seconds;
+                    }
+                    AppearanceResetScope::ClockDateAndStyle => {
+                        self.config.appearance.clock_date_mode = dap.clock_date_mode;
+                        self.config.appearance.clock_style = dap.clock_style;
+                    }
+                    AppearanceResetScope::ClockSizeAndPosition => {
+                        self.config.appearance.clock_size = dap.clock_size;
+                        self.config.appearance.clock_position = dap.clock_position;
+                    }
+                }
+                let _ = storage::save_config(&self.config);
+                self.show_toast(i18n::t(
+                    self.config.language,
+                    "Option reset to default",
+                    "Impostazione ripristinata ai valori predefiniti",
+                ));
+                if clear_covers {
+                    self.refresh_visible_covers_in_place()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CycleStudioPreviewGame(_) => Task::none(),
             Message::ResetAppearance => {
                 self.config.appearance = AppearanceConfig::default();
                 let _ = storage::save_config(&self.config);
@@ -3070,7 +3452,8 @@ impl GameshelfApp {
                 Task::none()
             }
             Message::SetVolume(v) => {
-                self.config.audio.volume = v;
+                self.config.audio.volume = v.clamp(0.0, 1.0);
+                let _ = storage::save_config(&self.config);
                 Task::none()
             }
             Message::ToggleRumble(v) => {
@@ -3080,6 +3463,17 @@ impl GameshelfApp {
             }
             Message::ToggleSteamSilent(v) => {
                 self.config.launch.steam_silent_launch = v;
+                self.config.launch.steam_launch_mode = if v {
+                    SteamLaunchMode::FastestQuiet
+                } else {
+                    SteamLaunchMode::Normal
+                };
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetSteamLaunchMode(mode) => {
+                self.config.launch.steam_launch_mode = mode;
+                self.config.launch.steam_silent_launch = mode != SteamLaunchMode::Normal;
                 let _ = storage::save_config(&self.config);
                 Task::none()
             }
@@ -3090,6 +3484,26 @@ impl GameshelfApp {
             }
             Message::ToggleTrueSleep(v) => {
                 self.config.launch.true_sleep_mode = v;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetIntroMs(ms) => {
+                self.config.launch.intro_ms = ms;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::ToggleAmbientWaves(v) => {
+                self.config.launch.ambient_backdrop_waves = v;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetCoverPreloadDepth(depth) => {
+                self.config.launch.cover_preload_depth = depth;
+                let _ = storage::save_config(&self.config);
+                self.warmup_visible_media_task()
+            }
+            Message::SetAchPollSecs(secs) => {
+                self.config.launch.ach_poll_secs = secs;
                 let _ = storage::save_config(&self.config);
                 Task::none()
             }
@@ -3222,20 +3636,20 @@ impl GameshelfApp {
                         path_prefix: Some(i18n::t(lang, "Path:", "Percorso:").to_string()),
                         path_segments: vec![
                             i18n::t(lang, "Settings", "Impostazioni").to_string(),
-                            i18n::t(lang, "Library & Accounts", "Libreria e Account").to_string(),
+                            i18n::t(lang, "Library & Launchers", "Libreria e Launcher").to_string(),
                         ],
                         extra_label: None,
                         extra_action: None,
                         primary_label: Some(
                             i18n::t(
                                 lang,
-                                "Open Library & Accounts",
-                                "Apri Libreria e Account",
+                                "Open Library Settings",
+                                "Apri Impostazioni Libreria",
                             )
                             .to_string(),
                         ),
                         primary_action: Some(DialogAction::OpenSettingsSection(
-                            SettingsSection::LibraryAccounts,
+                            SettingsSection::Library,
                         )),
                         cancel_label: i18n::t(lang, "Close", "Chiudi").to_string(),
                     });
@@ -3454,7 +3868,7 @@ impl GameshelfApp {
                             path_prefix: Some(i18n::t(lang, "Path:", "Percorso:").to_string()),
                             path_segments: vec![
                                 i18n::t(lang, "Settings", "Impostazioni").to_string(),
-                                i18n::t(lang, "Shelves & Categories", "Scaffali e Categorie")
+                                i18n::t(lang, "Shelves & Sort", "Scaffali e Ordine")
                                     .to_string(),
                             ],
                             extra_label: None,
@@ -3624,11 +4038,18 @@ impl GameshelfApp {
                     KeyboardTarget::SteamApiKey => {
                         self.config.steam.web_api_key = val;
                         let _ = storage::save_config(&self.config);
+                        self.studio_section = SettingsSection::Library;
                         self.active_modal = if self.onboarding_open {
                             ActiveModal::None
                         } else {
                             ActiveModal::Studio(StudioTab::Settings)
                         };
+                    }
+                    KeyboardTarget::SteamGridDbApiKey => {
+                        self.config.wallpaper_search.steamgriddb_api_key = val;
+                        let _ = storage::save_config(&self.config);
+                        self.studio_section = SettingsSection::Wallpapers;
+                        self.active_modal = ActiveModal::Studio(StudioTab::Settings);
                     }
                     KeyboardTarget::CustomGameTitle => {
                         self.new_custom_title = val;
@@ -3664,13 +4085,13 @@ impl GameshelfApp {
                         if returning_to_manage {
                             self.active_modal = ActiveModal::Details(DetailsTab::Manage);
                         } else {
-                            self.studio_section = SettingsSection::Categories;
+                            self.studio_section = SettingsSection::ShelvesSort;
                             self.active_modal = ActiveModal::Studio(StudioTab::Settings);
                         }
                     }
                     KeyboardTarget::RenameCategory(cid) => {
                         let _ = self.update(Message::RenameCategory(cid, val));
-                        self.studio_section = SettingsSection::Categories;
+                        self.studio_section = SettingsSection::ShelvesSort;
                         self.active_modal = ActiveModal::Studio(StudioTab::Settings);
                     }
                 }
@@ -3737,8 +4158,9 @@ impl GameshelfApp {
                         Key::Named(Named::Escape) | Key::Named(Named::Backspace) => {
                             Some(NavButton::Back)
                         }
-                        Key::Named(Named::Tab) => Some(NavButton::View),
-                        Key::Character(c) if c.as_str() == "/" => Some(NavButton::Menu),
+                        Key::Named(Named::Tab) => Some(NavButton::Menu),
+                        Key::Character(c) if c.as_str() == "/" => Some(NavButton::View),
+                        Key::Named(Named::F1) => Some(NavButton::Feedback),
                         Key::Character(c) if c.eq_ignore_ascii_case("q") => {
                             Some(NavButton::PrevTab)
                         }
@@ -3963,6 +4385,14 @@ impl GameshelfApp {
             }
             return Task::none();
         }
+        if btn == NavButton::Feedback
+            && !matches!(
+                self.active_modal,
+                ActiveModal::Launching | ActiveModal::Keyboard(_)
+            )
+        {
+            return self.update(Message::OpenFeedbackDialog);
+        }
         if self.onboarding_open && !matches!(self.active_modal, ActiveModal::Keyboard(_)) {
             match btn {
                 NavButton::Back => {
@@ -4063,8 +4493,8 @@ impl GameshelfApp {
                 }
                 Task::none()
             }
-            NavButton::View => self.update(Message::ToggleTopBars),
-            NavButton::Menu => self.update(Message::OpenSearch),
+            NavButton::View => self.update(Message::OpenSearch),
+            NavButton::Menu => self.update(Message::ToggleTopBars),
             NavButton::Confirm => match self.shelf_focus {
                 ShelfFocus::Cover => self.update(Message::LaunchSelected),
                 ShelfFocus::Achievements => self.update(Message::OpenDetails(DetailsTab::Achievements)),
@@ -4083,6 +4513,7 @@ impl GameshelfApp {
                 }
                 Task::none()
             }
+            NavButton::Feedback => Task::none(),
         }
     }
 
@@ -4428,84 +4859,546 @@ impl GameshelfApp {
         }
     }
 
-    fn nav_studio(&mut self, tab: StudioTab, btn: NavButton) -> Task<Message> {
+    fn nav_studio(&mut self, _tab: StudioTab, btn: NavButton) -> Task<Message> {
+        use ui::studio::{is_quick_toggle_item, section_items, selected_item, stage_control_count};
+
+        if matches!(btn, NavButton::Menu) {
+            return self.update(Message::CloseModal);
+        }
+
+        let sections = SettingsSection::ALL;
+        let sec_idx = sections
+            .iter()
+            .position(|&s| s == self.studio_section)
+            .unwrap_or(0);
+
         match btn {
-            NavButton::Back | NavButton::View => self.update(Message::CloseModal),
             NavButton::PrevTab => {
-                let prev = match tab {
-                    StudioTab::Appearance => StudioTab::Settings,
-                    StudioTab::SortFilter => StudioTab::Appearance,
-                    StudioTab::Settings => StudioTab::SortFilter,
-                };
-                self.update(Message::SwitchStudioTab(prev))
+                let prev = (sec_idx + sections.len() - 1) % sections.len();
+                sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                return self.update(Message::SelectSettingsSection(sections[prev]));
             }
             NavButton::NextTab => {
-                let next = match tab {
-                    StudioTab::Appearance => StudioTab::SortFilter,
-                    StudioTab::SortFilter => StudioTab::Settings,
-                    StudioTab::Settings => StudioTab::Appearance,
-                };
-                self.update(Message::SwitchStudioTab(next))
+                let next = (sec_idx + 1) % sections.len();
+                sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                return self.update(Message::SelectSettingsSection(sections[next]));
             }
-            NavButton::Up if tab == StudioTab::Settings && self.studio_section == SettingsSection::Categories => {
-                if self.category_focus_idx > 0 {
-                    self.category_focus_idx -= 1;
+            _ => {}
+        }
+
+        match self.studio_pane {
+            StudioPane::Categories => match btn {
+                NavButton::Back => self.update(Message::CloseModal),
+                NavButton::Up => {
+                    let prev = (sec_idx + sections.len() - 1) % sections.len();
                     sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                    self.update(Message::SelectSettingsSection(sections[prev]))
                 }
-                Task::none()
-            }
-            NavButton::Down if tab == StudioTab::Settings && self.studio_section == SettingsSection::Categories => {
-                let count = self.config.ui.categories.len();
-                if count > 0 {
-                    let next = (self.category_focus_idx + 1).min(count - 1);
-                    if next != self.category_focus_idx {
-                        self.category_focus_idx = next;
+                NavButton::Down => {
+                    let next = (sec_idx + 1) % sections.len();
+                    sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                    self.update(Message::SelectSettingsSection(sections[next]))
+                }
+                NavButton::Right | NavButton::Confirm => {
+                    self.studio_pane = StudioPane::Items;
+                    self.studio_stage_idx = 0;
+                    sound::play(UiSound::Confirm, self.config.audio.sound_enabled, self.config.audio.volume);
+                    Task::none()
+                }
+                _ => Task::none(),
+            },
+            StudioPane::Items => {
+                let items = section_items(self.studio_section);
+                let len = items.len().max(1);
+                self.studio_item_idx = self.studio_item_idx.min(len - 1);
+                let item = items[self.studio_item_idx];
+                match btn {
+                    NavButton::Left | NavButton::Back => {
+                        self.studio_pane = StudioPane::Categories;
+                        sound::play(UiSound::Back, self.config.audio.sound_enabled, self.config.audio.volume);
+                        Task::none()
+                    }
+                    NavButton::Up => {
+                        self.studio_item_idx = if self.studio_item_idx == 0 {
+                            len - 1
+                        } else {
+                            self.studio_item_idx - 1
+                        };
+                        self.studio_stage_idx = 0;
                         sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        Task::none()
                     }
+                    NavButton::Down => {
+                        self.studio_item_idx = (self.studio_item_idx + 1) % len;
+                        self.studio_stage_idx = 0;
+                        sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        Task::none()
+                    }
+                    NavButton::Confirm if is_quick_toggle_item(item) => {
+                        self.activate_stage_control(item, 0)
+                    }
+                    NavButton::Right | NavButton::Confirm => {
+                        self.studio_pane = StudioPane::Stage;
+                        self.studio_stage_idx = 0;
+                        sound::play(UiSound::Confirm, self.config.audio.sound_enabled, self.config.audio.volume);
+                        Task::none()
+                    }
+                    _ => Task::none(),
                 }
+            }
+            StudioPane::Stage => {
+                let item = selected_item(self);
+                let count = stage_control_count(self, item).max(1);
+                self.studio_stage_idx = self.studio_stage_idx.min(count - 1);
+                let idx = self.studio_stage_idx;
+                match btn {
+                    NavButton::Back => {
+                        self.studio_pane = StudioPane::Items;
+                        sound::play(UiSound::Back, self.config.audio.sound_enabled, self.config.audio.volume);
+                        Task::none()
+                    }
+                    NavButton::Up => {
+                        if count > 1 {
+                            self.studio_stage_idx = if idx == 0 { count - 1 } else { idx - 1 };
+                            sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        }
+                        Task::none()
+                    }
+                    NavButton::Down => {
+                        if count > 1 {
+                            self.studio_stage_idx = (idx + 1) % count;
+                            sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        }
+                        Task::none()
+                    }
+                    NavButton::Left | NavButton::Right => {
+                        let forward = matches!(btn, NavButton::Right);
+                        if let Some(task) = self.adjust_stage_control(item, idx, forward) {
+                            sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                            return task;
+                        }
+                        if !forward {
+                            self.studio_pane = StudioPane::Items;
+                            sound::play(UiSound::Back, self.config.audio.sound_enabled, self.config.audio.volume);
+                        }
+                        Task::none()
+                    }
+                    NavButton::Confirm => self.activate_stage_control(item, idx),
+                    _ => Task::none(),
+                }
+            }
+        }
+    }
+
+    fn adjust_stage_control(
+        &mut self,
+        item: ui::studio::StudioItem,
+        stage_idx: usize,
+        forward: bool,
+    ) -> Option<Task<Message>> {
+        use ui::studio::StudioItem;
+        let delta: i16 = if forward { 1 } else { -1 };
+        match item {
+            StudioItem::CoverSize if stage_idx == 0 => {
+                let v = ((self.config.appearance.cover_size as i16) + delta * 5).clamp(75, 135) as u16;
+                Some(self.update(Message::SetCoverSize(v)))
+            }
+            StudioItem::CornerRadius if stage_idx == 0 => {
+                let v = ((self.config.appearance.radius as i16) + delta * 2).clamp(4, 30) as u16;
+                Some(self.update(Message::SetRadius(v)))
+            }
+            StudioItem::CardSpacing if stage_idx == 0 => {
+                let v = ((self.config.appearance.spacing as i16) + delta * 3).clamp(12, 64) as u16;
+                Some(self.update(Message::SetSpacing(v)))
+            }
+            StudioItem::SelectedPopOut if stage_idx == 0 => {
+                let v = ((self.config.appearance.focus_scale as i16) + delta * 5).clamp(105, 140) as u16;
+                Some(self.update(Message::SetFocusScale(v)))
+            }
+            StudioItem::CoverShapeAndTitles => match stage_idx {
+                0 => {
+                    let v = ((self.config.appearance.aspect as i16) + delta * 2).clamp(65, 100) as u16;
+                    Some(self.update(Message::SetAspect(v)))
+                }
+                1 => {
+                    let v = ((self.config.appearance.title_scale as i16) + delta * 5).clamp(80, 130) as u16;
+                    Some(self.update(Message::SetTitleScale(v)))
+                }
+                _ => None,
+            },
+            StudioItem::AccentColor if stage_idx == 0 => {
+                let next = ui::studio::prev_next_accent(self.config.appearance.accent, forward);
+                Some(self.update(Message::SetAccent(next)))
+            }
+            StudioItem::BackgroundStyle if stage_idx == 0 => {
+                let next = ui::studio::prev_next_backdrop(self.config.appearance.backdrop_mode, forward);
+                Some(self.update(Message::SetBackdropMode(next)))
+            }
+            StudioItem::ClockTimeFormat if stage_idx == 1 => {
+                Some(self.update(Message::ToggleClock24(!self.config.appearance.clock24)))
+            }
+            StudioItem::ClockDateAndStyle => match stage_idx {
+                0 => Some(self.update(Message::SetClockDateMode(ui::studio::prev_next_clock_date(
+                    self.config.appearance.clock_date_mode,
+                    forward,
+                )))),
+                1 => Some(self.update(Message::SetClockStyle(ui::studio::prev_next_clock_style(
+                    self.config.appearance.clock_style,
+                )))),
+                _ => None,
+            },
+            StudioItem::ClockSizeAndPosition => match stage_idx {
+                0 => Some(self.update(Message::SetClockSize(ui::studio::prev_next_clock_size(
+                    self.config.appearance.clock_size,
+                    forward,
+                )))),
+                1 => Some(self.update(Message::SetClockPosition(ui::studio::prev_next_clock_pos(
+                    self.config.appearance.clock_position,
+                    forward,
+                )))),
+                _ => None,
+            },
+            StudioItem::SortAndFilter => match stage_idx {
+                0 => {
+                    let all = scanners::build_all_candidate_shelves(
+                        &self.games,
+                        &self.config,
+                        &self.history,
+                    );
+                    if all.is_empty() {
+                        return None;
+                    }
+                    let cur = all
+                        .iter()
+                        .position(|s| s.id == self.sort_target_shelf_id)
+                        .unwrap_or(0);
+                    let len = all.len();
+                    let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
+                    Some(self.update(Message::SetSortTargetShelf(all[next].id.clone())))
+                }
+                1 => {
+                    let cur = self
+                        .config
+                        .ui
+                        .sorts
+                        .get(&self.sort_target_shelf_id)
+                        .copied()
+                        .unwrap_or(SortMode::Recent);
+                    Some(self.update(Message::SetShelfSort(ui::studio::prev_next_sort(cur, forward))))
+                }
+                2 => {
+                    let cur = self
+                        .config
+                        .ui
+                        .filters
+                        .get(&self.sort_target_shelf_id)
+                        .copied()
+                        .unwrap_or(FilterMode::All);
+                    Some(self.update(Message::SetShelfFilter(ui::studio::prev_next_filter(cur, forward))))
+                }
+                _ => None,
+            },
+            StudioItem::PauseWhilePlaying => match stage_idx {
+                1 => {
+                    let opts = [0u64, 180, 350];
+                    let cur = opts
+                        .iter()
+                        .position(|&x| x == self.config.launch.intro_ms)
+                        .unwrap_or(1);
+                    let next = if forward { (cur + 1) % 3 } else { (cur + 2) % 3 };
+                    Some(self.update(Message::SetIntroMs(opts[next])))
+                }
+                3 => {
+                    let opts = [
+                        CoverPreloadDepth::Minimal,
+                        CoverPreloadDepth::Balanced,
+                        CoverPreloadDepth::Wide,
+                    ];
+                    let cur = opts
+                        .iter()
+                        .position(|&x| x == self.config.launch.cover_preload_depth)
+                        .unwrap_or(1);
+                    let next = if forward { (cur + 1) % 3 } else { (cur + 2) % 3 };
+                    Some(self.update(Message::SetCoverPreloadDepth(opts[next])))
+                }
+                4 => {
+                    let opts = [0u64, 3, 10];
+                    let cur = opts
+                        .iter()
+                        .position(|&x| x == self.config.launch.ach_poll_secs)
+                        .unwrap_or(1);
+                    let next = if forward { (cur + 1) % 3 } else { (cur + 2) % 3 };
+                    Some(self.update(Message::SetAchPollSecs(opts[next])))
+                }
+                _ => None,
+            },
+            StudioItem::SteamLaunchBehavior if stage_idx == 0 => {
+                let opts = [
+                    SteamLaunchMode::FastestQuiet,
+                    SteamLaunchMode::QuietOnly,
+                    SteamLaunchMode::Normal,
+                ];
+                let cur = opts
+                    .iter()
+                    .position(|&m| m == self.config.launch.steam_launch_mode)
+                    .unwrap_or(0);
+                let next = if forward { (cur + 1) % 3 } else { (cur + 2) % 3 };
+                Some(self.update(Message::SetSteamLaunchMode(opts[next])))
+            }
+            StudioItem::ManageShelves if stage_idx >= 2 => {
+                let s_idx = stage_idx - 2;
+                let all = scanners::build_all_candidate_shelves(&self.games, &self.config, &self.history);
+                if s_idx >= all.len() {
+                    return None;
+                }
+                let sid = all[s_idx].id.clone();
+                if forward && s_idx + 1 < all.len() {
+                    self.studio_stage_idx = stage_idx + 1;
+                    Some(self.update(Message::MoveShelfDown(sid)))
+                } else if !forward && s_idx > 0 {
+                    self.studio_stage_idx = stage_idx - 1;
+                    Some(self.update(Message::MoveShelfUp(sid)))
+                } else {
+                    Some(Task::none())
+                }
+            }
+            StudioItem::WallpaperQuality => match stage_idx {
+                0 => {
+                    let next = ui::studio::prev_next_min_res(self.config.wallpaper_search.min_resolution, forward);
+                    Some(self.update(Message::SetWallpaperMinRes(next)))
+                }
+                1 => {
+                    let next = ui::studio::prev_next_wp_aspect(self.config.wallpaper_search.aspect_ratio, forward);
+                    Some(self.update(Message::SetWallpaperAspect(next)))
+                }
+                _ => None,
+            },
+            StudioItem::Language => {
+                let next = match self.config.language {
+                    Lang::En => Lang::It,
+                    Lang::It => Lang::En,
+                };
+                Some(self.update(Message::SetLanguage(next)))
+            }
+            StudioItem::AudioAndVolume if stage_idx == 1 => {
+                let v = (self.config.audio.volume + delta as f32 * 0.1).clamp(0.0, 1.0);
+                Some(self.update(Message::SetVolume(v)))
+            }
+            _ => None,
+        }
+    }
+
+    fn activate_stage_control(&mut self, item: ui::studio::StudioItem, stage_idx: usize) -> Task<Message> {
+        use ui::studio::StudioItem;
+        sound::play(UiSound::Confirm, self.config.audio.sound_enabled, self.config.audio.volume);
+        let maybe_reset = |app: &mut GameshelfApp, scope: AppearanceResetScope| {
+            if !ui::studio::is_scope_default(app, scope) {
+                app.update(Message::RequestScopedReset(scope))
+            } else {
                 Task::none()
             }
-            NavButton::ActionX if tab == StudioTab::Settings && self.studio_section == SettingsSection::Categories => {
-                if let Some(cat) = self.config.ui.categories.get(self.category_focus_idx).cloned() {
-                    return self.update(Message::MoveCategoryUp(cat.id));
+        };
+        match item {
+            StudioItem::CoverSize if stage_idx == 1 => {
+                maybe_reset(self, AppearanceResetScope::CoverSize)
+            }
+            StudioItem::CornerRadius if stage_idx == 1 => {
+                maybe_reset(self, AppearanceResetScope::CornerRadius)
+            }
+            StudioItem::CardSpacing if stage_idx == 1 => {
+                maybe_reset(self, AppearanceResetScope::CardSpacing)
+            }
+            StudioItem::SelectedPopOut if stage_idx == 1 => {
+                maybe_reset(self, AppearanceResetScope::SelectedPopOut)
+            }
+            StudioItem::CoverShapeAndTitles if stage_idx == 2 => {
+                maybe_reset(self, AppearanceResetScope::CoverShapeAndTitles)
+            }
+            StudioItem::AccentColor => {
+                if stage_idx == 1 {
+                    maybe_reset(self, AppearanceResetScope::AccentColor)
+                } else {
+                    let next = ui::studio::prev_next_accent(self.config.appearance.accent, true);
+                    self.update(Message::SetAccent(next))
                 }
-                Task::none()
             }
-            NavButton::ActionY if tab == StudioTab::Settings && self.studio_section == SettingsSection::Categories => {
-                self.update(Message::ImportSteamCategories)
+            StudioItem::BackgroundStyle => {
+                if stage_idx == 1 {
+                    maybe_reset(self, AppearanceResetScope::BackgroundStyle)
+                } else {
+                    let next = ui::studio::prev_next_backdrop(self.config.appearance.backdrop_mode, true);
+                    self.update(Message::SetBackdropMode(next))
+                }
             }
-            NavButton::Confirm => {
-                if tab == StudioTab::Settings && self.studio_section == SettingsSection::Categories {
-                    if let Some(cat) = self.config.ui.categories.get(self.category_focus_idx).cloned() {
-                        return self.update(Message::ToggleCategoryPinned(cat.id));
+            StudioItem::DisplayAndAnimations => match stage_idx {
+                0 => self.update(Message::ToggleFullscreen(!self.config.display.start_fullscreen)),
+                1 => self.update(Message::ToggleReducedMotion(!self.config.appearance.reduced_motion)),
+                _ => maybe_reset(self, AppearanceResetScope::DisplayAndAnimations),
+            },
+            StudioItem::ClockTimeFormat => match stage_idx {
+                0 => self.update(Message::ToggleShowClock(!self.config.appearance.show_clock)),
+                1 => self.update(Message::ToggleClock24(!self.config.appearance.clock24)),
+                2 => self.update(Message::ToggleClockSeconds(!self.config.appearance.clock_show_seconds)),
+                _ => maybe_reset(self, AppearanceResetScope::ClockTimeFormat),
+            },
+            StudioItem::ClockDateAndStyle => {
+                if stage_idx == 2 {
+                    maybe_reset(self, AppearanceResetScope::ClockDateAndStyle)
+                } else {
+                    self.adjust_stage_control(item, stage_idx, true)
+                        .unwrap_or_else(Task::none)
+                }
+            }
+            StudioItem::ClockSizeAndPosition => {
+                if stage_idx == 2 {
+                    maybe_reset(self, AppearanceResetScope::ClockSizeAndPosition)
+                } else {
+                    self.adjust_stage_control(item, stage_idx, true)
+                        .unwrap_or_else(Task::none)
+                }
+            }
+            StudioItem::SortAndFilter => match stage_idx {
+                0..=2 => self
+                    .adjust_stage_control(item, stage_idx, true)
+                    .unwrap_or_else(Task::none),
+                3 => {
+                    let tid = self.sort_target_shelf_id.clone();
+                    self.update(Message::ToggleShelfVisible(tid))
+                }
+                4 => {
+                    if self.sort_target_shelf_id == "uncategorized" {
+                        self.update(Message::ToggleHideUncategorizedWhenEmpty)
+                    } else if let Some(cid) = self.sort_target_shelf_id.strip_prefix("cat:") {
+                        let owned = cid.to_string();
+                        self.update(Message::OpenKeyboard(KeyboardTarget::RenameCategory(owned)))
+                    } else {
+                        Task::none()
                     }
                 }
-                self.update(Message::SaveConfigNow)
+                _ => {
+                    if let Some(cid) = self.sort_target_shelf_id.strip_prefix("cat:") {
+                        let owned = cid.to_string();
+                        self.update(Message::RequestDeleteCategory(owned))
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
+            StudioItem::ManageShelves => match stage_idx {
+                0 => self.update(Message::OpenKeyboard(KeyboardTarget::NewCategory)),
+                1 => self.update(Message::ImportSteamCategories),
+                _ => {
+                    let all = scanners::build_all_candidate_shelves(
+                        &self.games,
+                        &self.config,
+                        &self.history,
+                    );
+                    if let Some(sh) = all.get(stage_idx - 2) {
+                        self.update(Message::ToggleShelfVisible(sh.id.clone()))
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
+            StudioItem::SteamSetup => match stage_idx {
+                0 => self.update(Message::ToggleSteam(!self.config.steam.enabled)),
+                1 => self.update(Message::BrowseSteamFolder),
+                2 => self.update(Message::OpenKeyboard(KeyboardTarget::SteamApiKey)),
+                _ => self.update(Message::ConnectSteamBrowser),
+            },
+            StudioItem::OtherPcStores => match stage_idx {
+                0 => self.update(Message::ToggleEpic(!self.config.stores.epic)),
+                1 => self.update(Message::ToggleGog(!self.config.stores.gog)),
+                2 => self.update(Message::ToggleUbisoft(!self.config.stores.ubisoft)),
+                3 => self.update(Message::ToggleEa(!self.config.stores.ea)),
+                _ => self.update(Message::ToggleXbox(!self.config.stores.xbox)),
+            },
+            StudioItem::EmulatorsAndScan => {
+                self.update(Message::ToggleAutoEmulators(!self.config.emulators.auto_detect))
             }
-            NavButton::Left if tab == StudioTab::Settings => {
-                let prev = match self.studio_section {
-                    SettingsSection::LibraryAccounts => SettingsSection::System,
-                    SettingsSection::Categories => SettingsSection::LibraryAccounts,
-                    SettingsSection::Display => SettingsSection::Categories,
-                    SettingsSection::Wallpapers => SettingsSection::Display,
-                    SettingsSection::Audio => SettingsSection::Wallpapers,
-                    SettingsSection::Controller => SettingsSection::Audio,
-                    SettingsSection::System => SettingsSection::Controller,
+            StudioItem::ScanAndManualExe => match stage_idx {
+                0 => self.update(Message::RescanLibrary),
+                1 => self.update(Message::OpenKeyboard(KeyboardTarget::CustomGameTitle)),
+                2 => self.update(Message::BrowseCustomGameExe),
+                _ => self.update(Message::SaveNewCustomGame),
+            },
+            StudioItem::RestoreHiddenGames => self.update(Message::UnhideAllGames),
+            StudioItem::WallpaperQuality => match stage_idx {
+                0 | 1 => self
+                    .adjust_stage_control(item, stage_idx, true)
+                    .unwrap_or_else(Task::none),
+                _ => self.update(Message::ToggleWallpaperLowerResFallback(
+                    !self.config.wallpaper_search.allow_lower_res_fallback,
+                )),
+            },
+            StudioItem::WallpaperSources => match stage_idx {
+                0 => self.update(Message::ToggleWallpaperWebSearch(
+                    !self.config.wallpaper_search.include_web_wallpaper_search,
+                )),
+                1 => self.update(Message::ToggleWallpaperSteamShots(
+                    !self.config.wallpaper_search.include_steam_screenshots,
+                )),
+                2 => self.update(Message::ToggleWallpaperOfficialArt(
+                    !self.config.wallpaper_search.include_official_artwork,
+                )),
+                3 => self.update(Message::ToggleWallpaperNonSteamSources(
+                    !self.config.wallpaper_search.include_non_steam_sources,
+                )),
+                _ => self.update(Message::ToggleWallpaperSkipSeen(
+                    !self.config.wallpaper_search.skip_seen_urls,
+                )),
+            },
+            StudioItem::SteamGridDbKey => {
+                self.update(Message::OpenKeyboard(KeyboardTarget::SteamGridDbApiKey))
+            }
+            StudioItem::MutedReminders => {
+                if stage_idx == 0 {
+                    self.update(Message::ResetWallpaperReminders)
+                } else {
+                    let entries = ui::studio::muted_reminder_entries(self);
+                    if let Some((gid, _, is_limit)) = entries.get(stage_idx - 1) {
+                        if *is_limit {
+                            self.update(Message::UnmuteWallpaperLimitGame(gid.clone()))
+                        } else {
+                            self.update(Message::UnmuteWallpaperHelpGame(gid.clone()))
+                        }
+                    } else {
+                        Task::none()
+                    }
+                }
+            }
+            StudioItem::Language => {
+                let next = match self.config.language {
+                    Lang::En => Lang::It,
+                    Lang::It => Lang::En,
                 };
-                self.update(Message::SelectSettingsSection(prev))
+                self.update(Message::SetLanguage(next))
             }
-            NavButton::Right if tab == StudioTab::Settings => {
-                let next = match self.studio_section {
-                    SettingsSection::LibraryAccounts => SettingsSection::Categories,
-                    SettingsSection::Categories => SettingsSection::Display,
-                    SettingsSection::Display => SettingsSection::Wallpapers,
-                    SettingsSection::Wallpapers => SettingsSection::Audio,
-                    SettingsSection::Audio => SettingsSection::Controller,
-                    SettingsSection::Controller => SettingsSection::System,
-                    SettingsSection::System => SettingsSection::LibraryAccounts,
-                };
-                self.update(Message::SelectSettingsSection(next))
+            StudioItem::AudioAndVolume if stage_idx == 0 => {
+                self.update(Message::ToggleSound(!self.config.audio.sound_enabled))
             }
+            StudioItem::PauseWhilePlaying => match stage_idx {
+                0 => self.update(Message::ToggleTrueSleep(!self.config.launch.true_sleep_mode)),
+                2 => self.update(Message::ToggleAmbientWaves(
+                    !self.config.launch.ambient_backdrop_waves,
+                )),
+                _ => self
+                    .adjust_stage_control(item, stage_idx, true)
+                    .unwrap_or_else(Task::none),
+            },
+            StudioItem::ControllerAndInGame => {
+                self.update(Message::ToggleQuitCombo(!self.config.launch.quit_combo_l3_r3))
+            }
+            StudioItem::SteamLaunchBehavior => match stage_idx {
+                0 => self
+                    .adjust_stage_control(item, stage_idx, true)
+                    .unwrap_or_else(Task::none),
+                _ => self.update(Message::ToggleSteamPrewarm(!self.config.launch.steam_prewarm)),
+            },
+            StudioItem::SetupAndBackup => match stage_idx {
+                0 => self.update(Message::OpenOnboarding),
+                _ => self.update(Message::OpenDataFolder),
+            },
             _ => Task::none(),
         }
     }
@@ -4513,7 +5406,7 @@ impl GameshelfApp {
     fn nav_search(&mut self, btn: NavButton) -> Task<Message> {
         let count = crate::ui::search::matching_games(self).len().min(40);
         match btn {
-            NavButton::Back | NavButton::Menu => self.update(Message::CloseModal),
+            NavButton::Back | NavButton::View => self.update(Message::CloseModal),
             NavButton::ActionY => self.update(Message::OpenKeyboard(KeyboardTarget::Search)),
             NavButton::Down => {
                 if count > 0 {
@@ -4571,6 +5464,7 @@ impl GameshelfApp {
         match btn {
             NavButton::Back => self.update(Message::CloseModal),
             NavButton::ActionX => self.update(Message::KbBackspace),
+            NavButton::ActionY => self.update(Message::KbSpace),
             NavButton::Up => {
                 self.kb_row = self.kb_row.saturating_sub(1);
                 let max_col = if self.kb_row == 4 { 3 } else { 9 };
@@ -4979,8 +5873,13 @@ mod tests {
             wallpapers: Vec::new(),
             keep_current_on_delete: true,
             busy_banner: None,
-            studio_section: SettingsSection::LibraryAccounts,
-            studio_focus_idx: 0,
+            studio_section: SettingsSection::Covers,
+            studio_pane: StudioPane::Categories,
+            studio_item_idx: 0,
+            studio_stage_idx: 0,
+            studio_preview_game_id: None,
+            studio_preview_backdrop: None,
+            loading_studio_preview_for: None,
             search_query: String::new(),
             search_focus_idx: 0,
             search_scroll_id: iced::widget::scrollable::Id::new("test-search-scroll"),
@@ -5080,15 +5979,47 @@ mod tests {
     #[test]
     fn controller_navigation_and_true_sleep() {
         let mut app = test_app();
-        // View toggles to Studio Settings (summarized pill)
-        let _ = app.handle_nav(NavButton::View);
+        // Menu opens A2 3-Pane Focus Stage Settings on Categories pane (Covers)
+        let _ = app.handle_nav(NavButton::Menu);
         assert_eq!(app.active_modal, ActiveModal::Studio(StudioTab::Settings));
-        // RB cycles to Appearance -> Sort & Filter
+        assert_eq!(app.studio_section, SettingsSection::Covers);
+        assert_eq!(app.studio_pane, StudioPane::Categories);
+
+        // Down switches category to Display; Right enters Items; Right enters Stage
+        let _ = app.handle_nav(NavButton::Down);
+        assert_eq!(app.studio_section, SettingsSection::Display);
+        let _ = app.handle_nav(NavButton::Right);
+        assert_eq!(app.studio_pane, StudioPane::Items);
+        let _ = app.handle_nav(NavButton::Right);
+        assert_eq!(app.studio_pane, StudioPane::Stage);
+
+        // Right in Stage adjusts AccentColor
+        let prev_acc = app.config.appearance.accent;
+        let _ = app.handle_nav(NavButton::Right);
+        assert_ne!(app.config.appearance.accent, prev_acc);
+
+        // Back steps cleanly Stage -> Items -> Categories
+        let _ = app.handle_nav(NavButton::Back);
+        assert_eq!(app.studio_pane, StudioPane::Items);
+        let _ = app.handle_nav(NavButton::Back);
+        assert_eq!(app.studio_pane, StudioPane::Categories);
+
+        // LB / RB switch categories cleanly from anywhere
         let _ = app.handle_nav(NavButton::NextTab);
-        assert_eq!(app.active_modal, ActiveModal::Studio(StudioTab::Appearance));
-        let _ = app.handle_nav(NavButton::NextTab);
-        assert_eq!(app.active_modal, ActiveModal::Studio(StudioTab::SortFilter));
-        // B closes Studio back to shelf
+        assert_eq!(app.studio_section, SettingsSection::Clock);
+        let _ = app.handle_nav(NavButton::PrevTab);
+        assert_eq!(app.studio_section, SettingsSection::Display);
+
+        // CycleClockMode cycles Off -> 12h -> 24h -> Off
+        app.config.appearance.show_clock = false;
+        let _ = app.update(Message::CycleClockMode(true));
+        assert!(app.config.appearance.show_clock && !app.config.appearance.clock24);
+        let _ = app.update(Message::CycleClockMode(true));
+        assert!(app.config.appearance.show_clock && app.config.appearance.clock24);
+        let _ = app.update(Message::CycleClockMode(true));
+        assert!(!app.config.appearance.show_clock);
+
+        // One B press closes Categories back to shelf
         let _ = app.handle_nav(NavButton::Back);
         assert_eq!(app.active_modal, ActiveModal::None);
 
@@ -5980,5 +6911,186 @@ mod tests {
         assert!(app.config.ui.onboarding_completed);
 
         let _ = storage::save_config(&prev_cfg);
+    }
+
+    #[test]
+    fn feedback_r3_controller_and_inverted_topbar_keys() {
+        let mut app = test_app();
+
+        // View button (left-center) opens Search (left pill); closes with View
+        let _ = app.handle_nav(NavButton::View);
+        assert_eq!(app.active_modal, ActiveModal::Search);
+        let _ = app.handle_nav(NavButton::View);
+        assert_eq!(app.active_modal, ActiveModal::None);
+
+        // R3 (NavButton::Feedback) opens the 2-choice GitHub Feedback dialog
+        let _ = app.handle_nav(NavButton::Feedback);
+        let dlg = app.active_dialog.as_ref().expect("Feedback dialog expected on R3");
+        assert_eq!(
+            dlg.primary_action,
+            Some(DialogAction::OpenFeedbackIssue(FeedbackKind::Bug))
+        );
+        assert_eq!(
+            dlg.extra_action,
+            Some(DialogAction::OpenFeedbackIssue(FeedbackKind::Idea))
+        );
+        let _ = app.update(Message::DismissDialog);
+        assert!(app.active_dialog.is_none());
+    }
+
+    #[test]
+    fn non_steam_wallpaper_title_matching_and_gog_formatter() {
+        assert!(media::titles_match_closely("Hollow Knight", "Hollow Knight"));
+        assert!(media::titles_match_closely(
+            "The Legend of Zelda: Breath of the Wild",
+            "The Legend of Zelda: Breath of the Wild"
+        ));
+        assert!(!media::titles_match_closely(
+            "Celeste",
+            "Celeste Original Soundtrack"
+        ));
+        assert_eq!(
+            media::format_gog_screenshot_url(
+                "//images.gog-statics.com/abc123_{formatter}.jpg"
+            ),
+            Some("https://images.gog-statics.com/abc123_1600.jpg".to_string())
+        );
+
+        let wh = media::wallhaven_query_url(
+            "The Legend of Zelda: Breath of the Wild",
+            WallpaperMinRes::Qhd1440,
+            WallpaperAspect::Ratio16x9,
+            true,
+        );
+        assert!(wh.contains("wallhaven.cc/api/v1/search"));
+        assert!(wh.contains("atleast=2560x1440"));
+        assert!(wh.contains("ratios=16x9"));
+        assert!(wh.contains("wallpaper"));
+    }
+
+    #[test]
+    fn clock_customization_and_per_game_unmute() {
+        let mut app = test_app();
+        app.config.ui.muted_wp_limit_games = vec!["custom-botw".into(), "steam-1245620".into()];
+        app.config.ui.muted_wp_help_games = vec!["custom-botw".into()];
+        let _ = app.update(Message::UnmuteWallpaperLimitGame("custom-botw".into()));
+        assert_eq!(
+            app.config.ui.muted_wp_limit_games,
+            vec!["steam-1245620".to_string()]
+        );
+        assert_eq!(app.config.ui.muted_wp_help_games, vec!["custom-botw".to_string()]);
+        let _ = app.update(Message::UnmuteWallpaperHelpGame("custom-botw".into()));
+        assert!(app.config.ui.muted_wp_help_games.is_empty());
+
+        use chrono::TimeZone;
+        let dt = chrono::Local.with_ymd_and_hms(2026, 12, 14, 20, 45, 9).unwrap();
+        app.config.appearance.clock24 = true;
+        app.config.appearance.clock_show_seconds = true;
+        app.config.appearance.clock_date_mode = ClockDateMode::Short;
+        let formatted_en = ui::topbar::format_clock_display(&app.config.appearance, Lang::En, &dt);
+        assert!(formatted_en.contains("Dec 14"));
+        assert!(formatted_en.contains("20:45:09"));
+        let formatted_it = ui::topbar::format_clock_display(&app.config.appearance, Lang::It, &dt);
+        assert!(formatted_it.contains("14 dic"));
+    }
+
+    #[test]
+    fn scoped_appearance_reset_only_touches_target_fields() {
+        let prev_cfg = storage::load_config();
+        let mut app = test_app();
+        app.config.appearance.cover_size = 128;
+        app.config.appearance.radius = 24;
+        app.config.appearance.accent = AccentPreset::Mint;
+        app.config.appearance.show_clock = true;
+        app.config.appearance.clock24 = false;
+        app.config.appearance.clock_show_seconds = true;
+        app.config.appearance.clock_position = ClockPosition::BottomRight;
+
+        // Scoped reset for CoverSize opens AmberWarning dialog and resets ONLY cover_size
+        let _ = app.update(Message::RequestScopedReset(AppearanceResetScope::CoverSize));
+        let dlg = app.active_dialog.as_ref().expect("Amber reset confirm expected");
+        assert_eq!(dlg.kind, DialogKind::AmberWarning);
+        let _ = app.update(Message::TriggerDialogPrimary);
+
+        assert_eq!(app.config.appearance.cover_size, AppearanceConfig::default().cover_size);
+        assert_eq!(app.config.appearance.radius, 24);
+        assert_eq!(app.config.appearance.accent, AccentPreset::Mint);
+        assert!(app.config.appearance.show_clock);
+        assert_eq!(app.config.appearance.clock_position, ClockPosition::BottomRight);
+
+        // Scoped reset for ClockTimeFormat resets show_clock / clock24 / clock_show_seconds only
+        let _ = app.update(Message::ApplyScopedReset(AppearanceResetScope::ClockTimeFormat));
+        assert_eq!(
+            app.config.appearance.show_clock,
+            AppearanceConfig::default().show_clock
+        );
+        assert!(app.config.appearance.clock24);
+        assert!(!app.config.appearance.clock_show_seconds);
+        assert_eq!(app.config.appearance.clock_position, ClockPosition::BottomRight);
+        assert_eq!(app.config.appearance.radius, 24);
+        let _ = storage::save_config(&prev_cfg);
+    }
+
+    #[test]
+    fn studio_section_wip_badges_and_shelves_rework() {
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Covers), 0);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Display), 1);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::ShelvesSort), 1);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Emulators), 2);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Downloads), 1);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Audio), 1);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Language), 0);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Controller), 2);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Performance), 0);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::SetupData), 1);
+
+        // Shelf & Category Order is #1 first item under Shelves & Sort, Single Category Settings is #2
+        let shelves_items = ui::studio::section_items(SettingsSection::ShelvesSort);
+        assert_eq!(shelves_items[0], ui::studio::StudioItem::ManageShelves);
+        assert_eq!(shelves_items[1], ui::studio::StudioItem::SortAndFilter);
+        assert!(ui::studio::is_planned_item(shelves_items[2]));
+        assert!(!ui::studio::is_planned_item(shelves_items[0]));
+    }
+
+    #[test]
+    fn steam_launch_mode_and_performance_tuning_controls() {
+        let prev_cfg = storage::load_config();
+        let mut app = test_app();
+
+        let _ = app.update(Message::SetSteamLaunchMode(SteamLaunchMode::Normal));
+        assert_eq!(app.config.launch.steam_launch_mode, SteamLaunchMode::Normal);
+        assert!(!app.config.launch.steam_silent_launch);
+
+        let _ = app.update(Message::SetSteamLaunchMode(SteamLaunchMode::QuietOnly));
+        assert_eq!(app.config.launch.steam_launch_mode, SteamLaunchMode::QuietOnly);
+        assert!(app.config.launch.steam_silent_launch);
+
+        let _ = app.update(Message::SetIntroMs(0));
+        assert_eq!(app.config.launch.intro_ms, 0);
+
+        let _ = app.update(Message::ToggleAmbientWaves(false));
+        assert!(!app.config.launch.ambient_backdrop_waves);
+
+        let _ = app.update(Message::SetCoverPreloadDepth(CoverPreloadDepth::Wide));
+        assert_eq!(app.config.launch.cover_preload_depth.neighbor_radius(), 10);
+
+        let _ = app.update(Message::SetAchPollSecs(10));
+        assert_eq!(app.config.launch.ach_poll_secs, 10);
+
+        let _ = storage::save_config(&prev_cfg);
+    }
+
+    #[test]
+    fn controller_keyboard_y_inserts_space() {
+        let mut app = test_app();
+        let _ = app.update(Message::OpenKeyboard(KeyboardTarget::Search));
+        let _ = app.update(Message::KbKey("A".into()));
+        let _ = app.nav_keyboard(NavButton::ActionY);
+        let _ = app.update(Message::KbKey("B".into()));
+        assert_eq!(app.kb_buffer, "A B");
+        let _ = app.nav_keyboard(NavButton::ActionX);
+        assert_eq!(app.kb_buffer, "A ");
+        let _ = app.nav_keyboard(NavButton::ActionX);
+        assert_eq!(app.kb_buffer, "A");
     }
 }

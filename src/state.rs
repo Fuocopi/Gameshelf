@@ -7,6 +7,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StudioPane {
+    #[default]
+    Categories,
+    Items,
+    Stage,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogKind {
     Help,
@@ -32,6 +40,7 @@ pub enum DialogAction {
     EnableHideUncategorizedWhenEmpty,
     ConfirmDeleteCategory(String),
     ConfirmResetAppearance,
+    ConfirmScopedAppearanceReset(AppearanceResetScope),
     ProceedWallpaperAdd {
         kind: PendingWallpaperAdd,
         suppress_forever: bool,
@@ -167,14 +176,34 @@ pub enum Message {
     ToggleWallpaperLowerResFallback(bool),
     ToggleWallpaperSteamShots(bool),
     ToggleWallpaperOfficialArt(bool),
+    ToggleWallpaperNonSteamSources(bool),
+    ToggleWallpaperWebSearch(bool),
     ToggleWallpaperSkipSeen(bool),
     ResetWallpaperReminders,
+    UnmuteWallpaperLimitGame(String),
+    UnmuteWallpaperHelpGame(String),
+    SelectStudioItem(usize),
+    FocusStudioStage(usize),
+    CycleClockMode(bool),
+    SetClockMode(bool, bool),
+    ToggleClockSeconds(bool),
+    SetClockDateMode(ClockDateMode),
+    SetClockSize(ClockSize),
+    SetClockPosition(ClockPosition),
+    SetClockStyle(ClockStyle),
     ToggleReducedMotion(bool),
     ToggleWrapAround(bool),
     ToggleShowClock(bool),
     ToggleClock24(bool),
     ResetAppearance,
     RequestResetAppearance,
+    RequestScopedReset(AppearanceResetScope),
+    ApplyScopedReset(AppearanceResetScope),
+    CycleStudioPreviewGame(bool),
+    StudioPreviewBackdropLoaded {
+        game_id: String,
+        handle: Option<image::Handle>,
+    },
     SaveConfigNow,
     DismissDialog,
     TriggerDialogPrimary,
@@ -211,8 +240,13 @@ pub enum Message {
     SetVolume(f32),
     ToggleRumble(bool),
     ToggleSteamSilent(bool),
+    SetSteamLaunchMode(SteamLaunchMode),
     ToggleSteamPrewarm(bool),
     ToggleTrueSleep(bool),
+    SetIntroMs(u64),
+    ToggleAmbientWaves(bool),
+    SetCoverPreloadDepth(CoverPreloadDepth),
+    SetAchPollSecs(u64),
     ToggleQuitCombo(bool),
     RescanLibrary,
     OpenDataFolder,
@@ -353,7 +387,12 @@ pub struct GameshelfApp {
     pub busy_banner: Option<String>,
 
     pub studio_section: SettingsSection,
-    pub studio_focus_idx: usize,
+    pub studio_pane: StudioPane,
+    pub studio_item_idx: usize,
+    pub studio_stage_idx: usize,
+    pub studio_preview_game_id: Option<String>,
+    pub studio_preview_backdrop: Option<(String, image::Handle)>,
+    pub loading_studio_preview_for: Option<String>,
 
     pub search_query: String,
     pub search_focus_idx: usize,

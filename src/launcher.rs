@@ -1,4 +1,4 @@
-use crate::model::{AppConfig, Game, GameSource};
+use crate::model::{AppConfig, Game, GameSource, SteamLaunchMode};
 use crate::scanners::steam;
 use crate::storage;
 use std::collections::HashSet;
@@ -327,28 +327,44 @@ where
     let started = Instant::now();
     let steam_exe = steam::resolve_steam_path(&cfg.steam).map(|r| r.join("steam.exe"));
 
-    let launched = if cfg.launch.steam_silent_launch {
-        if let Some(exe) = steam_exe.filter(|p| p.exists()) {
-            Command::new(exe)
-                .args([
-                    "-silent",
-                    "-nobootstrapupdate",
-                    "-skipinitialbootstrap",
-                    "-noverifyfiles",
-                    "-norepairfiles",
-                    "-nofriendsui",
-                    "-nochatui",
-                    "-noshaders",
-                    "-applaunch",
-                    appid,
-                ])
-                .spawn()
-                .is_ok()
-        } else {
-            false
-        }
+    let mode = if !cfg.launch.steam_silent_launch && cfg.launch.steam_launch_mode == SteamLaunchMode::FastestQuiet {
+        SteamLaunchMode::Normal
     } else {
-        false
+        cfg.launch.steam_launch_mode
+    };
+    let launched = match mode {
+        SteamLaunchMode::FastestQuiet => {
+            if let Some(exe) = steam_exe.filter(|p| p.exists()) {
+                Command::new(exe)
+                    .args([
+                        "-silent",
+                        "-nobootstrapupdate",
+                        "-skipinitialbootstrap",
+                        "-noverifyfiles",
+                        "-norepairfiles",
+                        "-nofriendsui",
+                        "-nochatui",
+                        "-noshaders",
+                        "-applaunch",
+                        appid,
+                    ])
+                    .spawn()
+                    .is_ok()
+            } else {
+                false
+            }
+        }
+        SteamLaunchMode::QuietOnly => {
+            if let Some(exe) = steam_exe.filter(|p| p.exists()) {
+                Command::new(exe)
+                    .args(["-silent", "-nofriendsui", "-nochatui", "-applaunch", appid])
+                    .spawn()
+                    .is_ok()
+            } else {
+                false
+            }
+        }
+        SteamLaunchMode::Normal => false,
     };
 
     if !launched {

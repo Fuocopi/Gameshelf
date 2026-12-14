@@ -1,11 +1,102 @@
 use crate::i18n;
 use crate::icons;
-use crate::model::{ActiveModal, StudioTab, TopBarFocus};
+use crate::model::{
+    ActiveModal, AppearanceConfig, ClockDateMode, ClockPosition, ClockSize, ClockStyle, Lang,
+    StudioTab, TopBarFocus,
+};
 use crate::state::{GameshelfApp, Message};
 use crate::theme;
 use crate::ui::prompts::{self, PromptBtn};
 use iced::widget::{button, container, row, svg, text, Space};
 use iced::{Alignment, Background, Border, Color, Element, Length};
+
+pub fn format_clock_display<Tz: chrono::TimeZone>(
+    ap: &AppearanceConfig,
+    lang: Lang,
+    dt: &chrono::DateTime<Tz>,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let time_fmt = match (ap.clock24, ap.clock_show_seconds) {
+        (true, false) => "%H:%M",
+        (true, true) => "%H:%M:%S",
+        (false, false) => "%I:%M %p",
+        (false, true) => "%I:%M:%S %p",
+    };
+    let time_str = dt.format(time_fmt).to_string();
+    match ap.clock_date_mode {
+        ClockDateMode::Off => time_str,
+        ClockDateMode::Short => {
+            let short_date = match lang {
+                Lang::En => dt.format("%b %d").to_string(),
+                Lang::It => {
+                    use chrono::Datelike;
+                    const IT_MONTHS: [&str; 12] = [
+                        "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov",
+                        "dic",
+                    ];
+                    let m = IT_MONTHS
+                        .get(dt.month0() as usize)
+                        .copied()
+                        .unwrap_or("gen");
+                    format!("{} {m}", dt.day())
+                }
+            };
+            format!("{short_date}  ·  {time_str}")
+        }
+        ClockDateMode::Weekday => {
+            let wd = match lang {
+                Lang::En => dt.format("%a, %b %d").to_string(),
+                Lang::It => {
+                    use chrono::Datelike;
+                    let day_it = match dt.weekday() {
+                        chrono::Weekday::Mon => "Lun",
+                        chrono::Weekday::Tue => "Mar",
+                        chrono::Weekday::Wed => "Mer",
+                        chrono::Weekday::Thu => "Gio",
+                        chrono::Weekday::Fri => "Ven",
+                        chrono::Weekday::Sat => "Sab",
+                        chrono::Weekday::Sun => "Dom",
+                    };
+                    format!("{day_it}, {}", dt.format("%d/%m"))
+                }
+            };
+            format!("{wd}  ·  {time_str}")
+        }
+    }
+}
+
+pub fn render_clock_widget<'a>(ap: &AppearanceConfig, lang: Lang) -> Element<'a, Message> {
+    let now_str = format_clock_display(ap, lang, &chrono::Local::now());
+    let font_sz = match ap.clock_size {
+        ClockSize::Small => 13.5,
+        ClockSize::Medium => 16.5,
+        ClockSize::Large => 21.0,
+    };
+    let label = text(now_str)
+        .size(font_sz)
+        .font(theme::font_bold())
+        .color(match ap.clock_style {
+            ClockStyle::Pill => Color::from_rgb(0.92, 0.89, 0.96),
+            ClockStyle::Plain => Color::from_rgb(0.95, 0.92, 0.98),
+        });
+    match ap.clock_style {
+        ClockStyle::Pill => container(label)
+            .padding([8, 16])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.13, 0.11, 0.16, 0.56))),
+                border: Border {
+                    radius: 999.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                },
+                ..Default::default()
+            })
+            .into(),
+        ClockStyle::Plain => container(label).padding([6, 10]).into(),
+    }
+}
 
 fn utility_pill<'a>(
     icon: svg::Handle,
@@ -100,20 +191,15 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
     let bar_pad = if many_shelves { [9, 13] } else { [10, 20] };
     let reveal = app.bar_reveal_t.clamp(0.0, 1.0);
 
-    // Left Settings pill (summarizes Appearance, Sort & filter, Settings; matches Search pill symmetry)
-    let settings_msg = if matches!(app.active_modal, ActiveModal::Studio(_)) {
-        Message::ToggleTopBars
-    } else {
-        Message::SelectTool(StudioTab::Settings)
-    };
-    let settings_pill = utility_pill(
-        icons::settings_icon(),
-        i18n::t(lang, "Settings", "Impostazioni"),
+    // Left Search pill (uses View / left-center button, matching left position)
+    let search_pill = utility_pill(
+        icons::search_icon(),
+        i18n::t(lang, "Search", "Cerca"),
         PromptBtn::View,
-        tools_active,
+        search_active,
         bar_font,
         app,
-        settings_msg,
+        Message::OpenSearch,
     );
 
     // Center Main Library Shelf Bar (Home, Switch, PC, Uncategorized, [Auto-Emulators], New Games)
@@ -174,51 +260,42 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
             s
         });
 
-    // Right Search pill (exact twin of Settings pill)
-    let search_pill = utility_pill(
-        icons::search_icon(),
-        i18n::t(lang, "Search", "Cerca"),
+    // Right Settings pill (uses Menu / right-center button, matching right position)
+    let settings_msg = if matches!(app.active_modal, ActiveModal::Studio(_)) {
+        Message::ToggleTopBars
+    } else {
+        Message::SelectTool(StudioTab::Settings)
+    };
+    let settings_pill = utility_pill(
+        icons::settings_icon(),
+        i18n::t(lang, "Settings", "Impostazioni"),
         PromptBtn::Menu,
-        search_active,
+        tools_active,
         bar_font,
         app,
-        Message::OpenSearch,
+        settings_msg,
     );
 
-    // Optional clock badge on far right
-    let right_badge: Element<'_, Message> = if app.config.appearance.show_clock {
-        let fmt = if app.config.appearance.clock24 {
-            "%H:%M"
+    let clock_el = || render_clock_widget(&app.config.appearance, lang);
+    let left_badge: Element<'_, Message> =
+        if app.config.appearance.show_clock && app.config.appearance.clock_position == ClockPosition::TopLeft {
+            clock_el()
         } else {
-            "%I:%M %p"
+            Space::with_width(0).into()
         };
-        let now_str = chrono::Local::now().format(fmt).to_string();
-        container(
-            text(now_str)
-                .size(15)
-                .font(theme::font_bold())
-                .color(theme::TEXT_MUTED),
-        )
-        .padding([8, 15])
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.13, 0.11, 0.16, 0.48))),
-            border: Border {
-                radius: 999.0.into(),
-                width: 1.0,
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
-            },
-            ..Default::default()
-        })
-        .into()
-    } else {
-        Space::with_width(0).into()
-    };
+    let right_badge: Element<'_, Message> =
+        if app.config.appearance.show_clock && app.config.appearance.clock_position == ClockPosition::TopRight {
+            clock_el()
+        } else {
+            Space::with_width(0).into()
+        };
 
-    let center_cluster = row![settings_pill, lib_pill, search_pill]
+    let center_cluster = row![search_pill, lib_pill, settings_pill]
         .spacing(12)
         .align_y(Alignment::Center);
 
     let bar = row![
+        left_badge,
         Space::with_width(Length::Fill),
         center_cluster,
         Space::with_width(Length::Fill),

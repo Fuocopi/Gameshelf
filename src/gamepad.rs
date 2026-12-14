@@ -28,6 +28,7 @@ pub enum NavButton {
     Menu,
     ActionX,
     ActionY,
+    Feedback,
 }
 
 fn detect_brand(name: &str) -> ControllerBrand {
@@ -117,6 +118,11 @@ pub fn subscription() -> Subscription<GamepadMsg> {
                                     }
                                     Button::Start => {
                                         let _ = tx.send(GamepadMsg::Nav(NavButton::Menu));
+                                    }
+                                    Button::RightThumb => {
+                                        if !gp.is_pressed(Button::LeftThumb) {
+                                            let _ = tx.send(GamepadMsg::Nav(NavButton::Feedback));
+                                        }
                                     }
                                     _ => {}
                                 }
