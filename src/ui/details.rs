@@ -1,0 +1,2857 @@
+use crate::i18n;
+use crate::icons;
+use crate::model::{
+    AchFilter, AchSort, CoverFraming, DetailsTab, Game, GameSource, KeyboardTarget,
+};
+use crate::scanners;
+use crate::state::{GameshelfApp, Message};
+use crate::theme::{self, GradientProgressBar};
+use crate::ui::prompts::{self, PromptBtn};
+use iced::widget::{
+    button, canvas, column, container, image, mouse_area, row, scrollable, stack, svg, text, Space,
+};
+use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Point, Rectangle, Renderer, Size, Theme};
+
+pub fn filtered_sorted_achievements<'a>(
+    app: &'a GameshelfApp,
+    summary: &'a crate::model::AchievementSummary,
+) -> Vec<&'a crate::model::Achievement> {
+    let mut rows: Vec<&crate::model::Achievement> = summary
+        .items
+        .iter()
+        .filter(|a| match app.ach_filter {
+            AchFilter::All => true,
+            AchFilter::Unlocked => a.unlocked,
+            AchFilter::Locked => !a.unlocked,
+        })
+        .collect();
+
+    rows.sort_by(|a, b| match app.ach_sort {
+        AchSort::UnlockedRarest => b
+            .unlocked
+            .cmp(&a.unlocked)
+            .then_with(|| {
+                let ra = a.rarity_pct.unwrap_or(100.0);
+                let rb = b.rarity_pct.unwrap_or(100.0);
+                ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.name.cmp(&b.name)),
+        AchSort::Rarest => {
+            let ra = a.rarity_pct.unwrap_or(100.0);
+            let rb = b.rarity_pct.unwrap_or(100.0);
+            ra.partial_cmp(&rb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.name.cmp(&b.name))
+        }
+        AchSort::MostCommon => {
+            let ra = a.rarity_pct.unwrap_or(0.0);
+            let rb = b.rarity_pct.unwrap_or(0.0);
+            rb.partial_cmp(&ra)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.name.cmp(&b.name))
+        }
+        AchSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
+    rows
+}
+
+pub fn view(app: &GameshelfApp, tab: DetailsTab) -> Element<'_, Message> {
+    let lang = app.config.language;
+    let preset = app.config.appearance.accent;
+    let pal = theme::palette(preset);
+    let brand = app.controller_brand;
+
+    let Some(game) = app.details_game() else {
+        return Space::with_width(0).into();
+    };
+
+    let modal_w = (app.window_size.width * 0.90).min(1440.0).max(320.0);
+    let modal_h = (app.window_size.height * 0.88).min(1060.0).max(320.0);
+    let hero_h = (modal_h * 0.26).clamp(190.0, 275.0);
+
+    let is_fav = app.config.ui.favorites.contains(&game.id);
+    let status_text = format!(
+        "{} · {}",
+        i18n::source_label(lang, game.source),
+        if game.installed {
+            i18n::t(lang, "Installed", "Installato")
+        } else {
+            i18n::t(lang, "Owned · Not installed", "Posseduto · Non installato")
+        }
+    );
+
+    // Top-rounded (22px) hero banner with baked anti-aliased top corners so all 4 modal corners are rounded
+    let hero_bg: Element<'_, Message> = if let Some((hid, handle)) = &app.hero_banner {
+        if hid == &game.id {
+            image(handle.clone())
+                .width(modal_w)
+                .height(hero_h)
+                .content_fit(ContentFit::Fill)
+                .into()
+        } else {
+            Space::with_height(hero_h).into()
+        }
+    } else {
+        Space::with_height(hero_h).into()
+    };
+
+    // Standalone theme-colored favorite star (filled with theme accent, zero yellow/glow)
+    let star_hex = theme::color_to_hex(pal.accent_bright);
+    let star_outline_hex = theme::color_to_hex(theme::TEXT_MUTED);
+    let star_btn = button(
+        container(
+            svg(if is_fav {
+                icons::star_filled(&star_hex)
+            } else {
+                icons::star_outline(&star_outline_hex)
+            })
+            .width(26)
+            .height(26),
+        )
+        .padding(4),
+    )
+    .padding(0)
+    .style(move |_, status| {
+        let hovered = matches!(status, iced::widget::button::Status::Hovered);
+        let focused = app.details_focus_idx == 99;
+        button::Style {
+            background: if focused || hovered {
+                Some(Background::Color(Color::from_rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.24)))
+            } else {
+                None
+            },
+            text_color: theme::TEXT_PRIMARY,
+            border: Border {
+                radius: 10.0.into(),
+                width: if focused { 1.5 } else { 0.0 },
+                color: pal.accent_bright,
+            },
+            shadow: iced::Shadow::default(),
+        }
+    })
+    .on_press(Message::ToggleFavorite(game.id.clone()));
+
+    let tabs_row = row![
+        tab_pill(
+            i18n::t(lang, "Info", "Informazioni"),
+            tab == DetailsTab::Info,
+            app.details_focus_idx == 0,
+            preset,
+            Message::SwitchDetailsTab(DetailsTab::Info),
+        ),
+        tab_pill(
+            i18n::t(lang, "Achievements", "Obiettivi"),
+            tab == DetailsTab::Achievements,
+            app.details_focus_idx == 1,
+            preset,
+            Message::SwitchDetailsTab(DetailsTab::Achievements),
+        ),
+        tab_pill(
+            i18n::t(lang, "Manage game", "Gestisci gioco"),
+            tab == DetailsTab::Manage,
+            app.details_focus_idx == 2,
+            preset,
+            Message::SwitchDetailsTab(DetailsTab::Manage),
+        ),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let hero_overlay = container(
+        column![
+            Space::with_height(Length::Fill),
+            text(status_text)
+                .size(14)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+            row![
+                text(&game.title)
+                    .size(38)
+                    .line_height(1.15)
+                    .font(theme::font_bold())
+                    .color(theme::TEXT_PRIMARY),
+                container(star_btn).padding(iced::Padding {
+                    top: 8.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                }),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Start),
+            Space::with_height(12),
+            tabs_row,
+        ]
+        .spacing(6)
+        .width(Length::Fill)
+        .height(hero_h),
+    )
+    .padding([22, 34]);
+
+    let hero = stack![hero_bg, hero_overlay].width(Length::Fill).height(hero_h);
+
+    // Crisp horizontal divider line separating top hero from 100% solid opaque lower section
+    let divider = container(Space::with_height(1))
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.13))),
+            ..Default::default()
+        });
+
+    let body: Element<'_, Message> = match tab {
+        DetailsTab::Info => view_info(app, game),
+        DetailsTab::Achievements => view_achievements(app, game),
+        DetailsTab::Manage => view_manage_m2(app, game, modal_w, modal_h),
+    };
+
+    let solid_body = container(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding([22, 34]);
+
+    let framing = app
+        .config
+        .ui
+        .cover_frames
+        .get(&game.id)
+        .copied()
+        .unwrap_or_default();
+
+    let footer_items: Vec<Element<'_, Message>> = if tab == DetailsTab::Achievements {
+        vec![
+            prompts::tab_pair(
+                brand,
+                i18n::t(lang, "Switch tab", "Cambia scheda"),
+                pal.accent_bright,
+                13.0,
+            ),
+            prompts::pair(
+                brand,
+                PromptBtn::X,
+                i18n::t(lang, "Sort", "Ordina"),
+                pal.accent_bright,
+                13.0,
+            ),
+            prompts::pair(
+                brand,
+                PromptBtn::Y,
+                i18n::t(lang, "Favorite", "Preferito"),
+                pal.accent_bright,
+                13.0,
+            ),
+            prompts::pair(
+                brand,
+                PromptBtn::Back,
+                i18n::t(lang, "Back", "Indietro"),
+                pal.accent_bright,
+                13.0,
+            ),
+        ]
+    } else if tab == DetailsTab::Manage {
+        if app.manage_card_open {
+            let wp_thumb_focused =
+                app.manage_card_idx == 1 && app.manage_focus_idx < app.wallpapers.len();
+            if wp_thumb_focused {
+                vec![
+                    prompts::pair(
+                        brand,
+                        PromptBtn::X,
+                        i18n::t(lang, "Delete wallpaper", "Elimina sfondo"),
+                        pal.accent_bright,
+                        13.0,
+                    ),
+                    prompts::pair(
+                        brand,
+                        PromptBtn::Back,
+                        i18n::t(lang, "Back", "Indietro"),
+                        pal.accent_bright,
+                        13.0,
+                    ),
+                ]
+            } else {
+                vec![prompts::pair(
+                    brand,
+                    PromptBtn::Back,
+                    i18n::t(lang, "Back", "Indietro"),
+                    pal.accent_bright,
+                    13.0,
+                )]
+            }
+        } else {
+            let mut items = vec![prompts::tab_pair(
+                brand,
+                i18n::t(lang, "Switch tab", "Cambia scheda"),
+                pal.accent_bright,
+                13.0,
+            )];
+            match app.manage_card_idx {
+                0 => items.push(prompts::pair(
+                    brand,
+                    PromptBtn::X,
+                    format!(
+                        "{} ({})",
+                        i18n::t(lang, "Crop", "Taglio"),
+                        i18n::framing_label(lang, framing)
+                    ),
+                    pal.accent_bright,
+                    13.0,
+                )),
+                1 => items.push(prompts::pair(
+                    brand,
+                    PromptBtn::X,
+                    i18n::t(lang, "Find new", "Cerca nuovo"),
+                    pal.accent_bright,
+                    13.0,
+                )),
+                3 => items.push(prompts::pair(
+                    brand,
+                    PromptBtn::X,
+                    i18n::t(lang, "Hide game", "Nascondi gioco"),
+                    pal.accent_bright,
+                    13.0,
+                )),
+                _ => {}
+            }
+            items.push(prompts::pair(
+                brand,
+                PromptBtn::Y,
+                i18n::t(lang, "Favorite", "Preferito"),
+                pal.accent_bright,
+                13.0,
+            ));
+            items.push(prompts::pair(
+                brand,
+                PromptBtn::Back,
+                i18n::t(lang, "Back", "Indietro"),
+                pal.accent_bright,
+                13.0,
+            ));
+            items
+        }
+    } else {
+        vec![
+            prompts::tab_pair(
+                brand,
+                i18n::t(lang, "Switch tab", "Cambia scheda"),
+                pal.accent_bright,
+                13.0,
+            ),
+            prompts::pair(
+                brand,
+                PromptBtn::Y,
+                i18n::t(lang, "Favorite", "Preferito"),
+                pal.accent_bright,
+                13.0,
+            ),
+            prompts::pair(
+                brand,
+                PromptBtn::Back,
+                i18n::t(lang, "Back", "Indietro"),
+                pal.accent_bright,
+                13.0,
+            ),
+        ]
+    };
+
+    let footer_hint = container(prompts::footer_bar(footer_items, 1.0))
+        .width(Length::Fill)
+        .padding([12, 34])
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.102, 0.086, 0.125))),
+            border: Border {
+                radius: iced::border::Radius {
+                    top_left: 0.0,
+                    top_right: 0.0,
+                    bottom_right: 22.0,
+                    bottom_left: 22.0,
+                },
+                width: 0.0,
+                color: Color::TRANSPARENT,
+            },
+            ..Default::default()
+        });
+
+    let modal_content: Element<'_, Message> = if tab == DetailsTab::Manage && app.manage_hide_confirm {
+        let cancel_focused = app.manage_hide_confirm_idx == 0;
+        let confirm_focused = app.manage_hide_confirm_idx == 1;
+
+        let cancel_btn = button(
+            text(i18n::t(lang, "Cancel", "Annulla"))
+                .size(12.5)
+                .font(theme::font_bold())
+                .color(if cancel_focused {
+                    Color::WHITE
+                } else {
+                    Color::from_rgb(0.84, 0.80, 0.90)
+                }),
+        )
+        .padding([8, 16])
+        .style(move |_, status| {
+            let hov = matches!(status, iced::widget::button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if cancel_focused || hov {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                })),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 999.0.into(),
+                    width: if cancel_focused { 2.0 } else { 1.0 },
+                    color: if cancel_focused {
+                        Color::WHITE
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                    },
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(Message::CancelHideGame);
+
+        let hide_confirm_btn = button(
+            text(i18n::t(lang, "Hide", "Nascondi"))
+                .size(12.5)
+                .font(theme::font_bold())
+                .color(Color::from_rgb(0.992, 0.902, 0.541)),
+        )
+        .padding([8, 16])
+        .style(move |_, status| {
+            let hov = matches!(status, iced::widget::button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if confirm_focused || hov {
+                    Color::from_rgba(0.961, 0.620, 0.043, 0.34)
+                } else {
+                    Color::from_rgba(0.961, 0.620, 0.043, 0.20)
+                })),
+                text_color: Color::from_rgb(0.992, 0.902, 0.541),
+                border: Border {
+                    radius: 999.0.into(),
+                    width: if confirm_focused { 2.0 } else { 1.2 },
+                    color: if confirm_focused {
+                        Color::WHITE
+                    } else {
+                        Color::from_rgba(0.984, 0.749, 0.141, 0.58)
+                    },
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(Message::ConfirmHideGame);
+
+        // NOTE: Keep restore instructions in sync if Settings -> Restore hidden games changes later
+        let warning_lead = i18n::t(
+            lang,
+            "This title will be hidden from all shelves, categories, and Search. Your local files and saves stay untouched.",
+            "Questo gioco verrà nascosto da tutti gli scaffali, le categorie e la Ricerca. I file locali e i salvataggi restano intatti.",
+        );
+        let restore_path = prompts::settings_path(
+            Some(i18n::t(lang, "Restore anytime:", "Ripristina:")),
+            &[
+                i18n::t(lang, "Settings", "Impostazioni"),
+                i18n::t(lang, "Library & Accounts", "Libreria e Account"),
+                i18n::t(lang, "Restore hidden games", "Mostra giochi nascosti"),
+            ],
+            pal.accent_bright,
+        );
+
+        let amber_medallion = container(
+            svg(icons::eye_off_icon("#fcd34d")).width(17).height(17),
+        )
+        .width(34)
+        .height(34)
+        .center_x(34)
+        .center_y(34)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.961, 0.620, 0.043, 0.16))),
+            border: Border {
+                radius: 999.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(0.984, 0.749, 0.141, 0.42),
+            },
+            ..Default::default()
+        });
+
+        let alert_card = mouse_area(
+            container(
+                column![
+                    row![
+                        amber_medallion,
+                        container(
+                            text(format!(
+                                "{} \"{}\"?",
+                                i18n::t(lang, "Hide", "Nascondere"),
+                                game.title
+                            ))
+                            .size(20)
+                            .line_height(1.25)
+                            .font(theme::font_bold())
+                            .color(Color::WHITE),
+                        )
+                        .padding(iced::Padding {
+                            top: 4.0,
+                            right: 0.0,
+                            bottom: 0.0,
+                            left: 0.0,
+                        }),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Start),
+                    text(warning_lead)
+                        .size(13.5)
+                        .line_height(1.45)
+                        .color(Color::from_rgb(0.86, 0.82, 0.91)),
+                    restore_path,
+                    row![
+                        Space::with_width(Length::Fill),
+                        cancel_btn,
+                        hide_confirm_btn,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(14)
+                .width(Length::Fill),
+            )
+            .width(468)
+            .padding([22, 24])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.118, 0.094, 0.161))),
+                border: Border {
+                    radius: 20.0.into(),
+                    width: 1.4,
+                    color: Color::from_rgba(0.984, 0.749, 0.141, 0.48),
+                },
+                shadow: iced::Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.72),
+                    offset: iced::Vector::new(0.0, 14.0),
+                    blur_radius: 36.0,
+                },
+                ..Default::default()
+            }),
+        )
+        .on_press(Message::Noop);
+
+        let alert_scrim = mouse_area(
+            container(alert_card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.04, 0.03, 0.07, 0.72))),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::CancelHideGame);
+
+        stack![
+            column![hero, divider, solid_body, footer_hint]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            alert_scrim,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        column![hero, divider, solid_body, footer_hint]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
+
+    let modal = container(modal_content)
+        .width(modal_w)
+        .height(modal_h)
+        .clip(true)
+        .style(move |_| theme::details_opaque_shell_style(preset));
+
+    crate::ui::modal_backdrop(
+        modal.into(),
+        Color::from_rgba(0.04, 0.03, 0.06, 0.80),
+        Message::CloseModal,
+    )
+}
+
+fn tab_pill<'a>(
+    label: &'a str,
+    selected: bool,
+    focused: bool,
+    preset: crate::model::AccentPreset,
+    msg: Message,
+) -> Element<'a, Message> {
+    let pal = theme::palette(preset);
+    button(text(label).size(15.5).font(theme::font_bold()))
+        .padding([10, 22])
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(if selected {
+                pal.pill_fill
+            } else if focused {
+                theme::CARD_HOVER
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+            })),
+            text_color: theme::TEXT_PRIMARY,
+            border: Border {
+                radius: 999.0.into(),
+                width: if focused || selected { 1.5 } else { 1.0 },
+                color: if focused || selected {
+                    pal.accent_bright
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                },
+            },
+            ..Default::default()
+        })
+        .on_press(msg)
+        .into()
+}
+
+fn view_info<'a>(app: &'a GameshelfApp, game: &'a Game) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let preset = app.config.appearance.accent;
+    let pal = theme::palette(preset);
+
+    let synopsis = game
+        .info
+        .overview
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            i18n::t(
+                lang,
+                "No official publisher description is available in the selected language yet.",
+                "Nessuna descrizione ufficiale disponibile nella lingua selezionata.",
+            )
+        });
+
+    let total_mins = scanners::effective_playtime_minutes(game, &app.history);
+    let last_ts = scanners::effective_last_played(game, &app.history);
+    let sessions = app.history.get(&game.id).map(|h| h.count).unwrap_or(0);
+
+    let release_str = game
+        .info
+        .release
+        .as_deref()
+        .map(|r| i18n::format_date(lang, r))
+        .unwrap_or_else(|| "—".to_string());
+    let dev_str = game.info.dev.as_deref().unwrap_or("—").to_string();
+    let pub_str = game.info.pub_name.as_deref().unwrap_or("—").to_string();
+    let genre_str = game
+        .info
+        .genres
+        .as_deref()
+        .map(|g| i18n::translate_genres(lang, g))
+        .unwrap_or_else(|| "—".to_string());
+
+    let copy_label = if game.installed {
+        if game.size_bytes > 0 {
+            i18n::format_size(game.size_bytes)
+        } else if let Some(exe) = &game.exe_path {
+            std::path::Path::new(exe)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(exe.as_str())
+                .to_string()
+        } else {
+            i18n::t(lang, "Installed locally", "Installato in locale").to_string()
+        }
+    } else {
+        i18n::t(lang, "Not downloaded", "Non scaricato").to_string()
+    };
+
+    // D5 Architectural Hairline Grid: zero heavy boxes, crisp hairline structure
+    let overview_col = column![
+        text(i18n::t(lang, "SYNOPSIS", "TRAMA"))
+            .size(12)
+            .font(theme::font_bold())
+            .color(pal.accent_bright),
+        text(synopsis)
+            .size(16.5)
+            .line_height(1.45)
+            .color(theme::TEXT_PRIMARY),
+    ]
+    .spacing(10)
+    .width(Length::FillPortion(7));
+
+    let v_hairline = container(Space::with_width(1).height(Length::Fill)).style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.11))),
+        ..Default::default()
+    });
+
+    let activity_col = column![
+        text(i18n::t(lang, "YOUR ACTIVITY", "LA TUA ATTIVITÀ"))
+            .size(12)
+            .font(theme::font_bold())
+            .color(pal.accent_bright),
+        d5_stat_line(
+            i18n::t(lang, "Play time", "Tempo di gioco"),
+            i18n::format_playtime(lang, total_mins),
+            24.0,
+            theme::TEXT_PRIMARY,
+        ),
+        d5_stat_line(
+            i18n::t(lang, "Last played", "Ultima partita"),
+            i18n::format_timestamp(lang, last_ts),
+            16.5,
+            theme::TEXT_PRIMARY,
+        ),
+        d5_stat_line(
+            i18n::t(lang, "Sessions", "Sessioni"),
+            sessions.to_string(),
+            16.5,
+            theme::MINT_PROGRESS,
+        ),
+    ]
+    .spacing(14)
+    .width(Length::FillPortion(4));
+
+    let top_row = row![overview_col, v_hairline, activity_col]
+        .spacing(26)
+        .height(Length::Fill);
+
+    let h_hairline = container(Space::with_height(1))
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.11))),
+            ..Default::default()
+        });
+
+    let bottom_facts = row![
+        d5_fact_col(i18n::t(lang, "Release", "Uscita"), release_str, theme::TEXT_PRIMARY),
+        d5_fact_col(i18n::t(lang, "Developer", "Sviluppatore"), dev_str, theme::TEXT_PRIMARY),
+        d5_fact_col(i18n::t(lang, "Publisher", "Editore"), pub_str, theme::TEXT_PRIMARY),
+        d5_fact_col(i18n::t(lang, "Genres", "Generi"), genre_str, pal.accent_bright),
+        d5_fact_col(i18n::t(lang, "Local copy", "Copia locale"), copy_label, theme::TEXT_PRIMARY),
+    ]
+    .spacing(20)
+    .width(Length::Fill);
+
+    column![top_row, h_hairline, bottom_facts]
+        .spacing(22)
+        .height(Length::Fill)
+        .into()
+}
+
+fn d5_stat_line<'a>(label: &'a str, val: String, val_size: f32, val_color: Color) -> Element<'a, Message> {
+    row![
+        text(label)
+            .size(13.5)
+            .font(theme::font_semibold())
+            .color(theme::TEXT_MUTED)
+            .width(Length::Fill),
+        text(val)
+            .size(val_size)
+            .font(theme::font_bold())
+            .color(val_color),
+    ]
+    .align_y(Alignment::End)
+    .into()
+}
+
+fn d5_fact_col<'a>(label: &'a str, val: String, val_color: Color) -> Element<'a, Message> {
+    column![
+        text(label)
+            .size(12.5)
+            .font(theme::font_semibold())
+            .color(theme::TEXT_MUTED),
+        text(val)
+            .size(15)
+            .font(theme::font_bold())
+            .color(val_color),
+    ]
+    .spacing(5)
+    .width(Length::FillPortion(1))
+    .into()
+}
+
+fn view_achievements<'a>(app: &'a GameshelfApp, game: &'a Game) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let preset = app.config.appearance.accent;
+    let pal = theme::palette(preset);
+
+    if !game.installed && game.source != GameSource::Steam {
+        return container(
+            text(i18n::t(
+                lang,
+                "This store does not expose achievement data for uninstalled games.",
+                "Questo store non espone dati sugli obiettivi per i giochi non installati.",
+            ))
+            .size(15)
+            .color(theme::TEXT_MUTED),
+        )
+        .padding(20)
+        .into();
+    }
+
+    let Some(summary) = app.active_achievements.as_ref().filter(|s| s.total > 0) else {
+        let msg = if game.source != GameSource::Steam {
+            i18n::t(
+                lang,
+                "Achievement data is unavailable for this platform.",
+                "Nessun dato obiettivi disponibile per questa piattaforma.",
+            )
+        } else {
+            i18n::t(
+                lang,
+                "No achievement schema found locally for this game yet. Launch it once via Steam or add a Steam Web API key in Settings.",
+                "Nessun obiettivo locale trovato per questo gioco. Avvialo una volta su Steam o aggiungi una chiave Steam Web API nelle Impostazioni.",
+            )
+        };
+        return container(text(msg).size(15).color(theme::TEXT_MUTED))
+            .padding(20)
+            .into();
+    };
+
+    let ratio = if summary.total > 0 {
+        summary.unlocked as f32 / summary.total as f32
+    } else {
+        0.0
+    };
+    let pct = (ratio * 100.0).round() as u32;
+    let summary_bar = container(
+        column![
+            row![
+                text(i18n::t(lang, "Progress", "Progresso"))
+                    .size(16.5)
+                    .font(theme::font_bold())
+                    .color(theme::TEXT_PRIMARY),
+                Space::with_width(Length::Fill),
+                text(format!(
+                    "{} / {} {}  ·  {pct}%",
+                    summary.unlocked,
+                    summary.total,
+                    i18n::t(lang, "unlocked", "sbloccati")
+                ))
+                .size(15.5)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+            ]
+            .align_y(Alignment::Center),
+            canvas(GradientProgressBar { ratio, height: 10.0 })
+                .width(Length::Fill)
+                .height(14),
+        ]
+        .spacing(8),
+    )
+    .width(Length::Fill)
+    .padding([13, 18])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.145, 0.122, 0.180, 0.96))),
+        border: Border {
+            radius: 16.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(pal.accent_bright.r, pal.accent_bright.g, pal.accent_bright.b, 0.24),
+        },
+        ..Default::default()
+    });
+
+    let locked_count = summary.total.saturating_sub(summary.unlocked);
+    let filter_w = ((app.window_size.width * 0.90).min(1440.0) * 0.36).clamp(320.0, 480.0);
+    let filter_btns = row![
+        ach_filter_btn(
+            format!("{}  {}", i18n::ach_filter_label(lang, AchFilter::All), summary.total),
+            app.ach_filter == AchFilter::All,
+            Message::SetAchFilter(AchFilter::All),
+        ),
+        ach_filter_btn(
+            format!("{}  {}", i18n::ach_filter_label(lang, AchFilter::Unlocked), summary.unlocked),
+            app.ach_filter == AchFilter::Unlocked,
+            Message::SetAchFilter(AchFilter::Unlocked),
+        ),
+        ach_filter_btn(
+            format!("{}  {}", i18n::ach_filter_label(lang, AchFilter::Locked), locked_count),
+            app.ach_filter == AchFilter::Locked,
+            Message::SetAchFilter(AchFilter::Locked),
+        ),
+    ]
+    .width(filter_w)
+    .height(38)
+    .align_y(Alignment::Center);
+
+    let filter_bar = container(
+        stack![
+            canvas(AchFilterCapsule {
+                pos: app.ach_filter_pos,
+            })
+            .width(filter_w)
+            .height(38),
+            container(filter_btns)
+                .width(filter_w)
+                .height(38)
+                .center_y(38),
+        ]
+        .width(filter_w)
+        .height(38),
+    )
+    .padding(4)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.098, 0.086, 0.114))),
+        border: Border {
+            radius: 15.0.into(),
+            width: 1.0,
+            color: Color::from_rgb(0.329, 0.282, 0.357),
+        },
+        ..Default::default()
+    });
+
+    // Right-side Sort control: pronounced bold "Sort", softer smaller chosen option, SVG chevron
+    let sort_active_box = app.ach_sort_focused || app.ach_sort_menu_open;
+    let opt_color = if sort_active_box {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.82)
+    } else {
+        theme::TEXT_MUTED
+    };
+    let sort_btn_label: Element<'_, Message> = match app.ach_sort {
+        AchSort::UnlockedRarest => row![
+            text(i18n::t(lang, "Sort", "Ordina"))
+                .size(14.5)
+                .line_height(1.1)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+            text(i18n::t(lang, "Unlocked", "Sbloccati"))
+                .size(13)
+                .line_height(1.1)
+                .font(theme::font_regular())
+                .color(opt_color),
+            text(i18n::t(lang, "(rarest first)", "(più rari)"))
+                .size(13)
+                .line_height(1.1)
+                .font(theme::font_italic())
+                .color(opt_color),
+            container(
+                svg(if app.ach_sort_menu_open {
+                    icons::chevron_up()
+                } else {
+                    icons::chevron_down()
+                })
+                .width(14)
+                .height(14),
+            )
+            .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 1.5, left: 2.0 }),
+        ]
+        .spacing(6)
+        .align_y(Alignment::End)
+        .into(),
+        other => row![
+            text(i18n::t(lang, "Sort", "Ordina"))
+                .size(14.5)
+                .line_height(1.1)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+            text(i18n::ach_sort_label(lang, other))
+                .size(13)
+                .line_height(1.1)
+                .font(theme::font_regular())
+                .color(opt_color),
+            container(
+                svg(if app.ach_sort_menu_open {
+                    icons::chevron_up()
+                } else {
+                    icons::chevron_down()
+                })
+                .width(14)
+                .height(14),
+            )
+            .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 1.5, left: 2.0 }),
+        ]
+        .spacing(7)
+        .align_y(Alignment::End)
+        .into(),
+    };
+
+    let sort_btn = container(
+        button(sort_btn_label)
+            .height(38)
+            .padding([8, 18])
+            .style(move |_, _| button::Style {
+                background: Some(Background::Color(if sort_active_box {
+                    Color::from_rgb(0.337, 0.255, 0.369)
+                } else {
+                    Color::TRANSPARENT
+                })),
+                text_color: if sort_active_box {
+                    Color::WHITE
+                } else {
+                    theme::TEXT_MUTED
+                },
+                border: Border {
+                    radius: 10.0.into(),
+                    width: 0.0,
+                    color: Color::TRANSPARENT,
+                },
+                ..Default::default()
+            })
+            .on_press(Message::ToggleAchSortMenu),
+    )
+    .padding(4)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.098, 0.086, 0.114))),
+        border: Border {
+            radius: 15.0.into(),
+            width: if sort_active_box { 1.5 } else { 1.0 },
+            color: if sort_active_box {
+                pal.accent_bright
+            } else {
+                Color::from_rgb(0.329, 0.282, 0.357)
+            },
+        },
+        ..Default::default()
+    });
+
+    let toolbar = row![filter_bar, Space::with_width(Length::Fill), sort_btn]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+    // Clean, compact intuitive vertical dropdown (no extra nested borders)
+    let sort_drawer: Element<'_, Message> = if app.ach_sort_menu_open {
+        let mut s_col = column![].spacing(4);
+        for (opt_idx, opt) in [
+            AchSort::UnlockedRarest,
+            AchSort::Rarest,
+            AchSort::MostCommon,
+            AchSort::Name,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = app.ach_sort == opt;
+            let dd_focused = app.ach_sort_dropdown_idx == opt_idx;
+            let dot_color = if selected {
+                theme::MINT_PROGRESS
+            } else {
+                Color::TRANSPARENT
+            };
+            let dot = container(Space::with_width(7).height(7)).style(move |_| container::Style {
+                background: Some(Background::Color(dot_color)),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
+            let label_el: Element<'_, Message> = match opt {
+                AchSort::UnlockedRarest => row![
+                    text(i18n::t(lang, "Unlocked", "Sbloccati"))
+                        .size(14)
+                        .font(if selected || dd_focused {
+                            theme::font_bold()
+                        } else {
+                            theme::font_regular()
+                        }),
+                    text(i18n::t(lang, "(rarest first)", "(più rari)"))
+                        .size(13.5)
+                        .font(theme::font_italic()),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
+                .into(),
+                _ => text(i18n::ach_sort_label(lang, opt))
+                    .size(14)
+                    .font(if selected || dd_focused {
+                        theme::font_bold()
+                    } else {
+                        theme::font_regular()
+                    })
+                    .into(),
+            };
+
+            s_col = s_col.push(
+                button(
+                    row![dot, label_el]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(move |_, status| {
+                    let hovered = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if dd_focused || hovered {
+                            Color::from_rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.34)
+                        } else if selected {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                        } else {
+                            Color::TRANSPARENT
+                        })),
+                        text_color: if dd_focused || selected || hovered {
+                            Color::WHITE
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                        border: Border {
+                            radius: 10.0.into(),
+                            width: 0.0,
+                            color: Color::TRANSPARENT,
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::SetAchSort(opt)),
+            );
+        }
+        let dd_box = container(s_col)
+            .width(275)
+            .padding(8)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.106, 0.088, 0.135))),
+                border: Border {
+                    radius: 14.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(pal.accent_bright.r, pal.accent_bright.g, pal.accent_bright.b, 0.45),
+                },
+                shadow: iced::Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+                    offset: iced::Vector::new(0.0, 10.0),
+                    blur_radius: 24.0,
+                },
+                ..Default::default()
+            });
+        row![Space::with_width(Length::Fill), dd_box]
+            .width(Length::Fill)
+            .into()
+    } else {
+        Space::with_height(0).into()
+    };
+
+    let rows = filtered_sorted_achievements(app, summary);
+    let has_rows = !rows.is_empty();
+    let row_count = rows.len().max(1);
+    let mut list_col = column![].spacing(8);
+
+    if !has_rows {
+        let empty_msg = match app.ach_filter {
+            crate::model::AchFilter::Locked => i18n::t(
+                lang,
+                "All achievements unlocked! Nothing left locked.",
+                "Tutti gli obiettivi sbloccati! Nessun obiettivo bloccato.",
+            ),
+            crate::model::AchFilter::Unlocked => i18n::t(
+                lang,
+                "No achievements unlocked yet for this game.",
+                "Nessun obiettivo ancora sbloccato per questo gioco.",
+            ),
+            crate::model::AchFilter::All => i18n::t(
+                lang,
+                "No achievements to display.",
+                "Nessun obiettivo da mostrare.",
+            ),
+        };
+        list_col = list_col.push(
+            container(
+                text(empty_msg)
+                    .size(16)
+                    .font(theme::font_semibold())
+                    .color(theme::TEXT_MUTED),
+            )
+            .width(Length::Fill)
+            .padding([36, 20])
+            .center_x(Length::Fill),
+        );
+    }
+
+    for (idx, ach) in rows.into_iter().enumerate() {
+        let focused = !app.ach_sort_focused && app.ach_focus_idx == idx;
+        let icon_key = format!("{}:{}:{}", game.id, ach.id, !ach.unlocked);
+        let icon_el: Element<'_, Message> = if let Some(h) = app.ach_icons.get(&icon_key) {
+            container(image(h.clone()).width(50).height(50).content_fit(ContentFit::Cover))
+                .style(|_| container::Style {
+                    border: Border {
+                        radius: 10.0.into(),
+                        width: 1.0,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                    },
+                    ..Default::default()
+                })
+                .into()
+        } else {
+            container(
+                svg(if ach.unlocked {
+                    icons::unlock_icon()
+                } else {
+                    icons::lock_icon()
+                })
+                .width(22)
+                .height(22),
+            )
+            .width(50)
+            .height(50)
+            .center_x(50)
+            .center_y(50)
+            .style(|_| theme::subtle_card_style())
+            .into()
+        };
+
+        let rarity_el: Element<'_, Message> = if let Some(pct) = ach.rarity_pct {
+            let clamped = pct.clamp(0.0, 100.0);
+            let txt = match lang {
+                crate::model::Lang::En => format!("{clamped:.1}% of players"),
+                crate::model::Lang::It => format!("{clamped:.1}% dei giocatori"),
+            };
+            column![
+                text(txt).size(13).color(theme::TEXT_MUTED),
+                canvas(GradientProgressBar {
+                    ratio: clamped / 100.0,
+                    height: 4.5,
+                })
+                .width(138)
+                .height(7),
+            ]
+            .spacing(5)
+            .align_x(Alignment::End)
+            .into()
+        } else {
+            text(i18n::t(lang, "Rarity N/A", "Rarità N/D"))
+                .size(13)
+                .color(theme::TEXT_MUTED)
+                .into()
+        };
+
+        let lock_badge = svg(if ach.unlocked {
+            icons::unlock_icon()
+        } else {
+            icons::lock_icon()
+        })
+        .width(19)
+        .height(19);
+
+        let desc = if ach.description.is_empty() {
+            i18n::t(lang, "No description available.", "Descrizione non disponibile.")
+        } else {
+            ach.description.as_str()
+        };
+
+        let row_body = row![
+            icon_el,
+            column![
+                text(&ach.name)
+                    .size(16)
+                    .font(theme::font_bold())
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .color(if ach.unlocked {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+                text(desc)
+                    .size(13.5)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            rarity_el,
+            lock_badge,
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center);
+
+        let card = container(row_body)
+            .width(Length::Fill)
+            .height(76)
+            .center_y(76)
+            .padding([0, 16])
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if focused {
+                    theme::CARD_HOVER
+                } else if ach.unlocked {
+                    Color::from_rgb(0.20, 0.165, 0.245)
+                } else {
+                    Color::from_rgb(0.155, 0.133, 0.184)
+                })),
+                border: Border {
+                    radius: 15.0.into(),
+                    width: if focused { 1.5 } else { 1.0 },
+                    color: if focused {
+                        pal.accent_bright
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                    },
+                },
+                ..Default::default()
+            });
+        list_col = list_col.push(card);
+    }
+
+    let list_total_h = (row_count as f32) * 84.0;
+    let list_with_rail: Element<'_, Message> = if has_rows && !app.ach_sort_focused {
+        row![
+            canvas(AchFocusIndicator {
+                active_idx: app.ach_focus_anim_y,
+                stride: 84.0,
+                card_h: 76.0,
+            })
+            .width(6)
+            .height(list_total_h),
+            list_col.width(Length::Fill),
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .into()
+    } else {
+        list_col.width(Length::Fill).into()
+    };
+
+    // Completely hide scrollbar while preserving smooth controller-driven scrolling
+    let hidden_scroll = scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(0)
+            .margin(0)
+            .scroller_width(0),
+    );
+
+    let list_scroll = scrollable(list_with_rail)
+        .id(app.ach_scroll_id.clone())
+        .direction(hidden_scroll)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_, _| theme::invisible_scrollable_style());
+
+    let bottom_fade = container(
+        column![
+            Space::with_height(Length::Fill),
+            canvas(AchBottomEdgeDivider { preset })
+                .width(Length::Fill)
+                .height(28),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    // Never shift static list layout when opening Sort dropdown: float overlay directly on top
+    let mut layered = stack![list_scroll, bottom_fade]
+        .width(Length::Fill)
+        .height(Length::Fill);
+    if app.ach_sort_menu_open {
+        let overlay = container(sort_drawer)
+            .width(Length::Fill)
+            .padding(iced::Padding {
+                top: 2.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            });
+        layered = layered.push(overlay);
+    }
+
+    column![
+        summary_bar,
+        toolbar,
+        layered,
+    ]
+    .spacing(10)
+    .height(Length::Fill)
+    .into()
+}
+
+fn ach_filter_btn<'a>(
+    label: String,
+    active: bool,
+    msg: Message,
+) -> Element<'a, Message> {
+    button(
+        container(
+            text(label)
+                .size(13)
+                .font(if active {
+                    theme::font_semibold()
+                } else {
+                    theme::font_regular()
+                }),
+        )
+        .width(Length::Fill)
+        .center_x(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([7, 6])
+    .style(move |_, _| button::Style {
+        background: None,
+        text_color: if active {
+            Color::WHITE
+        } else {
+            theme::TEXT_MUTED
+        },
+        border: Border::default(),
+        ..Default::default()
+    })
+    .on_press(msg)
+    .into()
+}
+
+struct AchFilterCapsule {
+    pos: f32,
+}
+
+impl<Message> iced::widget::canvas::Program<Message> for AchFilterCapsule {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::widget::canvas::{Frame, Path};
+        let mut frame = Frame::new(renderer, bounds.size());
+        let p = self.pos.clamp(0.0, 2.0);
+        let pill_w = bounds.width / 3.0;
+        let x = p * pill_w;
+
+        // Smooth wash transition matching Boxshelf (#56415e -> #34514a -> #42495b)
+        let color = if p <= 1.0 {
+            let t = p;
+            Color::from_rgb(
+                0.337 + (0.204 - 0.337) * t,
+                0.255 + (0.318 - 0.255) * t,
+                0.369 + (0.290 - 0.369) * t,
+            )
+        } else {
+            let t = p - 1.0;
+            Color::from_rgb(
+                0.204 + (0.259 - 0.204) * t,
+                0.318 + (0.286 - 0.318) * t,
+                0.290 + (0.357 - 0.290) * t,
+            )
+        };
+        // Smooth anti-aliased pill inside container track (no pixely border stroke)
+        let r = Path::rounded_rectangle(
+            Point::new(x + 3.0, 3.0),
+            Size::new((pill_w - 6.0).max(1.0), (bounds.height - 6.0).max(1.0)),
+            9.0.into(),
+        );
+        frame.fill(&r, color);
+        vec![frame.into_geometry()]
+    }
+}
+
+struct AchFocusIndicator {
+    active_idx: f32,
+    stride: f32,
+    card_h: f32,
+}
+
+impl<Message> iced::widget::canvas::Program<Message> for AchFocusIndicator {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::widget::canvas::{gradient, Frame, Path};
+        let mut frame = Frame::new(renderer, bounds.size());
+        let bar_h = 32.0_f32;
+        let bar_w = bounds.width.clamp(4.0, 6.0);
+        let r = bar_w * 0.5;
+        let y = (self.active_idx * self.stride + (self.card_h - bar_h) * 0.5)
+            .clamp(0.0, (bounds.height - bar_h).max(0.0));
+        let grad = gradient::Linear::new(Point::new(0.0, y), Point::new(0.0, y + bar_h))
+            .add_stop(0.0, Color::from_rgb(0.839, 0.737, 0.945)) // #d6bcf1
+            .add_stop(1.0, theme::MINT_PROGRESS); // #b6dfdc
+        let top_cap = Path::circle(Point::new(r, y + r), r);
+        let bot_cap = Path::circle(Point::new(r, y + bar_h - r), r);
+        let body = Path::rectangle(
+            Point::new(0.0, y + r),
+            Size::new(bar_w, (bar_h - bar_w).max(1.0)),
+        );
+        frame.fill(&body, grad);
+        frame.fill(&top_cap, Color::from_rgb(0.839, 0.737, 0.945));
+        frame.fill(&bot_cap, theme::MINT_PROGRESS);
+        vec![frame.into_geometry()]
+    }
+}
+
+/// M5-A · Horizontal Visual Pair + Filmstrip Discovery + Distinct Tactile Controls
+fn view_manage_m2<'a>(
+    app: &'a GameshelfApp,
+    game: &'a Game,
+    modal_w: f32,
+    modal_h: f32,
+) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let preset = app.config.appearance.accent;
+    let pal = theme::palette(preset);
+
+    let framing = app
+        .config
+        .ui
+        .cover_frames
+        .get(&game.id)
+        .copied()
+        .unwrap_or_default();
+    let hidden = app.config.ui.hidden.contains(&game.id);
+    let has_custom_cover = app.config.ui.custom_covers.contains_key(&game.id);
+    let active_card_idx = app.manage_card_idx.min(3);
+    let open_tray_h: f32 = match active_card_idx {
+        1 => 174.0,
+        2 | 3 => 132.0,
+        _ => 118.0,
+    };
+
+    // 1. Top Calm Single-Canvas Gallery (zero interactive buttons cluttering artwork)
+    let active_wp_idx = app
+        .wallpapers
+        .iter()
+        .position(|w| w.selected)
+        .unwrap_or(0);
+
+    let wp_bg_el: Element<'_, Message> = if let Some(wp) = app.wallpapers.get(active_wp_idx) {
+        image(image::Handle::from_path(&wp.path))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover)
+            .into()
+    } else if let Some((bid, h)) = &app.backdrop {
+        if bid == &game.id {
+            image(h.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Cover)
+                .into()
+        } else {
+            Space::with_width(Length::Fill).height(Length::Fill).into()
+        }
+    } else {
+        Space::with_width(Length::Fill).height(Length::Fill).into()
+    };
+
+    let wp_scrim = canvas(WpHorizontalScrimCanvas)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    let hero_h = (modal_h * 0.26).clamp(190.0, 275.0);
+    let dock_h = if app.manage_card_open { open_tray_h } else { 92.0 };
+    let gallery_h = (modal_h - hero_h - 1.0 - 46.0 - 44.0 - 16.0 - dock_h).max(160.0);
+    let cov_h = (gallery_h - 44.0).clamp(140.0, 360.0);
+    let ratio = ((app.config.appearance.aspect as f32 / 100.0) / 1.10).clamp(0.52, 1.15);
+    let cov_w = (cov_h * ratio).round();
+    let cover_radius = ((app.config.appearance.radius as f32) * (cov_w / 260.0)).clamp(4.0, 28.0);
+
+    let cover_handle = app.cover_handles.get(&(game.id.clone(), !game.installed));
+    let has_cover_img = cover_handle.is_some();
+    let cover_img: Element<'_, Message> = if let Some(handle) = cover_handle {
+        image(handle.clone())
+            .width(cov_w)
+            .height(cov_h)
+            .content_fit(ContentFit::Fill)
+            .opacity(if hidden { 0.45 } else { 1.0_f32 })
+            .into()
+    } else {
+        container(
+            text(&game.title)
+                .size(14)
+                .font(theme::font_bold())
+                .color(theme::TEXT_MUTED)
+                .align_x(Alignment::Center),
+        )
+        .width(cov_w)
+        .height(cov_h)
+        .padding(14)
+        .center_x(cov_w)
+        .center_y(cov_h)
+        .style(|_| theme::subtle_card_style())
+        .into()
+    };
+
+    let cover_frame = container(cover_img)
+        .width(cov_w)
+        .height(cov_h)
+        .clip(true)
+        .style(move |_| container::Style {
+            background: if has_cover_img {
+                None
+            } else {
+                Some(Background::Color(Color::from_rgb(0.071, 0.055, 0.098)))
+            },
+            border: Border {
+                radius: cover_radius.into(),
+                width: 2.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.78),
+            },
+            ..Default::default()
+        });
+
+    let active_card_title = match active_card_idx {
+        0 => i18n::t(lang, "Cover Art", "Copertina"),
+        1 => i18n::t(lang, "Wallpapers", "Sfondi"),
+        2 => i18n::t(lang, "Categories", "Categorie"),
+        _ => i18n::t(lang, "Game & Files", "Gioco e file"),
+    };
+    let active_card_upper = match active_card_idx {
+        0 => i18n::t(lang, "COVER ART", "COPERTINA"),
+        1 => i18n::t(lang, "WALLPAPERS", "SFONDI"),
+        2 => i18n::t(lang, "CATEGORIES", "CATEGORIE"),
+        _ => i18n::t(lang, "GAME & FILES", "GIOCO E FILE"),
+    };
+
+    let cat_count = app
+        .config
+        .ui
+        .categories
+        .iter()
+        .filter(|c| c.game_ids.contains(&game.id))
+        .count();
+
+    let gallery_summary = format!(
+        "{}: {}  ·  {} {}  ·  {} {}  ·  {}",
+        i18n::t(lang, "Crop", "Taglio"),
+        i18n::framing_label(lang, framing),
+        app.wallpapers.len(),
+        i18n::t(lang, "wallpapers", "sfondi"),
+        cat_count,
+        i18n::t(lang, "categories", "categorie"),
+        if hidden {
+            i18n::t(lang, "Hidden", "Nascosto")
+        } else {
+            i18n::t(lang, "Visible", "Visibile")
+        },
+    );
+
+    let section_pill = container(
+        text(active_card_title)
+            .size(12.5)
+            .font(theme::font_bold())
+            .color(pal.accent_bright),
+    )
+    .padding([5, 13])
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.04, 0.03, 0.06, 0.62))),
+        border: Border {
+            radius: 999.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+        },
+        ..Default::default()
+    });
+
+    let gallery_foreground = container(
+        row![
+            cover_frame,
+            column![
+                section_pill,
+                text(&game.title)
+                    .size(26)
+                    .font(theme::font_bold())
+                    .color(Color::WHITE),
+                text(gallery_summary)
+                    .size(13)
+                    .color(Color::from_rgba(0.90, 0.86, 0.94, 0.88)),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Start),
+        ]
+        .spacing(28)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding([20, 28])
+    .center_y(Length::Fill);
+
+    let calm_gallery = container(
+        stack![wp_bg_el, wp_scrim, gallery_foreground]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .clip(true)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.071, 0.055, 0.102))),
+        border: Border {
+            radius: 16.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.15),
+        },
+        ..Default::default()
+    });
+
+    // 2. Bottom Area: Strict In-Place Substitution (4-Card Dock OR Inline Substituted Strip)
+    let bottom_area: Element<'_, Message> = if !app.manage_card_open {
+        let wp_val = if app.wallpapers.is_empty() {
+            i18n::t(lang, "Default", "Predefinito").to_string()
+        } else {
+            format!("{} / {}", active_wp_idx + 1, app.wallpapers.len())
+        };
+        let wp_sub = if app.busy_banner.is_some() {
+            i18n::t(lang, "Searching…", "Ricerca…").to_string()
+        } else {
+            i18n::t(lang, "Backdrop gallery", "Galleria sfondi").to_string()
+        };
+
+        let assigned_names: Vec<&str> = app
+            .config
+            .ui
+            .categories
+            .iter()
+            .filter(|c| c.game_ids.contains(&game.id))
+            .map(|c| c.name.as_str())
+            .take(2)
+            .collect();
+        let cat_sub = if assigned_names.is_empty() {
+            i18n::t(lang, "None", "Nessuna").to_string()
+        } else {
+            assigned_names.join(", ")
+        };
+
+        let card_defs = [
+            (
+                0usize,
+                i18n::t(lang, "COVER ART", "COPERTINA"),
+                i18n::framing_label(lang, framing).to_string(),
+                if has_custom_cover {
+                    i18n::t(lang, "Custom cover", "Copertina personalizzata").to_string()
+                } else {
+                    i18n::t(lang, "Store cover", "Copertina store").to_string()
+                },
+            ),
+            (
+                1usize,
+                i18n::t(lang, "WALLPAPERS", "SFONDI"),
+                wp_val,
+                wp_sub,
+            ),
+            (
+                2usize,
+                i18n::t(lang, "CATEGORIES", "CATEGORIE"),
+                format!("{} {}", cat_count, i18n::t(lang, "active", "attive")),
+                cat_sub,
+            ),
+            (
+                3usize,
+                i18n::t(lang, "GAME & FILES", "GIOCO E FILE"),
+                if hidden {
+                    i18n::t(lang, "Hidden", "Nascosto").to_string()
+                } else {
+                    i18n::t(lang, "Visible", "Visibile").to_string()
+                },
+                game.title.clone(),
+            ),
+        ];
+
+        let mut cards_row = row![].spacing(14).height(Length::Fixed(92.0));
+        for (idx, title, val, sub) in card_defs {
+            let focused = active_card_idx == idx;
+
+            let val_badge = container(
+                text(val)
+                    .size(12)
+                    .font(theme::font_bold())
+                    .color(Color::WHITE),
+            )
+            .padding([3, 9])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.10))),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
+            let card_btn = button(
+                container(
+                    column![
+                        row![
+                            text(title)
+                                .size(12.5)
+                                .font(theme::font_bold())
+                                .color(pal.accent_bright),
+                            Space::with_width(Length::Fill),
+                            val_badge,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(sub)
+                            .size(12.5)
+                            .color(if focused {
+                                Color::from_rgb(0.92, 0.89, 0.96)
+                            } else {
+                                theme::TEXT_MUTED
+                            }),
+                    ]
+                    .spacing(8)
+                    .width(Length::Fill),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_y(Length::Fill),
+            )
+            .width(Length::FillPortion(1))
+            .height(Length::Fixed(92.0))
+            .padding([16, 18])
+            .style(move |_, status| {
+                let hovered = matches!(status, iced::widget::button::Status::Hovered);
+                button::Style {
+                    background: Some(Background::Color(if focused {
+                        Color::from_rgb(0.173, 0.137, 0.231)
+                    } else if hovered {
+                        Color::from_rgb(0.149, 0.122, 0.196)
+                    } else {
+                        Color::from_rgb(0.125, 0.102, 0.165)
+                    })),
+                    text_color: theme::TEXT_PRIMARY,
+                    border: Border {
+                        radius: 16.0.into(),
+                        width: if focused { 2.0 } else if hovered { 1.4 } else { 1.0 },
+                        color: if focused {
+                            Color::WHITE
+                        } else if hovered {
+                            pal.accent_bright
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+                        },
+                    },
+                    shadow: if focused {
+                        iced::Shadow {
+                            color: Color::from_rgba(0.847, 0.737, 0.969, 0.28),
+                            offset: iced::Vector::new(0.0, 4.0),
+                            blur_radius: 16.0,
+                        }
+                    } else {
+                        iced::Shadow::default()
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(Message::OpenManageCard(idx));
+
+            cards_row = cards_row.push(card_btn);
+        }
+
+        container(cards_row)
+            .width(Length::Fill)
+            .height(Length::Fixed(92.0))
+            .into()
+    } else {
+        let tray_header = row![
+            text(active_card_upper)
+                .size(12.5)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+        ]
+        .align_y(Alignment::Center);
+
+        let tray_body: Element<'_, Message> = match active_card_idx {
+            // Card 0: Cover Art — Sculpted lavender Import pill + recessed 3-way Crop diagram dial + Reset pill
+            0 => {
+                let imp_focused = app.manage_focus_idx == 0;
+                let import_btn = button(
+                    row![
+                        svg(icons::upload_icon(if imp_focused {
+                            "#1a1423"
+                        } else {
+                            "#ffffff"
+                        }))
+                        .width(15)
+                        .height(15),
+                        text(i18n::t(lang, "Import Cover", "Importa Copertina"))
+                            .size(13)
+                            .font(theme::font_bold())
+                            .color(if imp_focused {
+                                Color::from_rgb(0.10, 0.08, 0.14)
+                            } else {
+                                Color::WHITE
+                            }),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 18])
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if imp_focused {
+                            pal.accent_bright
+                        } else if hov {
+                            Color::from_rgba(0.714, 0.604, 0.796, 0.45)
+                        } else {
+                            Color::from_rgba(0.714, 0.604, 0.796, 0.30)
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: if imp_focused { 2.0 } else { 1.4 },
+                            color: if imp_focused {
+                                Color::WHITE
+                            } else {
+                                pal.accent_bright
+                            },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::ImportCoverDialog);
+
+                let crop_dial = container(
+                    row![
+                        c3_crop_seg_btn(
+                            i18n::framing_label(lang, CoverFraming::Cover),
+                            CoverFraming::Cover,
+                            framing == CoverFraming::Cover,
+                            app.manage_focus_idx == 1,
+                            preset,
+                            Message::SetCoverFraming(CoverFraming::Cover),
+                        ),
+                        c3_crop_seg_btn(
+                            i18n::framing_label(lang, CoverFraming::Top),
+                            CoverFraming::Top,
+                            framing == CoverFraming::Top,
+                            app.manage_focus_idx == 2,
+                            preset,
+                            Message::SetCoverFraming(CoverFraming::Top),
+                        ),
+                        c3_crop_seg_btn(
+                            i18n::framing_label(lang, CoverFraming::Contain),
+                            CoverFraming::Contain,
+                            framing == CoverFraming::Contain,
+                            app.manage_focus_idx == 3,
+                            preset,
+                            Message::SetCoverFraming(CoverFraming::Contain),
+                        ),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding(5)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.075, 0.059, 0.102))),
+                    border: Border {
+                        radius: 16.0.into(),
+                        width: 1.0,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                    },
+                    ..Default::default()
+                });
+
+                let mut cover_row = row![import_btn, crop_dial]
+                    .spacing(14)
+                    .align_y(Alignment::Center);
+
+                let rst_focused = has_custom_cover && app.manage_focus_idx == 4;
+                let reset_icon_hex = if !has_custom_cover {
+                    "#6d6678"
+                } else if rst_focused {
+                    "#1a1423"
+                } else {
+                    "#cabfd8"
+                };
+                let reset_label_color = if !has_custom_cover {
+                    Color::from_rgba(0.66, 0.62, 0.74, 0.45)
+                } else if rst_focused {
+                    Color::from_rgb(0.10, 0.08, 0.14)
+                } else {
+                    Color::from_rgb(0.79, 0.75, 0.85)
+                };
+                let reset_btn = button(
+                    row![
+                        svg(icons::reset_icon(reset_icon_hex)).width(14).height(14),
+                        text(i18n::t(lang, "Reset Default", "Ripristina"))
+                            .size(12.5)
+                            .font(theme::font_bold())
+                            .color(reset_label_color),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([9, 15])
+                .style(move |_, status| {
+                    if !has_custom_cover {
+                        return button::Style {
+                            background: Some(Background::Color(Color::from_rgba(
+                                1.0, 1.0, 1.0, 0.025,
+                            ))),
+                            text_color: Color::from_rgba(0.66, 0.62, 0.74, 0.45),
+                            border: Border {
+                                radius: 999.0.into(),
+                                width: 1.0,
+                                color: Color::from_rgba(1.0, 1.0, 1.0, 0.09),
+                            },
+                            ..Default::default()
+                        };
+                    }
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if rst_focused {
+                            pal.accent_bright
+                        } else if hov {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+                        })),
+                        text_color: theme::TEXT_PRIMARY,
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: if rst_focused { 1.8 } else { 1.0 },
+                            color: if rst_focused {
+                                Color::WHITE
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                            },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press_maybe(if has_custom_cover {
+                    Some(Message::ResetCustomCover)
+                } else {
+                    None
+                });
+
+                cover_row = cover_row.push(Space::with_width(Length::Fill)).push(reset_btn);
+
+                container(cover_row)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into()
+            }
+
+            // Card 1: Wallpapers — Clean Bordered Previews (Active Left + Divider) & Find new / + Import
+            1 => {
+                let avail_wp_w = (modal_w - 68.0 - 36.0 - 290.0).max(400.0);
+                let thumb_w = ((avail_wp_w - 64.0) / 5.0).clamp(132.0, 188.0).floor();
+                let thumb_h = (thumb_w * 9.0 / 16.0).round().clamp(74.0, 106.0);
+                let inner_w = (thumb_w - 4.0).max(1.0);
+                let inner_h = (thumb_h - 4.0).max(1.0);
+
+                let mut thumbs = row![].spacing(10).align_y(Alignment::Center);
+                for (idx, wp) in app.wallpapers.iter().enumerate() {
+                    let t_focused = app.manage_focus_idx == idx;
+                    let t_hovered = app.manage_thumb_hovered.as_deref() == Some(&wp.key);
+                    let selected = wp.selected;
+                    let key_select = wp.key.clone();
+                    let key_hover = wp.key.clone();
+                    let key_del = wp.key.clone();
+
+                    let thumb_btn = button(
+                        container(
+                            image(image::Handle::from_path(&wp.path))
+                                .width(inner_w)
+                                .height(inner_h)
+                                .content_fit(ContentFit::Cover),
+                        )
+                        .width(inner_w)
+                        .height(inner_h)
+                        .clip(true)
+                        .style(|_| container::Style {
+                            border: Border {
+                                radius: 8.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                    )
+                    .width(thumb_w)
+                    .height(thumb_h)
+                    .padding(2)
+                    .style(move |_, _| button::Style {
+                        background: None,
+                        border: Border {
+                            radius: 10.0.into(),
+                            width: if t_focused { 2.4 } else if selected { 2.0 } else { 1.2 },
+                            color: if t_focused {
+                                Color::WHITE
+                            } else if selected {
+                                pal.accent_bright
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+                            },
+                        },
+                        shadow: if t_focused {
+                            iced::Shadow {
+                                color: Color::from_rgba(0.847, 0.737, 0.969, 0.34),
+                                offset: iced::Vector::new(0.0, 4.0),
+                                blur_radius: 14.0,
+                            }
+                        } else {
+                            iced::Shadow::default()
+                        },
+                        ..Default::default()
+                    })
+                    .on_press(Message::SelectWallpaper(key_select));
+
+                    let status_badge = container(
+                        text(if selected {
+                            i18n::t(lang, "Active", "Attivo").to_string()
+                        } else {
+                            format!("#{}", idx + 1)
+                        })
+                        .size(11)
+                        .font(theme::font_bold())
+                        .color(if selected {
+                            Color::from_rgb(0.663, 0.863, 0.800)
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.88)
+                        }),
+                    )
+                    .padding([3, 8])
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(0.05, 0.04, 0.08, 0.78))),
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 1.0,
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+                        },
+                        ..Default::default()
+                    });
+
+                    let top_overlay: Element<'_, Message> = if t_hovered || t_focused {
+                        let del_btn = button(
+                            container(svg(icons::close_x_icon("#ffffff")).width(11).height(11))
+                                .width(22)
+                                .height(22)
+                                .center_x(22)
+                                .center_y(22),
+                        )
+                        .padding(0)
+                        .style(|_, status| {
+                            let hov = matches!(status, iced::widget::button::Status::Hovered);
+                            button::Style {
+                                background: Some(Background::Color(if hov {
+                                    Color::from_rgb(0.84, 0.24, 0.30)
+                                } else {
+                                    Color::from_rgba(0.05, 0.04, 0.08, 0.88)
+                                })),
+                                border: Border {
+                                    radius: 999.0.into(),
+                                    width: 1.0,
+                                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.30),
+                                },
+                                ..Default::default()
+                            }
+                        })
+                        .on_press(Message::DeleteWallpaper(key_del));
+
+                        container(del_btn)
+                            .width(thumb_w)
+                            .align_x(Alignment::End)
+                            .padding(6)
+                            .into()
+                    } else {
+                        Space::with_height(0).into()
+                    };
+
+                    let mut bottom_badges = row![status_badge]
+                        .width(thumb_w)
+                        .align_y(Alignment::Center)
+                        .padding(6);
+                    if wp.width > 0 && wp.height > 0 {
+                        let res_badge = container(
+                            text(format!("{}×{}", wp.width, wp.height))
+                                .size(10.5)
+                                .font(theme::font_bold())
+                                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.88)),
+                        )
+                        .padding([3, 7])
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgba(0.05, 0.04, 0.08, 0.78))),
+                            border: Border {
+                                radius: 999.0.into(),
+                                width: 1.0,
+                                color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+                            },
+                            ..Default::default()
+                        });
+                        bottom_badges = bottom_badges
+                            .push(Space::with_width(Length::Fill))
+                            .push(res_badge);
+                    }
+
+                    let thumb_overlay = column![
+                        top_overlay,
+                        Space::with_height(Length::Fill),
+                        bottom_badges,
+                    ]
+                    .width(thumb_w)
+                    .height(thumb_h);
+
+                    let thumb_stack = stack![thumb_btn, thumb_overlay].width(thumb_w).height(thumb_h);
+
+                    let wrapped = mouse_area(thumb_stack)
+                        .on_enter(Message::ManageThumbHover(Some(key_hover)))
+                        .on_exit(Message::ManageThumbHover(None));
+                    thumbs = thumbs.push(wrapped);
+
+                    if idx == 0 && wp.selected && app.wallpapers.len() > 1 {
+                        let sep_h = (thumb_h - 26.0).max(44.0);
+                        let active_divider = container(
+                            container(Space::with_width(1.5).height(sep_h)).style(move |_| {
+                                container::Style {
+                                    background: Some(Background::Color(Color::from_rgba(
+                                        pal.accent_bright.r,
+                                        pal.accent_bright.g,
+                                        pal.accent_bright.b,
+                                        0.34,
+                                    ))),
+                                    border: Border {
+                                        radius: 999.0.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }
+                            }),
+                        )
+                        .padding([0, 4]);
+                        thumbs = thumbs.push(active_divider);
+                    }
+                }
+
+                let find_focus = app.manage_focus_idx == app.wallpapers.len();
+                let searching = app.busy_banner.is_some();
+                let find_badge = container(svg(icons::search_icon()).width(18).height(18))
+                    .width(34)
+                    .height(34)
+                    .center_x(34)
+                    .center_y(34)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(0.05, 0.04, 0.09, 0.45))),
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 1.0,
+                            color: Color::from_rgba(0.663, 0.863, 0.800, 0.42),
+                        },
+                        ..Default::default()
+                    });
+                let find_btn = button(
+                    container(
+                        column![
+                            find_badge,
+                            text(if searching {
+                                i18n::t(lang, "Searching…", "Ricerca…")
+                            } else {
+                                i18n::t(lang, "Find new", "Cerca nuovo")
+                            })
+                            .size(13)
+                            .font(theme::font_bold())
+                            .color(Color::WHITE),
+                            text(app.config.wallpaper_search.min_resolution.short_label(lang))
+                                .size(11.5)
+                                .color(Color::from_rgb(0.80, 0.76, 0.88)),
+                        ]
+                        .spacing(5)
+                        .align_x(Alignment::Center),
+                    )
+                    .width(142)
+                    .height(thumb_h)
+                    .center_x(142)
+                    .center_y(thumb_h),
+                )
+                .padding(0)
+                .style(move |_, status| {
+                    let hovered = matches!(status, iced::widget::button::Status::Hovered);
+                    let active = find_focus || hovered;
+                    button::Style {
+                        background: Some(Background::Color(if active {
+                            Color::from_rgba(0.75, 0.63, 0.86, 0.48)
+                        } else {
+                            Color::from_rgba(0.66, 0.56, 0.78, 0.30)
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 12.0.into(),
+                            width: if find_focus { 2.2 } else { 1.4 },
+                            color: if find_focus {
+                                Color::WHITE
+                            } else if hovered {
+                                pal.accent_bright
+                            } else {
+                                Color::from_rgba(0.85, 0.74, 0.97, 0.65)
+                            },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::DiscoverWallpaper);
+
+                let imp_wp_focus = app.manage_focus_idx == app.wallpapers.len() + 1;
+                let upload_badge = container(svg(icons::upload_icon("#e5dcef")).width(17).height(17))
+                    .width(34)
+                    .height(34)
+                    .center_x(34)
+                    .center_y(34)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 1.0,
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                        },
+                        ..Default::default()
+                    });
+                let import_wp_btn = button(
+                    container(
+                        column![
+                            upload_badge,
+                            text(format!("+ {}", i18n::t(lang, "Import", "Importa")))
+                                .size(13)
+                                .font(theme::font_bold())
+                                .color(Color::WHITE),
+                            text(i18n::t(lang, "Local file", "File locale"))
+                                .size(11.5)
+                                .color(theme::TEXT_MUTED),
+                        ]
+                        .spacing(5)
+                        .align_x(Alignment::Center),
+                    )
+                    .width(116)
+                    .height(thumb_h)
+                    .center_x(116)
+                    .center_y(thumb_h),
+                )
+                .padding(0)
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if imp_wp_focus || hov {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 12.0.into(),
+                            width: if imp_wp_focus { 2.2 } else { 1.2 },
+                            color: if imp_wp_focus {
+                                Color::WHITE
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.24)
+                            },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::ImportWallpaperDialog);
+
+                container(
+                    row![thumbs, Space::with_width(Length::Fill), find_btn, import_wp_btn]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_y(Length::Fill)
+                .into()
+            }
+
+            // Card 2: Categories — M1-B Solid Inverted Two-Line Pills + Separate White Focus Ring
+            2 => {
+                let mut cat_row = row![].spacing(8).align_y(Alignment::Center);
+                let game_singular = i18n::t(lang, "game", "gioco");
+                let games_plural = i18n::t(lang, "games", "giochi");
+                for (idx, cat) in app.config.ui.categories.iter().enumerate() {
+                    let in_cat = cat.game_ids.contains(&game.id);
+                    let c_focused = app.manage_focus_idx == idx;
+                    let game_count = cat.game_ids.len();
+                    let count_str = format!(
+                        "{game_count} {}",
+                        if game_count == 1 {
+                            game_singular
+                        } else {
+                            games_plural
+                        }
+                    );
+
+                    let chip_btn = button(
+                        column![
+                            text(&cat.name)
+                                .size(13)
+                                .font(theme::font_bold())
+                                .color(if in_cat {
+                                    Color::from_rgb(0.102, 0.078, 0.137)
+                                } else if c_focused {
+                                    Color::WHITE
+                                } else {
+                                    Color::from_rgb(0.561, 0.510, 0.639)
+                                }),
+                            text(count_str)
+                                .size(12)
+                                .font(if in_cat {
+                                    theme::font_bold()
+                                } else {
+                                    theme::font_semibold()
+                                })
+                                .color(if in_cat {
+                                    Color::from_rgb(0.204, 0.153, 0.282)
+                                } else {
+                                    Color::from_rgb(0.424, 0.380, 0.490)
+                                }),
+                        ]
+                        .spacing(2)
+                        .align_x(Alignment::Start),
+                    )
+                    .height(Length::Fixed(60.0))
+                    .padding([10, 18])
+                    .style(move |_, status| {
+                        let hov = matches!(status, iced::widget::button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if in_cat {
+                                pal.accent_bright
+                            } else if hov {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.07)
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.03)
+                            })),
+                            text_color: Color::WHITE,
+                            border: Border {
+                                radius: 14.0.into(),
+                                width: if in_cat { 1.4 } else { 1.0 },
+                                color: if in_cat {
+                                    Color::from_rgb(0.941, 0.894, 0.996)
+                                } else {
+                                    Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+                                },
+                            },
+                            shadow: if in_cat {
+                                iced::Shadow {
+                                    color: Color::from_rgba(
+                                        pal.accent_bright.r,
+                                        pal.accent_bright.g,
+                                        pal.accent_bright.b,
+                                        0.26,
+                                    ),
+                                    offset: iced::Vector::new(0.0, 4.0),
+                                    blur_radius: 14.0,
+                                }
+                            } else {
+                                iced::Shadow::default()
+                            },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(Message::ToggleGameInCategory(
+                        cat.id.clone(),
+                        game.id.clone(),
+                    ));
+
+                    let chip_wrap = container(chip_btn).padding(3).style(move |_| container::Style {
+                        border: Border {
+                            radius: 17.0.into(),
+                            width: 2.0,
+                            color: if c_focused {
+                                Color::WHITE
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        },
+                        ..Default::default()
+                    });
+                    cat_row = cat_row.push(chip_wrap);
+                }
+
+                let new_cat_focused = app.manage_focus_idx == app.config.ui.categories.len();
+                let new_btn = button(
+                    column![
+                        text(format!("+ {}", i18n::t(lang, "New", "Nuova")))
+                            .size(13)
+                            .font(theme::font_bold())
+                            .color(pal.accent_bright),
+                        text(i18n::t(lang, "Category", "Categoria"))
+                            .size(12)
+                            .font(theme::font_semibold())
+                            .color(Color::from_rgb(0.518, 0.471, 0.588)),
+                    ]
+                    .spacing(2)
+                    .align_x(Alignment::Start),
+                )
+                .height(Length::Fixed(60.0))
+                .padding([10, 18])
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if new_cat_focused {
+                            Color::from_rgb(0.173, 0.137, 0.231)
+                        } else if hov {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+                        } else {
+                            Color::TRANSPARENT
+                        })),
+                        text_color: pal.accent_bright,
+                        border: Border {
+                            radius: 14.0.into(),
+                            width: 1.2,
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.24),
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::OpenKeyboard(KeyboardTarget::NewCategory));
+
+                let new_wrap = container(new_btn).padding(3).style(move |_| container::Style {
+                    border: Border {
+                        radius: 17.0.into(),
+                        width: 2.0,
+                        color: if new_cat_focused {
+                            Color::WHITE
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    },
+                    ..Default::default()
+                });
+                cat_row = cat_row.push(new_wrap);
+
+                let cat_scroll = scrollable(cat_row.padding([2, 2]))
+                    .direction(iced::widget::scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::new()
+                            .width(0)
+                            .margin(0)
+                            .scroller_width(0),
+                    ))
+                    .width(Length::Fill)
+                    .style(|_, _| theme::invisible_scrollable_style());
+
+                container(cat_scroll)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into()
+            }
+
+            // Card 3: Game & Files — R3 Two-Line Compact Action Tiles + Subtle Danger Hide Tile
+            _ => {
+                let rename_focused = app.manage_focus_idx == 0;
+                let rename_btn = button(
+                    row![
+                        svg(icons::rename_icon()).width(16).height(16),
+                        column![
+                            text(i18n::t(lang, "Rename", "Rinomina"))
+                                .size(13)
+                                .font(theme::font_bold())
+                                .color(Color::WHITE),
+                            text(i18n::t(lang, "Edit display title", "Modifica titolo"))
+                                .size(11.5)
+                                .color(Color::from_rgb(0.68, 0.63, 0.76)),
+                        ]
+                        .spacing(2),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fixed(60.0))
+                .padding([10, 18])
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if rename_focused {
+                            Color::from_rgb(0.173, 0.137, 0.231)
+                        } else if hov {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.04)
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 13.0.into(),
+                            width: 1.0,
+                            color: if hov {
+                                Color::from_rgba(pal.accent_bright.r, pal.accent_bright.g, pal.accent_bright.b, 0.55)
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                            },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::OpenKeyboard(KeyboardTarget::RenameGame(
+                    game.id.clone(),
+                )));
+                let rename_tile = container(rename_btn).padding(3).style(move |_| container::Style {
+                    border: Border {
+                        radius: 16.0.into(),
+                        width: 2.0,
+                        color: if rename_focused {
+                            Color::WHITE
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    },
+                    ..Default::default()
+                });
+
+                let folder_focused = app.manage_focus_idx == 1;
+                let folder_sub = if game.installed && game.install_dir.is_some() {
+                    i18n::t(lang, "Open game files ↗", "Apri cartella ↗")
+                } else {
+                    i18n::t(lang, "Not installed", "Non installato")
+                };
+                let folder_btn = button(
+                    row![
+                        svg(icons::folder_icon()).width(16).height(16),
+                        column![
+                            text(i18n::t(lang, "Install Folder", "Cartella"))
+                                .size(13)
+                                .font(theme::font_bold())
+                                .color(Color::WHITE),
+                            text(folder_sub)
+                                .size(11.5)
+                                .color(Color::from_rgb(0.68, 0.63, 0.76)),
+                        ]
+                        .spacing(2),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fixed(60.0))
+                .padding([10, 18])
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if folder_focused {
+                            Color::from_rgb(0.173, 0.137, 0.231)
+                        } else if hov {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.04)
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 13.0.into(),
+                            width: 1.0,
+                            color: if hov {
+                                Color::from_rgba(pal.accent_bright.r, pal.accent_bright.g, pal.accent_bright.b, 0.55)
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                            },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::OpenInstallFolder);
+                let folder_tile = container(folder_btn).padding(3).style(move |_| container::Style {
+                    border: Border {
+                        radius: 16.0.into(),
+                        width: 2.0,
+                        color: if folder_focused {
+                            Color::WHITE
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    },
+                    ..Default::default()
+                });
+
+                // Smaller subtle orange/amber Hide pill on the far right
+                let hide_focused = app.manage_focus_idx == 2;
+                let hide_btn = button(
+                    row![
+                        svg(icons::eye_off_icon("#fcd34d")).width(14).height(14),
+                        text(i18n::t(lang, "Hide", "Nascondi"))
+                            .size(12.5)
+                            .font(theme::font_bold())
+                            .color(Color::from_rgb(0.992, 0.831, 0.302)),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .padding([9, 15])
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if hide_focused || hov {
+                            Color::from_rgba(0.961, 0.620, 0.043, 0.22)
+                        } else {
+                            Color::from_rgba(0.961, 0.620, 0.043, 0.10)
+                        })),
+                        text_color: Color::from_rgb(0.992, 0.831, 0.302),
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 1.0,
+                            color: Color::from_rgba(
+                                0.984,
+                                0.749,
+                                0.141,
+                                if hide_focused || hov { 0.65 } else { 0.35 },
+                            ),
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::RequestHideGame);
+                let hide_tile = container(hide_btn).padding(3).style(move |_| container::Style {
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: 2.0,
+                        color: if hide_focused {
+                            Color::WHITE
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    },
+                    ..Default::default()
+                });
+
+                container(
+                    row![
+                        rename_tile,
+                        folder_tile,
+                        Space::with_width(Length::Fill),
+                        hide_tile,
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_y(Length::Fill)
+                .into()
+            }
+        };
+
+        container(
+            column![tray_header, tray_body]
+                .spacing(10)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(open_tray_h))
+        .padding([14, 18])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.133, 0.110, 0.176))),
+            border: Border {
+                radius: 16.0.into(),
+                width: 1.5,
+                color: pal.accent_bright,
+            },
+            ..Default::default()
+        })
+        .into()
+    };
+
+    column![calm_gallery, bottom_area]
+        .spacing(16)
+        .height(Length::Fill)
+        .into()
+}
+
+fn c3_crop_seg_btn<'a>(
+    label: &'a str,
+    mode: CoverFraming,
+    selected: bool,
+    focused: bool,
+    preset: crate::model::AccentPreset,
+    msg: Message,
+) -> Element<'a, Message> {
+    let pal = theme::palette(preset);
+    let icon_hex = if focused || selected {
+        "#ffffff"
+    } else {
+        "#cabfd8"
+    };
+    let icon = match mode {
+        CoverFraming::Cover => icons::crop_cover_icon(icon_hex),
+        CoverFraming::Top => icons::crop_top_icon(icon_hex),
+        CoverFraming::Contain => icons::crop_contain_icon(icon_hex),
+    };
+    button(
+        row![
+            svg(icon).width(14).height(17),
+            text(label)
+                .size(12.5)
+                .font(theme::font_bold())
+                .color(if selected || focused {
+                    Color::WHITE
+                } else {
+                    theme::TEXT_MUTED
+                }),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 13])
+    .style(move |_, status| {
+        let hovered = matches!(status, iced::widget::button::Status::Hovered);
+        button::Style {
+            background: if focused {
+                Some(Background::Color(Color::from_rgb(0.173, 0.137, 0.231)))
+            } else if selected {
+                Some(Background::Color(Color::from_rgba(0.714, 0.604, 0.796, 0.30)))
+            } else if hovered {
+                Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08)))
+            } else {
+                None
+            },
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 11.0.into(),
+                width: if focused { 1.8 } else if selected { 1.2 } else { 0.0 },
+                color: if focused { Color::WHITE } else { pal.accent_bright },
+            },
+            ..Default::default()
+        }
+    })
+    .on_press(msg)
+    .into()
+}
+
+struct WpHorizontalScrimCanvas;
+
+impl<Message> canvas::Program<Message> for WpHorizontalScrimCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        use iced::widget::canvas::{gradient, Frame};
+        let mut frame = Frame::new(renderer, bounds.size());
+        let scrim = gradient::Linear::new(Point::ORIGIN, Point::new(bounds.width, 0.0))
+            .add_stop(0.0, Color::from_rgba(0.063, 0.047, 0.094, 0.88))
+            .add_stop(0.55, Color::from_rgba(0.063, 0.047, 0.094, 0.36))
+            .add_stop(1.0, Color::from_rgba(0.063, 0.047, 0.094, 0.68));
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), scrim);
+        vec![frame.into_geometry()]
+    }
+}
+
+struct AchBottomEdgeDivider {
+    preset: crate::model::AccentPreset,
+}
+
+impl<Message> canvas::Program<Message> for AchBottomEdgeDivider {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        use iced::widget::canvas::{gradient, Frame, Path};
+        let mut frame = Frame::new(renderer, bounds.size());
+        let pal = theme::palette(self.preset);
+        let fade = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, bounds.height))
+            .add_stop(0.0, Color::TRANSPARENT)
+            .add_stop(0.70, Color::from_rgba(0.075, 0.062, 0.094, 0.82))
+            .add_stop(1.0, Color::from_rgba(0.075, 0.062, 0.094, 0.98));
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), fade);
+
+        let line_grad = gradient::Linear::new(Point::ORIGIN, Point::new(bounds.width, 0.0))
+            .add_stop(0.0, Color::TRANSPARENT)
+            .add_stop(0.20, Color::from_rgba(pal.accent_bright.r, pal.accent_bright.g, pal.accent_bright.b, 0.36))
+            .add_stop(0.80, Color::from_rgba(pal.accent_bright.r, pal.accent_bright.g, pal.accent_bright.b, 0.36))
+            .add_stop(1.0, Color::TRANSPARENT);
+        let rule = Path::rectangle(
+            Point::new(0.0, (bounds.height - 1.5).max(0.0)),
+            Size::new(bounds.width, 1.5),
+        );
+        frame.fill(&rule, line_grad);
+        vec![frame.into_geometry()]
+    }
+}

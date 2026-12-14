@@ -1,0 +1,18 @@
+# Rust build outputs
+/target/
+
+# Portable user data (personal config, custom paths, playtime, cached art, logs)
+/data/
+
+# Release binaries (distributed via GitHub Releases, not git history)
+/*.exe
+
+# Local dev assistant instructions & HTML mockups
+/Gameshelf-INSTRUCTIONS.md
+/mockups/
+
+# OS / editor artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.tmp.*
