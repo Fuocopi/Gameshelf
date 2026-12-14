@@ -4,6 +4,13 @@ A fast, GPU-accelerated Windows game launcher built with Rust and [`iced`](https
 
 ---
 
+## About This Project (AI-Built)
+
+- **100% AI-Generated Code:** Every line of code in Gameshelf is written by an AI coding assistant rather than hand-coded.
+- **My Role (Creator, Designer & Tester):** I direct the project—defining features and UX, reviewing and choosing visual mockups, testing builds (controller feel, layouts, Italian/English localization), spotting bugs, and guiding every iteration.
+
+---
+
 ## Quick Start (For Testers)
 
 > **No Rust installation required:** If you download `Gameshelf.exe` from GitHub Releases, just unzip/place the `.exe` in a folder and launch it directly.
@@ -47,16 +54,20 @@ A fast, GPU-accelerated Windows game launcher built with Rust and [`iced`](https
 - **Add Custom / Switch Game:** Basic shortcut adder places custom executables onto the Switch shelf (full target shelf picker & advanced launcher arguments UI planned).
 - **Release Date Sort:** Basic fallback sorting currently.
 - **In-Game `Hold L3 + R3` Quit Combo:** Works for custom executables and emulators only; Steam and third-party store titles are not force-closed.
-- **Live Download Progress:** Triggering store installs works; a real-time **Downloads** tab/overlay is planned next (`WIP`).
-- **3D Library Environment:** Interactive diorama preview is ready; the live 3D room shelf view is marked `WIP`.
+- **3D Real-Library Environment:** Interactive diorama preview is ready; the live 3D room shelf view is currently in building (`WIP`).
 
-### Planned / Not Yet Implemented
-- **Alternative Home Layouts (`ContinueHero`, `QuickPills`):** Marked `WIP` under Display (`Carousel` is active today).
-- **Controller Rumble / Haptics & Remapping.**
-- **In-Game Achievement Unlock Notifications.**
-- **Full Non-Steam Owned Library & Achievement Sync.**
+### Planned / Currently in Building (`WIP`)
+- **Real-Time Downloads Progress & Section:** Live download progress indicator and dedicated **Downloads** section.
+- **Startup Shelf Selection:** Choose which shelf/category opens automatically when starting Gameshelf.
+- **Custom Emulator & ROM Folders:** Add custom ROM directories, configure per-emulator executable paths, and expand auto-detection.
+- **Automatic Library Scan Schedule:** Background/scheduled library rescans.
+- **Controller Overrides, Deadzone & Rumble / Haptics:** Force Xbox/PlayStation/Switch button prompts, tune stick deadzone, enable controller vibration, and add remapping.
+- **UI Sound Packs:** Switchable controller/UI sound themes (plus optional audio visualizer).
+- **In-Game Achievement Pop-Ups:** Live corner notifications when unlocking achievements while playing.
+- **Library Backup & Save Game Manager:** Export/restore Gameshelf settings, custom categories, artwork, and game save folders.
+- **Alternative Home Layouts (`ContinueHero`, `QuickPills`):** Selectable home views under Display (`Carousel` is active today).
+- **Full Non-Steam Owned Library & Achievement Sync:** Cloud library and achievements across Epic, GOG, Ubisoft, EA App, and Xbox.
 - **Auto-Sync Store Collections & Smart Filter Presets.**
-- **Save Game Backup Manager UI & Audio Visualizer.**
 
 ---
 
