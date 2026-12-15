@@ -3,14 +3,17 @@ use crate::model::ControllerBrand;
 use gilrs::{Axis, Button, Event, EventType, Gilrs};
 use iced::futures::stream;
 use iced::Subscription;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+pub static COVER_CROP_MODE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub enum GamepadMsg {
     BrandDetected(ControllerBrand),
     ConnectionChanged(bool),
     Nav(NavButton),
+    StickZoom(f32),
     QuitComboTriggered,
 }
 
@@ -66,6 +69,8 @@ pub fn subscription() -> Subscription<GamepadMsg> {
 
                 let mut stick_x: f32 = 0.0;
                 let mut stick_y: f32 = 0.0;
+                let mut r_stick_y: f32 = 0.0;
+                let mut last_zoom_sent = Instant::now();
                 let mut dpad_dir: Option<NavButton> = None;
                 let mut held_dir: Option<NavButton> = None;
                 let mut hold_started = Instant::now();
@@ -141,6 +146,7 @@ pub fn subscription() -> Subscription<GamepadMsg> {
                             }
                             EventType::AxisChanged(Axis::LeftStickX, v, _) => stick_x = v,
                             EventType::AxisChanged(Axis::LeftStickY, v, _) => stick_y = v,
+                            EventType::AxisChanged(Axis::RightStickY, v, _) => r_stick_y = v,
                             _ => {}
                         }
                     }
@@ -168,9 +174,27 @@ pub fn subscription() -> Subscription<GamepadMsg> {
                         continue;
                     }
 
-                    // Unified fast accelerating directional repeat (D-pad + Left Stick)
+                    // Controller sticks -> Zoom strictly when Cover Framing mode is active
+                    let crop_mode = COVER_CROP_MODE.load(Ordering::Relaxed);
+                    if crop_mode {
+                        let zoom_axis = if r_stick_y.abs() >= stick_y.abs() {
+                            r_stick_y
+                        } else {
+                            stick_y
+                        };
+                        if zoom_axis.abs() > 0.28
+                            && last_zoom_sent.elapsed() >= Duration::from_millis(36)
+                        {
+                            last_zoom_sent = Instant::now();
+                            let _ = tx.send(GamepadMsg::StickZoom(zoom_axis * 0.06));
+                        }
+                    }
+
+                    // Unified fast accelerating directional repeat (D-pad + Left Stick; D-pad only in crop mode so stick zooms cleanly)
                     let dead = 0.56;
-                    let stick_dir = if stick_x.abs() > stick_y.abs() {
+                    let stick_dir = if crop_mode {
+                        None
+                    } else if stick_x.abs() > stick_y.abs() {
                         if stick_x > dead {
                             Some(NavButton::Right)
                         } else if stick_x < -dead {

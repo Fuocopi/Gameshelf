@@ -6,11 +6,208 @@ use crate::model::{
 use crate::scanners;
 use crate::state::{GameshelfApp, Message};
 use crate::theme::{self, GradientProgressBar};
-use crate::ui::prompts::{self, PromptBtn};
+use crate::ui::{default_art, prompts::{self, PromptBtn}};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::tree::{State, Tag, Tree};
+use iced::advanced::{mouse, renderer, Clipboard, Shell, Widget};
+use iced::event::{self, Event};
 use iced::widget::{
     button, canvas, column, container, image, mouse_area, row, scrollable, stack, svg, text, Space,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Point, Rectangle, Renderer, Size, Theme};
+
+#[derive(Debug, Default)]
+struct CropDragState {
+    dragging: bool,
+    last_pos: Point,
+}
+
+struct CoverInteractiveFrame<'a> {
+    child: Element<'a, Message>,
+    w: f32,
+    h: f32,
+    active: bool,
+}
+
+impl<'a> Widget<Message, Theme, Renderer> for CoverInteractiveFrame<'a> {
+    fn tag(&self) -> Tag {
+        Tag::of::<CropDragState>()
+    }
+
+    fn state(&self) -> State {
+        State::new(CropDragState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.child)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.child));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.w), Length::Fixed(self.h))
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let child_limits = layout::Limits::new(Size::ZERO, Size::new(self.w, self.h));
+        let child_node = self
+            .child
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, &child_limits);
+        layout::Node::with_children(limits.resolve(Length::Fixed(self.w), Length::Fixed(self.h), child_node.size()), vec![child_node])
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        let state = tree.state.downcast_mut::<CropDragState>();
+        if !self.active {
+            state.dragging = false;
+            if let Some(child_layout) = layout.children().next() {
+                return self.child.as_widget_mut().on_event(
+                    &mut tree.children[0],
+                    event,
+                    child_layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            }
+            return event::Status::Ignored;
+        }
+        match &event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(pos) = cursor.position_over(layout.bounds()) {
+                    state.dragging = true;
+                    state.last_pos = pos;
+                    return event::Status::Captured;
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if state.dragging {
+                    state.dragging = false;
+                    return event::Status::Captured;
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) if state.dragging => {
+                let dx_px = position.x - state.last_pos.x;
+                let dy_px = position.y - state.last_pos.y;
+                state.last_pos = *position;
+                if dx_px.abs() > 0.2 || dy_px.abs() > 0.2 {
+                    let denom_x = (self.w * 0.45).max(40.0);
+                    let denom_y = (self.h * 0.45).max(40.0);
+                    shell.publish(Message::AdjustCoverCrop {
+                        dz: 0.0,
+                        dx: dx_px / denom_x,
+                        dy: dy_px / denom_y,
+                    });
+                }
+                return event::Status::Captured;
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                if cursor.is_over(layout.bounds()) {
+                    let dz = match delta {
+                        mouse::ScrollDelta::Lines { y, .. } => y * 0.12,
+                        mouse::ScrollDelta::Pixels { y, .. } => (y / 120.0) * 0.12,
+                    };
+                    if dz.abs() > 0.001 {
+                        shell.publish(Message::AdjustCoverCrop {
+                            dz,
+                            dx: 0.0,
+                            dy: 0.0,
+                        });
+                    }
+                    return event::Status::Captured;
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(child_layout) = layout.children().next() {
+            return self.child.as_widget_mut().on_event(
+                &mut tree.children[0],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+        event::Status::Ignored
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<CropDragState>();
+        if !self.active {
+            return mouse::Interaction::None;
+        }
+        if state.dragging {
+            return mouse::Interaction::Grabbing;
+        }
+        if cursor.is_over(layout.bounds()) {
+            return mouse::Interaction::Grab;
+        }
+        if let Some(child_layout) = layout.children().next() {
+            return self.child.as_widget().mouse_interaction(
+                &tree.children[0],
+                child_layout,
+                cursor,
+                viewport,
+                renderer,
+            );
+        }
+        mouse::Interaction::default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.child.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+}
 
 pub fn filtered_sorted_achievements<'a>(
     app: &'a GameshelfApp,
@@ -89,10 +286,12 @@ pub fn view(app: &GameshelfApp, tab: DetailsTab) -> Element<'_, Message> {
                 .content_fit(ContentFit::Fill)
                 .into()
         } else {
-            Space::with_height(hero_h).into()
+            let g_pal = default_art::resolve_palette(app, game);
+            default_art::wallpaper_view(game, g_pal, lang, true)
         }
     } else {
-        Space::with_height(hero_h).into()
+        let g_pal = default_art::resolve_palette(app, game);
+        default_art::wallpaper_view(game, g_pal, lang, true)
     };
 
     // Standalone theme-colored favorite star (filled with theme accent, zero yellow/glow)
@@ -1537,7 +1736,8 @@ fn view_manage_m2<'a>(
     let cov_w = (cov_h * ratio).round();
     let cover_radius = ((app.config.appearance.radius as f32) * (cov_w / 260.0)).clamp(4.0, 28.0);
 
-    let cover_handle = app.cover_handles.get(&(game.id.clone(), !game.installed));
+    let desat = !game.installed;
+    let cover_handle = app.cover_handles.get(&(game.id.clone(), desat));
     let has_cover_img = cover_handle.is_some();
     let cover_img: Element<'_, Message> = if let Some(handle) = cover_handle {
         image(handle.clone())
@@ -1546,24 +1746,55 @@ fn view_manage_m2<'a>(
             .content_fit(ContentFit::Fill)
             .opacity(if hidden { 0.45 } else { 1.0_f32 })
             .into()
+    } else if (game.cover_path.is_some()
+        && !app.failed_covers.contains(&(game.id.clone(), desat)))
+        || app.loading_covers.contains(&(game.id.clone(), desat))
+    {
+        container(Space::new(cov_w, cov_h))
+            .width(cov_w)
+            .height(cov_h)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    0.071,
+                    0.055,
+                    0.098,
+                    if hidden { 0.45 } else { 1.0 },
+                ))),
+                border: Border {
+                    radius: cover_radius.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
     } else {
-        container(
-            text(&game.title)
-                .size(14)
-                .font(theme::font_bold())
-                .color(theme::TEXT_MUTED)
-                .align_x(Alignment::Center),
+        let g_pal = default_art::resolve_palette(app, game);
+        default_art::cover_view(
+            game,
+            g_pal,
+            lang,
+            cov_w,
+            cov_h,
+            cover_radius,
+            if hidden { 0.45 } else { 1.0 },
+            false,
         )
-        .width(cov_w)
-        .height(cov_h)
-        .padding(14)
-        .center_x(cov_w)
-        .center_y(cov_h)
-        .style(|_| theme::subtle_card_style())
-        .into()
     };
 
-    let cover_frame = container(cover_img)
+    let crop = app
+        .config
+        .ui
+        .cover_crops
+        .get(&game.id)
+        .copied()
+        .unwrap_or_default()
+        .clamped();
+    let cover_border_color = if app.cover_crop_editing {
+        pal.accent_bright
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.78)
+    };
+    let cover_frame_inner = container(cover_img)
         .width(cov_w)
         .height(cov_h)
         .clip(true)
@@ -1575,11 +1806,64 @@ fn view_manage_m2<'a>(
             },
             border: Border {
                 radius: cover_radius.into(),
-                width: 2.0,
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.78),
+                width: if app.cover_crop_editing { 2.6 } else { 2.0 },
+                color: cover_border_color,
             },
             ..Default::default()
         });
+
+    let cover_frame: Element<'_, Message> = if active_card_idx == 0 && app.manage_card_open {
+        let interactive: Element<'_, Message> = Element::new(CoverInteractiveFrame {
+            child: cover_frame_inner.into(),
+            w: cov_w,
+            h: cov_h,
+            active: app.cover_crop_editing,
+        });
+        if app.cover_crop_editing {
+            let hint_txt = i18n::t(
+                lang,
+                "Arrows Move · Stick Zoom · Y Reset · X Done",
+                "Frecce Muovi · Stick Zoom · Y Reset · X Fine",
+            );
+            let hint_pill = container(
+                text(hint_txt)
+                    .size(10.5)
+                    .font(theme::font_bold())
+                    .color(Color::WHITE),
+            )
+            .padding([4, 10])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    pal.accent.r * 0.45,
+                    pal.accent.g * 0.45,
+                    pal.accent.b * 0.55,
+                    0.92,
+                ))),
+                border: Border {
+                    radius: 999.0.into(),
+                    width: 1.0,
+                    color: pal.accent_bright,
+                },
+                ..Default::default()
+            });
+            stack![
+                interactive,
+                container(hint_pill)
+                    .width(cov_w)
+                    .height(cov_h)
+                    .align_y(Alignment::End)
+                    .align_x(Alignment::Center)
+                    .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 8.0, left: 0.0 }),
+            ]
+            .width(cov_w)
+            .height(cov_h)
+            .into()
+        } else {
+            interactive
+        }
+    } else {
+        cover_frame_inner.into()
+    };
 
     let active_card_title = match active_card_idx {
         0 => i18n::t(lang, "Cover Art", "Copertina"),
@@ -1935,10 +2219,116 @@ fn view_manage_m2<'a>(
                 });
 
                 let mut cover_row = row![import_btn, crop_dial]
-                    .spacing(14)
+                    .spacing(12)
                     .align_y(Alignment::Center);
 
-                let rst_focused = has_custom_cover && app.manage_focus_idx == 4;
+                // C1 Minimal Crop Editor toggle (X key · Stick Zoom + Arrow Pan) & Reset Crop
+                let crop_focused = app.manage_focus_idx == 4;
+                let crop_active = app.cover_crop_editing;
+                let crop_zoom_pct = (crop.zoom * 100.0).round() as u32;
+                let crop_btn_lbl = if crop_active {
+                    format!(
+                        "{} · {}%",
+                        i18n::t(lang, "FRAMING", "INQUADRA"),
+                        crop_zoom_pct
+                    )
+                } else {
+                    format!(
+                        "{} · {}%",
+                        i18n::t(lang, "ZOOM / PAN", "ZOOM / SPOSTA"),
+                        crop_zoom_pct
+                    )
+                };
+                let x_key_el: Element<'_, Message> = if crop_active || crop_focused {
+                    text(prompts::btn_label(app.controller_brand, PromptBtn::X))
+                        .size(13.0)
+                        .font(theme::font_bold())
+                        .color(Color::from_rgb(0.10, 0.08, 0.14))
+                        .into()
+                } else {
+                    prompts::btn_text(app.controller_brand, PromptBtn::X, pal.accent_bright, 13.0)
+                };
+                let crop_edit_btn = button(
+                    row![
+                        x_key_el,
+                        text(crop_btn_lbl)
+                            .size(12.5)
+                            .font(theme::font_bold())
+                            .color(if crop_active || crop_focused {
+                                Color::from_rgb(0.10, 0.08, 0.14)
+                            } else {
+                                Color::from_rgb(0.86, 0.92, 1.0)
+                            }),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .padding([9, 15])
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if crop_active || crop_focused {
+                            pal.accent_bright
+                        } else if hov {
+                            Color::from_rgba(0.541, 0.722, 0.984, 0.24)
+                        } else {
+                            Color::from_rgba(0.541, 0.722, 0.984, 0.14)
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: if crop_focused || crop_active { 1.8 } else { 1.4 },
+                            color: if crop_focused || crop_active {
+                                Color::WHITE
+                            } else {
+                                Color::from_rgba(0.541, 0.722, 0.984, 0.55)
+                            },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::ToggleCoverCropEdit);
+
+                let has_crop = !crop.is_default();
+                let rst_crop_focused = has_crop && app.manage_focus_idx == 5;
+                let reset_crop_btn = button(
+                    text(i18n::t(lang, "Reset Crop", "Centra"))
+                        .size(12.5)
+                        .font(theme::font_bold())
+                        .color(if !has_crop {
+                            Color::from_rgba(0.66, 0.62, 0.74, 0.45)
+                        } else if rst_crop_focused {
+                            Color::from_rgb(0.10, 0.08, 0.14)
+                        } else {
+                            Color::from_rgb(0.84, 0.80, 0.90)
+                        }),
+                )
+                .padding([9, 14])
+                .style(move |_, _| button::Style {
+                    background: Some(Background::Color(if !has_crop {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.025)
+                    } else if rst_crop_focused {
+                        pal.accent_bright
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: if rst_crop_focused { 1.8 } else { 1.0 },
+                        color: if rst_crop_focused {
+                            Color::WHITE
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                        },
+                    },
+                    ..Default::default()
+                })
+                .on_press_maybe(has_crop.then_some(Message::ResetCoverCrop));
+
+                cover_row = cover_row.push(crop_edit_btn).push(reset_crop_btn);
+
+                let rst_focused = has_custom_cover && app.manage_focus_idx == 6;
                 let reset_icon_hex = if !has_custom_cover {
                     "#6d6678"
                 } else if rst_focused {

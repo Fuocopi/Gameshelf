@@ -7,7 +7,7 @@ use crate::model::{
 use crate::state::{GameshelfApp, Message};
 use crate::theme;
 use crate::ui::prompts::{self, PromptBtn};
-use iced::widget::{button, container, row, svg, text, Space};
+use iced::widget::{button, column, container, row, svg, text, Space};
 use iced::{Alignment, Background, Border, Color, Element, Length};
 
 pub fn format_clock_display<Tz: chrono::TimeZone>(
@@ -67,34 +67,215 @@ where
     }
 }
 
-pub fn render_clock_widget<'a>(ap: &AppearanceConfig, lang: Lang) -> Element<'a, Message> {
-    let now_str = format_clock_display(ap, lang, &chrono::Local::now());
+pub fn render_clock_widget<'a>(
+    ap: &AppearanceConfig,
+    lang: Lang,
+    wave_time: f32,
+) -> Element<'a, Message> {
+    let dt = chrono::Local::now();
+    let now_str = format_clock_display(ap, lang, &dt);
+    let pal = theme::palette(ap.accent);
     let font_sz = match ap.clock_size {
         ClockSize::Small => 13.5,
         ClockSize::Medium => 16.5,
         ClockSize::Large => 21.0,
     };
-    let label = text(now_str)
-        .size(font_sz)
-        .font(theme::font_bold())
-        .color(match ap.clock_style {
-            ClockStyle::Pill => Color::from_rgb(0.92, 0.89, 0.96),
-            ClockStyle::Plain => Color::from_rgb(0.95, 0.92, 0.98),
-        });
+    let time_only = format_clock_display(
+        &AppearanceConfig {
+            clock_date_mode: ClockDateMode::Off,
+            ..ap.clone()
+        },
+        lang,
+        &dt,
+    );
+    let date_only = if ap.clock_date_mode == ClockDateMode::Off {
+        String::new()
+    } else {
+        now_str
+            .split("  ·  ")
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+
     match ap.clock_style {
-        ClockStyle::Pill => container(label)
-            .padding([8, 16])
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.13, 0.11, 0.16, 0.56))),
+        ClockStyle::Plain => container(
+            text(now_str)
+                .size(font_sz)
+                .font(theme::font_bold())
+                .color(Color::from_rgb(0.95, 0.92, 0.98)),
+        )
+        .padding([6, 10])
+        .into(),
+        ClockStyle::Pill => container(
+            text(now_str)
+                .size(font_sz)
+                .font(theme::font_bold())
+                .color(Color::from_rgb(0.92, 0.89, 0.96)),
+        )
+        .padding([8, 16])
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.13, 0.11, 0.16, 0.62))),
+            border: Border {
+                radius: 999.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.15),
+            },
+            ..Default::default()
+        })
+        .into(),
+        ClockStyle::GlassCard => {
+            let bar = container(Space::with_width(3.5).height(if date_only.is_empty() {
+                font_sz + 4.0
+            } else {
+                font_sz + 18.0
+            }))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(pal.accent_bright)),
                 border: Border {
                     radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let mut txt_col = column![text(time_only)
+                .size(font_sz + 1.5)
+                .font(theme::font_bold())
+                .color(Color::WHITE)]
+            .spacing(1);
+            if !date_only.is_empty() {
+                txt_col = txt_col.push(
+                    text(date_only)
+                        .size((font_sz - 5.0).max(10.0))
+                        .font(theme::font_semibold())
+                        .color(pal.accent_bright),
+                );
+            }
+            container(row![bar, txt_col].spacing(9).align_y(Alignment::Center))
+                .padding([7, 14])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.10, 0.08, 0.15, 0.78))),
+                    border: Border {
+                        radius: 10.0.into(),
+                        width: 1.0,
+                        color: Color::from_rgba(
+                            pal.accent_bright.r,
+                            pal.accent_bright.g,
+                            pal.accent_bright.b,
+                            0.36,
+                        ),
+                    },
+                    ..Default::default()
+                })
+                .into()
+        }
+        ClockStyle::MonoTech => {
+            let line = if date_only.is_empty() {
+                time_only
+            } else {
+                format!("{time_only} // {}", date_only.to_ascii_uppercase())
+            };
+            container(
+                text(line)
+                    .size((font_sz - 1.0).max(12.0))
+                    .font(theme::font_bold())
+                    .color(Color::from_rgb(0.49, 0.89, 0.77)),
+            )
+            .padding([6, 13])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.05, 0.04, 0.08, 0.88))),
+                border: Border {
+                    radius: 6.0.into(),
                     width: 1.0,
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                    color: Color::from_rgba(0.49, 0.89, 0.77, 0.45),
                 },
                 ..Default::default()
             })
-            .into(),
-        ClockStyle::Plain => container(label).padding([6, 10]).into(),
+            .into()
+        }
+        ClockStyle::EditorialSplit => {
+            let (hh, rest) = time_only
+                .split_once(':')
+                .map(|(h, r)| (h.to_string(), format!(":{r}")))
+                .unwrap_or((time_only.clone(), String::new()));
+            let rhs = if date_only.is_empty() {
+                column![text(rest)
+                    .size((font_sz - 2.0).max(11.0))
+                    .font(theme::font_bold())
+                    .color(Color::WHITE)]
+            } else {
+                column![
+                    text(rest)
+                        .size((font_sz - 2.0).max(11.0))
+                        .font(theme::font_bold())
+                        .color(Color::WHITE),
+                    text(date_only)
+                        .size((font_sz - 5.5).max(9.5))
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(1)
+            };
+            container(
+                row![
+                    text(hh)
+                        .size(font_sz + 8.0)
+                        .font(theme::font_bold())
+                        .color(pal.accent_bright),
+                    rhs,
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 14])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.08, 0.06, 0.13, 0.72))),
+                border: Border {
+                    radius: 12.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                },
+                ..Default::default()
+            })
+            .into()
+        }
+        ClockStyle::AccentPulse => {
+            let pulse = 0.45 + 0.55 * ((wave_time * 3.0).sin() * 0.5 + 0.5);
+            let dot = container(Space::with_width(8).height(8)).style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.49, 0.89, 0.77, pulse))),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            container(
+                row![
+                    dot,
+                    text(now_str)
+                        .size(font_sz)
+                        .font(theme::font_bold())
+                        .color(Color::WHITE),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 15])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.09, 0.06, 0.14, 0.84))),
+                border: Border {
+                    radius: 999.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(
+                        pal.accent_bright.r,
+                        pal.accent_bright.g,
+                        pal.accent_bright.b,
+                        0.42,
+                    ),
+                },
+                ..Default::default()
+            })
+            .into()
+        }
     }
 }
 
@@ -276,7 +457,7 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         settings_msg,
     );
 
-    let clock_el = || render_clock_widget(&app.config.appearance, lang);
+    let clock_el = || render_clock_widget(&app.config.appearance, lang, app.wave_time);
     let left_badge: Element<'_, Message> =
         if app.config.appearance.show_clock && app.config.appearance.clock_position == ClockPosition::TopLeft {
             clock_el()

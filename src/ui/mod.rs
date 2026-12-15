@@ -1,3 +1,4 @@
+pub mod default_art;
 pub mod details;
 pub mod intro;
 pub mod keyboard;
@@ -42,7 +43,16 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
 
     let backdrop_layer: Element<'_, Message> = match app.config.appearance.backdrop_mode {
         BackdropMode::Game => {
-            let mut bg_stack = stack![default_theme_bg];
+            let mut bg_stack = if app.backdrop.is_none() && app.prev_backdrop.is_none() {
+                if let Some(fg) = app.current_game() {
+                    let pal = default_art::resolve_palette(app, fg);
+                    stack![default_art::wallpaper_view(fg, pal, lang, false)]
+                } else {
+                    stack![default_theme_bg]
+                }
+            } else {
+                stack![default_theme_bg]
+            };
             let has_next = app.backdrop.is_some();
             if let Some((_, prev_h)) = &app.prev_backdrop {
                 bg_stack = bg_stack.push(
@@ -106,6 +116,9 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         }
         ActiveModal::Search => {
             layers = layers.push(search::view(app));
+        }
+        ActiveModal::PcScan => {
+            layers = layers.push(onboarding::pc_scan_modal(app));
         }
     }
 
@@ -188,7 +201,11 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
     {
         let clk_wrap = column![
             Space::with_height(Length::Fill),
-            container(topbar::render_clock_widget(&app.config.appearance, lang))
+            container(topbar::render_clock_widget(
+                &app.config.appearance,
+                lang,
+                app.wave_time,
+            ))
                 .width(Length::Fill)
                 .align_x(Alignment::End)
                 .padding(iced::Padding {

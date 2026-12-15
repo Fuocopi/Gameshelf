@@ -70,6 +70,40 @@ pub enum CoverFraming {
     Top,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CoverCrop {
+    pub zoom: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
+impl Default for CoverCrop {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+        }
+    }
+}
+
+impl CoverCrop {
+    pub fn clamped(self) -> Self {
+        Self {
+            zoom: self.zoom.clamp(1.0, 2.5),
+            offset_x: self.offset_x.clamp(-1.0, 1.0),
+            offset_y: self.offset_y.clamp(-1.0, 1.0),
+        }
+    }
+
+    pub fn is_default(self) -> bool {
+        (self.zoom - 1.0).abs() < 0.01
+            && self.offset_x.abs() < 0.01
+            && self.offset_y.abs() < 0.01
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SortMode {
@@ -327,6 +361,8 @@ pub struct CustomGameConfig {
     pub exe: String,
     pub args: String,
     pub shelf: String,
+    #[serde(default)]
+    pub icon_path: Option<String>,
 }
 
 impl Default for CustomGameConfig {
@@ -336,7 +372,34 @@ impl Default for CustomGameConfig {
             title: String::new(),
             exe: String::new(),
             args: String::new(),
-            shelf: "sw".to_string(),
+            shelf: "pc".to_string(),
+            icon_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomEmulatorConfig {
+    pub id: String,
+    pub name: String,
+    pub console_id: String,
+    pub exe_path: String,
+    pub rom_dirs: Vec<String>,
+    pub args_template: String,
+    pub rom_exts: Vec<String>,
+}
+
+impl Default for CustomEmulatorConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            console_id: "sw".to_string(),
+            exe_path: String::new(),
+            rom_dirs: Vec::new(),
+            args_template: "\"{rom}\"".to_string(),
+            rom_exts: Vec::new(),
         }
     }
 }
@@ -346,6 +409,8 @@ impl Default for CustomGameConfig {
 pub struct EmulatorSettings {
     pub auto_detect: bool,
     pub extra_dirs: Vec<String>,
+    #[serde(default)]
+    pub custom_emulators: Vec<CustomEmulatorConfig>,
 }
 
 impl Default for EmulatorSettings {
@@ -353,6 +418,7 @@ impl Default for EmulatorSettings {
         Self {
             auto_detect: true,
             extra_dirs: Vec::new(),
+            custom_emulators: Vec::new(),
         }
     }
 }
@@ -390,6 +456,10 @@ pub enum ClockStyle {
     Plain,
     #[default]
     Pill,
+    GlassCard,
+    MonoTech,
+    EditorialSplit,
+    AccentPulse,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -569,6 +639,8 @@ pub struct UiConfig {
     pub hidden: Vec<String>,
     pub renamed: HashMap<String, String>,
     pub cover_frames: HashMap<String, CoverFraming>,
+    #[serde(default)]
+    pub cover_crops: HashMap<String, CoverCrop>,
     pub custom_covers: HashMap<String, String>,
     pub sorts: HashMap<String, SortMode>,
     pub filters: HashMap<String, FilterMode>,
@@ -795,12 +867,49 @@ pub enum KeyboardTarget {
     RenameCategory(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamePalette {
+    pub primary: [u8; 3],
+    pub highlight: [u8; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CachedGameMeta {
+    pub info: GameInfo,
+    pub palette: Option<GamePalette>,
+    pub fetched_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PcScanKind {
+    StandaloneGame,
+    Emulator {
+        console_id: String,
+        console_name: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PcScanCandidate {
+    pub id: String,
+    pub title: String,
+    pub exe_path: String,
+    pub args: String,
+    pub kind: PcScanKind,
+    pub source_label: String,
+    pub rom_dirs: Vec<String>,
+    pub rom_count: usize,
+    pub selected: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
     Details(DetailsTab),
     Studio(StudioTab),
     Search,
+    PcScan,
     Keyboard(KeyboardTarget),
     Launching,
 }

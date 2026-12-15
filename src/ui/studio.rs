@@ -49,7 +49,7 @@ pub enum StudioItem {
     RestoreHiddenGames,
     // Emulators & Scan
     EmulatorsAndScan,
-    CustomRomFoldersPlanned,
+    CustomRomFolders,
     AutoScanSchedulePlanned,
     // Downloads
     DownloadsTrackerPlanned,
@@ -70,6 +70,7 @@ pub enum StudioItem {
     // Performance & Launch
     PauseWhilePlaying,
     SteamLaunchBehavior,
+    PerformanceImpactPlanned,
     // Setup & Data
     SetupAndBackup,
     LibraryBackupPlanned,
@@ -119,7 +120,7 @@ const LIBRARY_ITEMS: [StudioItem; 4] = [
 
 const EMULATORS_ITEMS: [StudioItem; 3] = [
     StudioItem::EmulatorsAndScan,
-    StudioItem::CustomRomFoldersPlanned,
+    StudioItem::CustomRomFolders,
     StudioItem::AutoScanSchedulePlanned,
 ];
 
@@ -142,9 +143,10 @@ const CONTROLLER_ITEMS: [StudioItem; 3] = [
     StudioItem::AchievementPopupsPlanned,
 ];
 
-const PERFORMANCE_ITEMS: [StudioItem; 2] = [
+const PERFORMANCE_ITEMS: [StudioItem; 3] = [
     StudioItem::PauseWhilePlaying,
     StudioItem::SteamLaunchBehavior,
+    StudioItem::PerformanceImpactPlanned,
 ];
 
 const SETUP_ITEMS: [StudioItem; 2] = [StudioItem::SetupAndBackup, StudioItem::LibraryBackupPlanned];
@@ -168,21 +170,10 @@ pub fn section_items(sec: SettingsSection) -> &'static [StudioItem] {
 }
 
 pub fn section_wip_count(sec: SettingsSection) -> usize {
-    match sec {
-        SettingsSection::Display => 1,
-        SettingsSection::ShelvesSort => 1,
-        SettingsSection::Emulators => 2,
-        SettingsSection::Downloads => 1,
-        SettingsSection::Audio => 1,
-        SettingsSection::Controller => 2,
-        SettingsSection::SetupData => 1,
-        SettingsSection::Covers
-        | SettingsSection::Clock
-        | SettingsSection::Library
-        | SettingsSection::Wallpapers
-        | SettingsSection::Language
-        | SettingsSection::Performance => 0,
-    }
+    section_items(sec)
+        .iter()
+        .filter(|i| is_planned_item(**i))
+        .count()
 }
 
 pub fn selected_item(app: &GameshelfApp) -> StudioItem {
@@ -214,12 +205,12 @@ pub fn is_planned_item(item: StudioItem) -> bool {
         item,
         StudioItem::Library3dEnvironment
             | StudioItem::StartupShelfPlanned
-            | StudioItem::CustomRomFoldersPlanned
             | StudioItem::AutoScanSchedulePlanned
             | StudioItem::DownloadsTrackerPlanned
             | StudioItem::SoundPacksPlanned
             | StudioItem::ControllerOverridesPlanned
             | StudioItem::AchievementPopupsPlanned
+            | StudioItem::PerformanceImpactPlanned
             | StudioItem::LibraryBackupPlanned
     )
 }
@@ -229,7 +220,6 @@ pub fn stage_control_count(app: &GameshelfApp, item: StudioItem) -> usize {
         StudioItem::Library3dEnvironment
         | StudioItem::StartupShelfPlanned
         | StudioItem::EmulatorsAndScan
-        | StudioItem::CustomRomFoldersPlanned
         | StudioItem::AutoScanSchedulePlanned
         | StudioItem::RestoreHiddenGames
         | StudioItem::DownloadsTrackerPlanned
@@ -239,7 +229,9 @@ pub fn stage_control_count(app: &GameshelfApp, item: StudioItem) -> usize {
         | StudioItem::ControllerAndInGame
         | StudioItem::ControllerOverridesPlanned
         | StudioItem::AchievementPopupsPlanned
+        | StudioItem::PerformanceImpactPlanned
         | StudioItem::LibraryBackupPlanned => 1,
+        StudioItem::CustomRomFolders => 2 + app.config.emulators.custom_emulators.len(),
         StudioItem::CoverSize
         | StudioItem::CornerRadius
         | StudioItem::CardSpacing
@@ -270,7 +262,8 @@ pub fn stage_control_count(app: &GameshelfApp, item: StudioItem) -> usize {
                 4
             }
         }
-        StudioItem::ClockTimeFormat | StudioItem::SteamSetup | StudioItem::ScanAndManualExe => 4,
+        StudioItem::ClockTimeFormat | StudioItem::SteamSetup => 4,
+        StudioItem::ScanAndManualExe => 6,
         StudioItem::OtherPcStores | StudioItem::WallpaperSources | StudioItem::PauseWhilePlaying => 5,
         StudioItem::ManageShelves => {
             2 + scanners::build_all_candidate_shelves(&app.games, &app.config, &app.history).len()
@@ -410,8 +403,12 @@ pub fn prev_next_clock_pos(cur: ClockPosition, forward: bool) -> ClockPosition {
 
 pub fn prev_next_clock_style(cur: ClockStyle) -> ClockStyle {
     match cur {
-        ClockStyle::Pill => ClockStyle::Plain,
         ClockStyle::Plain => ClockStyle::Pill,
+        ClockStyle::Pill => ClockStyle::GlassCard,
+        ClockStyle::GlassCard => ClockStyle::MonoTech,
+        ClockStyle::MonoTech => ClockStyle::EditorialSplit,
+        ClockStyle::EditorialSplit => ClockStyle::AccentPulse,
+        ClockStyle::AccentPulse => ClockStyle::Plain,
     }
 }
 
@@ -487,14 +484,14 @@ fn item_title(item: StudioItem, lang: Lang) -> &'static str {
             i18n::t(lang, "Other PC Stores (Local)", "Altri Store PC (Locali)")
         }
         StudioItem::ScanAndManualExe => {
-            i18n::t(lang, "Scan Now & Manual .exe", "Scansione e .exe Manuali")
+            i18n::t(lang, "PC Scan & Custom .exe", "Scansione PC e .exe")
         }
         StudioItem::RestoreHiddenGames => {
             i18n::t(lang, "Restore Hidden Games", "Ripristina giochi nascosti")
         }
         StudioItem::EmulatorsAndScan => i18n::t(lang, "Auto-Detect Emulators", "Rileva Emulatori"),
-        StudioItem::CustomRomFoldersPlanned => {
-            i18n::t(lang, "Custom ROM Folders", "Cartelle ROM Personalizzate")
+        StudioItem::CustomRomFolders => {
+            i18n::t(lang, "Custom Emulators & ROMs", "Emulatori e Cartelle ROM")
         }
         StudioItem::AutoScanSchedulePlanned => {
             i18n::t(lang, "Auto-Scan Schedule", "Scansione Automatica")
@@ -527,6 +524,9 @@ fn item_title(item: StudioItem, lang: Lang) -> &'static str {
         }
         StudioItem::SteamLaunchBehavior => {
             i18n::t(lang, "Steam Launch Mode", "Modalità Avvio Steam")
+        }
+        StudioItem::PerformanceImpactPlanned => {
+            i18n::t(lang, "Performance Impact Labels", "Impatto Prestazioni Opzioni")
         }
         StudioItem::SetupAndBackup => {
             i18n::t(lang, "Setup Wizard & Data Folder", "Configurazione e Cartella Dati")
@@ -615,7 +615,7 @@ fn item_value(app: &GameshelfApp, item: StudioItem) -> String {
             format!("{n}/5")
         }
         StudioItem::EmulatorsAndScan => on_off(app.config.emulators.auto_detect),
-        StudioItem::CustomRomFoldersPlanned => tbd(),
+        StudioItem::CustomRomFolders => format!("{}", app.config.emulators.custom_emulators.len()),
         StudioItem::AutoScanSchedulePlanned => tbd(),
         StudioItem::ScanAndManualExe => i18n::t(lang, "Tools", "Strumenti").to_string(),
         StudioItem::RestoreHiddenGames => format!("{}", app.config.ui.hidden.len()),
@@ -657,6 +657,7 @@ fn item_value(app: &GameshelfApp, item: StudioItem) -> String {
             SteamLaunchMode::QuietOnly => i18n::t(lang, "Quiet", "Silenzioso").to_string(),
             SteamLaunchMode::Normal => i18n::t(lang, "Normal", "Normale").to_string(),
         },
+        StudioItem::PerformanceImpactPlanned => tbd(),
         StudioItem::SetupAndBackup => i18n::t(lang, "Open", "Apri").to_string(),
         StudioItem::LibraryBackupPlanned => tbd(),
     }
@@ -1353,6 +1354,129 @@ fn segmented_bar<'a>(
             ..Default::default()
         })
         .into()
+}
+
+struct SpinnerCanvas {
+    phase: f32,
+    color: Color,
+}
+
+impl canvas::Program<Message> for SpinnerCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let center = iced::Point::new(bounds.width * 0.5, bounds.height * 0.5);
+        let r = (bounds.width.min(bounds.height) * 0.5 - 2.0).max(3.0);
+        frame.stroke(
+            &canvas::Path::circle(center, r),
+            canvas::Stroke::default()
+                .with_width(2.0)
+                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.18)),
+        );
+        let a0 = self.phase;
+        let arc = canvas::Path::new(|b| {
+            let steps = 10;
+            let span = 2.4_f32;
+            for i in 0..=steps {
+                let a = a0 + span * (i as f32 / steps as f32);
+                let pt = iced::Point::new(center.x + r * a.cos(), center.y + r * a.sin());
+                if i == 0 {
+                    b.move_to(pt);
+                } else {
+                    b.line_to(pt);
+                }
+            }
+        });
+        frame.stroke(
+            &arc,
+            canvas::Stroke::default()
+                .with_width(2.2)
+                .with_color(self.color),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+fn action_tactile_button<'a>(
+    app: &GameshelfApp,
+    action_id: crate::state::SettingsActionId,
+    icon: Option<svg::Handle>,
+    idle_label: impl Into<String>,
+    busy_label: &'a str,
+    variant: BtnVariant,
+    preset: AccentPreset,
+    msg: Option<Message>,
+) -> Element<'a, Message> {
+    let pal = theme::palette(preset);
+    if app.settings_busy.contains_key(&action_id) {
+        let spinner = canvas::Canvas::new(SpinnerCanvas {
+            phase: (app.wave_time * 7.5) % 6.283,
+            color: pal.accent_bright,
+        })
+        .width(15)
+        .height(15);
+        return button(
+            row![
+                spinner,
+                text(busy_label)
+                    .size(14)
+                    .font(theme::font_bold())
+                    .color(Color::WHITE),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 16])
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                pal.accent.r,
+                pal.accent.g,
+                pal.accent.b,
+                0.22,
+            ))),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.2,
+                color: pal.accent_bright,
+            },
+            ..Default::default()
+        })
+        .into();
+    }
+
+    if let Some((done_txt, _)) = app.settings_done.get(&action_id) {
+        let mint = Color::from_rgb(0.49, 0.89, 0.77);
+        return button(
+            text(format!("✓ {done_txt}"))
+                .size(14)
+                .font(theme::font_bold())
+                .color(mint),
+        )
+        .padding([9, 16])
+        .style(move |_, _| button::Style {
+            background: Some(Background::Color(Color::from_rgba(0.49, 0.89, 0.77, 0.16))),
+            text_color: mint,
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.2,
+                color: mint,
+            },
+            ..Default::default()
+        })
+        .on_press_maybe(msg)
+        .into();
+    }
+
+    tactile_button(icon, idle_label, variant, preset, msg)
 }
 
 fn tactile_button<'a>(
@@ -2651,31 +2775,20 @@ fn m1_clock_hero_preview<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
         })
         .into()
     } else {
-        let now_str = topbar::format_clock_display(ap, lang, &chrono::Local::now());
-        let hero_sz = match ap.clock_size {
-            ClockSize::Small => 22.0,
-            ClockSize::Medium => 30.0,
-            ClockSize::Large => 38.0,
+        let scale = match ap.clock_size {
+            ClockSize::Small => ClockStyle::Plain,
+            _ => ap.clock_style,
         };
-        let clock_lbl = text(now_str)
-            .size(hero_sz)
-            .font(theme::font_bold())
-            .color(Color::WHITE);
-        match ap.clock_style {
-            ClockStyle::Pill => container(clock_lbl)
-                .padding([12, 22])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.16, 0.13, 0.24, 0.90))),
-                    border: Border {
-                        radius: 999.0.into(),
-                        width: 1.4,
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
-                    },
-                    ..Default::default()
-                })
-                .into(),
-            ClockStyle::Plain => container(clock_lbl).padding([8, 4]).into(),
-        }
+        let _ = scale;
+        let scaled_ap = AppearanceConfig {
+            clock_size: match ap.clock_size {
+                ClockSize::Small => ClockSize::Medium,
+                ClockSize::Medium => ClockSize::Large,
+                ClockSize::Large => ClockSize::Large,
+            },
+            ..ap.clone()
+        };
+        topbar::render_clock_widget(&scaled_ap, lang, app.wave_time)
     };
 
     // 16:9 Screen Corner Radar showing exact screen corner placement
@@ -3255,13 +3368,13 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
         StudioItem::ScanAndManualExe => match lang {
             Lang::En => action_rich_text(
                 &[
-                    ("Refresh your entire library immediately with ", false),
-                    ("RESCAN LIBRARY", true),
-                    (", or manually add any standalone game ", false),
+                    ("Run ", false),
+                    ("SCAN PC", true),
+                    (" to detect standalone games & emulators (osu!, HoYoPlay, Start Menu), add any custom game ", false),
                     (".exe", true),
-                    (" to the Switch shelf with ", false),
-                    ("ADD TO SWITCH", true),
-                    (".", false),
+                    (" to any shelf, or click ", false),
+                    ("ADD EMULATOR .EXE", true),
+                    (" to auto-recognize Switch/console emulators and fetch online art & info.", false),
                 ],
                 15.5,
                 1.5,
@@ -3269,13 +3382,13 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             ),
             Lang::It => action_rich_text(
                 &[
-                    ("Aggiorna subito l'intera libreria con ", false),
-                    ("SCANSIONA ORA", true),
-                    (", oppure aggiungi a mano un gioco ", false),
+                    ("Avvia ", false),
+                    ("RICERCA SUL PC", true),
+                    (" per trovare giochi ed emulatori (osu!, HoYoPlay, Menu Start), aggiungi un ", false),
                     (".exe", true),
-                    (" allo scaffale Switch con ", false),
-                    ("AGGIUNGI A SWITCH", true),
-                    (".", false),
+                    (" in qualsiasi scaffale o premi ", false),
+                    ("AGGIUNGI EMULATORE", true),
+                    (" per riconoscere Switch/console e scaricare info, cover e sfondi.", false),
                 ],
                 15.5,
                 1.5,
@@ -3325,19 +3438,32 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             1.5,
             theme::TEXT_MUTED,
         ),
-        StudioItem::CustomRomFoldersPlanned => action_rich_text(
-            &[(
-                i18n::t(
-                    lang,
-                    "Upcoming feature: pick custom emulator executables, ROM folders, and per-emulator launch arguments yourself.",
-                    "Funzione in arrivo: scegli manualmente gli eseguibili degli emulatori, le cartelle delle ROM e i parametri di avvio.",
-                ),
-                false,
-            )],
-            15.5,
-            1.5,
-            theme::TEXT_MUTED,
-        ),
+        StudioItem::CustomRomFolders => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Add any emulator ", false),
+                    (".exe", true),
+                    (" (Switch, PS1/PS2/PS3, GameCube, 3DS, GBA…) via ", false),
+                    ("ADD EMULATOR .EXE", true),
+                    (". Gameshelf detects the console and searches its ROM folder automatically, or prompts you if none are found.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Aggiungi l'", false),
+                    (".exe", true),
+                    (" di qualsiasi emulatore (Switch, PS1/PS2/PS3, GameCube, 3DS, GBA…) con ", false),
+                    ("AGGIUNGI EMULATORE", true),
+                    (". Gameshelf riconosce la console, cerca le ROM e ti chiede la cartella se non trova giochi.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
         StudioItem::AutoScanSchedulePlanned => action_rich_text(
             &[(
                 i18n::t(
@@ -3553,6 +3679,19 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                     lang,
                     "Starts Steam without pop-up chat/store windows and optionally keeps Steam pre-loaded in the background for noticeably faster game launches.",
                     "Avvia Steam in modo silenzioso evitando chat e finestre inutili, con possibilità di pre-caricarlo all'apertura per avviare i giochi più velocemente.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::PerformanceImpactPlanned => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Planned system toggle: add a compact Low / Medium / High performance impact badge on every setting option so you can tell what costs GPU, CPU, or RAM.",
+                    "Funzione in arrivo: aggiungi un'etichetta chiara (Basso / Medio / Alto) su ogni opzione per capire subito quanto incide su GPU, CPU e RAM.",
                 ),
                 false,
             )],
@@ -4100,23 +4239,53 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 stage_row(
                     app,
                     1,
-                    i18n::t(lang, "Clock Style", "Stile grafico"),
+                    i18n::t(lang, "Clock Style (6 Styles)", "Stile orologio (6 stili)"),
                     None,
-                    segmented_bar(
-                        vec![
-                            (
-                                i18n::t(lang, "Translucent Pill", "Pillola traslucida").to_string(),
-                                ap.clock_style == ClockStyle::Pill,
-                                Message::SetClockStyle(ClockStyle::Pill),
-                            ),
-                            (
-                                i18n::t(lang, "Clean Text Only", "Solo testo").to_string(),
-                                ap.clock_style == ClockStyle::Plain,
-                                Message::SetClockStyle(ClockStyle::Plain),
-                            ),
-                        ],
-                        preset,
-                    ),
+                    column![
+                        segmented_bar(
+                            vec![
+                                (
+                                    i18n::t(lang, "Pill", "Pillola").to_string(),
+                                    ap.clock_style == ClockStyle::Pill,
+                                    Message::SetClockStyle(ClockStyle::Pill),
+                                ),
+                                (
+                                    i18n::t(lang, "Plain", "Solo testo").to_string(),
+                                    ap.clock_style == ClockStyle::Plain,
+                                    Message::SetClockStyle(ClockStyle::Plain),
+                                ),
+                                (
+                                    i18n::t(lang, "Glass Card", "Vetro").to_string(),
+                                    ap.clock_style == ClockStyle::GlassCard,
+                                    Message::SetClockStyle(ClockStyle::GlassCard),
+                                ),
+                            ],
+                            preset,
+                        ),
+                        segmented_bar(
+                            vec![
+                                (
+                                    i18n::t(lang, "Mono Tech", "Tecnico").to_string(),
+                                    ap.clock_style == ClockStyle::MonoTech,
+                                    Message::SetClockStyle(ClockStyle::MonoTech),
+                                ),
+                                (
+                                    i18n::t(lang, "Split", "Doppia riga").to_string(),
+                                    ap.clock_style == ClockStyle::EditorialSplit,
+                                    Message::SetClockStyle(ClockStyle::EditorialSplit),
+                                ),
+                                (
+                                    i18n::t(lang, "Accent Pulse", "Con spia").to_string(),
+                                    ap.clock_style == ClockStyle::AccentPulse,
+                                    Message::SetClockStyle(ClockStyle::AccentPulse),
+                                ),
+                            ],
+                            preset,
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_x(Alignment::End)
+                    .into(),
                 ),
                 scoped_reset_row(app, 2, AppearanceResetScope::ClockDateAndStyle),
             ]
@@ -4395,9 +4564,12 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                     1,
                     i18n::t(lang, "Steam Collections", "Collezioni Steam"),
                     None,
-                    tactile_button(
+                    action_tactile_button(
+                        app,
+                        crate::state::SettingsActionId::ImportSteamCategories,
                         Some(icons::library_icon("#ffffff")),
                         i18n::t(lang, "Import Steam Tags", "Importa da Steam"),
+                        i18n::t(lang, "Syncing tags…", "Sincronizzazione…"),
                         BtnVariant::Normal,
                         preset,
                         Some(Message::ImportSteamCategories),
@@ -4597,9 +4769,12 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                             )
                             .to_string(),
                         ),
-                        tactile_button(
+                        action_tactile_button(
+                            app,
+                            crate::state::SettingsActionId::ConnectSteam,
                             None,
                             i18n::t(lang, "Open Browser", "Apri browser"),
+                            i18n::t(lang, "Opening Steam…", "Apertura Steam…"),
                             BtnVariant::Normal,
                             preset,
                             Some(Message::ConnectSteamBrowser),
@@ -4613,13 +4788,16 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
         StudioItem::OtherPcStores => {
             let epic_ctrl: Element<'_, Message> = if app.config.stores.epic {
                 row![
-                    tactile_button(
+                    action_tactile_button(
+                        app,
+                        crate::state::SettingsActionId::ConnectEpic,
                         None,
                         if app.epic_connected {
                             i18n::t(lang, "Legendary Linked", "Legendary OK")
                         } else {
                             i18n::t(lang, "Legendary (Beta)", "Legendary (Beta)")
                         },
+                        i18n::t(lang, "Connecting Epic…", "Collegamento Epic…"),
                         if app.epic_connected { BtnVariant::Primary } else { BtnVariant::Normal },
                         preset,
                         Some(Message::ConnectEpicLegendary),
@@ -4699,18 +4877,83 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 ),
             )
         }
-        StudioItem::CustomRomFoldersPlanned => stage_box(
-            app,
-            planned_feature_card(
-                i18n::t(lang, "Custom Emulator & ROM Folders", "Cartelle Emulatori e ROM Personalizzate"),
-                i18n::t(
-                    lang,
-                    "Pick custom emulator .exe executables, add ROM folders manually, and customize launch flags per system.",
-                    "Seleziona a mano gli eseguibili .exe degli emulatori, aggiungi cartelle ROM e personalizza i comandi di avvio.",
+        StudioItem::CustomRomFolders => {
+            let mut list = column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Add Custom Emulator (.exe)", "Aggiungi Emulatore (.exe)"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Auto-recognizes Switch (Eden/Ryujinx/Yuzu/Suyu) & 15 other consoles + searches ROM folders.",
+                            "Riconosce Switch (Eden/Ryujinx/Yuzu/Suyu) e 15 altre console + cerca le cartelle ROM.",
+                        )
+                        .to_string(),
+                    ),
+                    tactile_button(
+                        Some(icons::folder_icon()),
+                        i18n::t(lang, "ADD EMULATOR .EXE", "AGGIUNGI EMULATORE"),
+                        BtnVariant::Primary,
+                        preset,
+                        Some(Message::BrowseAddEmulatorExe),
+                    ),
                 ),
-                lang,
-            ),
-        ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Scan PC for Games & Emulators", "Cerca Giochi ed Emulatori sul PC"),
+                    None,
+                    tactile_button(
+                        Some(icons::search_icon()),
+                        i18n::t(lang, "SCAN PC", "RICERCA SUL PC"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::OpenPcScanModal),
+                    ),
+                ),
+            ]
+            .spacing(10);
+
+            for (i, ce) in app.config.emulators.custom_emulators.iter().enumerate() {
+                let rom_cnt = scanners::emulators::scan_roms_across_dirs(
+                    &ce.rom_dirs,
+                    &ce.rom_exts,
+                    &ce.console_id,
+                )
+                .len();
+                let dirs_txt = if ce.rom_dirs.is_empty() {
+                    i18n::t(lang, "No ROM folder set", "Nessuna cartella ROM").to_string()
+                } else {
+                    ce.rom_dirs.join(" · ")
+                };
+                list = list.push(stage_row(
+                    app,
+                    2 + i,
+                    format!("{} ({rom_cnt} ROM)", ce.name),
+                    Some(dirs_txt),
+                    row![
+                        tactile_button(
+                            Some(icons::folder_icon()),
+                            i18n::t(lang, "+ ROM FOLDER", "+ CARTELLA ROM"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::AddRomFolderForEmulator(ce.id.clone())),
+                        ),
+                        tactile_button(
+                            None,
+                            i18n::t(lang, "REMOVE", "RIMUOVI"),
+                            BtnVariant::Danger,
+                            preset,
+                            Some(Message::RemoveCustomEmulator(ce.id.clone())),
+                        ),
+                    ]
+                    .spacing(6)
+                    .into(),
+                ));
+            }
+            stage_box(app, list.into())
+        }
         StudioItem::AutoScanSchedulePlanned => stage_box(
             app,
             planned_feature_card(
@@ -4723,100 +4966,175 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 lang,
             ),
         ),
-        StudioItem::ScanAndManualExe => stage_box(
-            app,
-            column![
-                stage_row(
-                    app,
-                    0,
-                    i18n::t(lang, "Scan All Launchers Now", "Scansiona libreria ora"),
-                    None,
-                    tactile_button(
-                        Some(icons::refresh_icon("#ffffff")),
-                        i18n::t(lang, "Rescan Library", "Scansiona ora"),
-                        BtnVariant::Primary,
-                        preset,
-                        Some(Message::RescanLibrary),
-                    ),
-                ),
-                stage_row(
-                    app,
-                    1,
-                    i18n::t(lang, "Manual Switch Shortcut Title", "Titolo scorciatoia Switch"),
-                    None,
-                    row![
-                        container(
-                            text_input(
-                                i18n::t(lang, "Game title", "Titolo gioco"),
-                                &app.new_custom_title,
-                            )
-                            .on_input(|s| Message::KeyboardEvent(iced::keyboard::Event::KeyPressed {
-                                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F24),
-                                modified_key: iced::keyboard::Key::Named(
-                                    iced::keyboard::key::Named::F24
-                                ),
-                                physical_key: iced::keyboard::key::Physical::Unidentified(
-                                    iced::keyboard::key::NativeCode::Windows(0),
-                                ),
-                                location: iced::keyboard::Location::Standard,
-                                modifiers: iced::keyboard::Modifiers::empty(),
-                                text: Some(s.into()),
-                            }))
-                            .padding([8, 12]),
-                        )
-                        .width(180),
-                        tactile_button(
-                            Some(icons::rename_icon()),
-                            i18n::t(lang, "Keyboard", "Tastiera"),
-                            BtnVariant::Normal,
-                            preset,
-                            Some(Message::OpenKeyboard(KeyboardTarget::CustomGameTitle)),
-                        ),
-                    ]
-                    .spacing(8)
-                    .into(),
-                ),
-                stage_row(
-                    app,
-                    2,
-                    i18n::t(lang, "Game Executable (.exe)", "Eseguibile (.exe)"),
-                    Some(if app.new_custom_exe.is_empty() {
-                        i18n::t(lang, "No file selected", "Nessun file selezionato").to_string()
-                    } else {
-                        app.new_custom_exe.clone()
-                    }),
-                    tactile_button(
-                        Some(icons::folder_icon()),
-                        i18n::t(lang, "Browse .exe", "Sfoglia .exe"),
-                        BtnVariant::Normal,
-                        preset,
-                        Some(Message::BrowseCustomGameExe),
-                    ),
-                ),
-                stage_row(
-                    app,
-                    3,
-                    i18n::t(lang, "Add Manual .exe to Switch Shelf", "Aggiungi a Switch"),
-                    Some(
+        StudioItem::ScanAndManualExe => {
+            let target_shelf_label = if app.new_custom_shelf == "sw" {
+                "Switch".to_string()
+            } else if app.new_custom_shelf == "pc" {
+                i18n::t(lang, "PC Games", "Giochi PC").to_string()
+            } else if let Some(cat) = app
+                .config
+                .ui
+                .categories
+                .iter()
+                .find(|c| format!("cat:{}", c.id) == app.new_custom_shelf)
+            {
+                cat.name.clone()
+            } else {
+                app.new_custom_shelf.clone()
+            };
+            stage_box(
+                app,
+                column![
+                    stage_row(
+                        app,
+                        0,
                         i18n::t(
                             lang,
-                            "Basic: only adds shortcuts to the Switch shelf",
-                            "Basilare: aggiunge solo allo scaffale Switch",
-                        )
-                        .to_string(),
+                            "Find Standalone Games & Emulators on PC",
+                            "Trova Giochi Autonomi ed Emulatori sul PC",
+                        ),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "osu!, HoYoPlay (Genshin Impact), Riot, Start Menu shortcuts & installed emulators.",
+                                "osu!, HoYoPlay (Genshin Impact), Riot, Menu Start ed emulatori installati.",
+                            )
+                            .to_string(),
+                        ),
+                        row![
+                            action_tactile_button(
+                                app,
+                                crate::state::SettingsActionId::PcScan,
+                                Some(icons::search_icon()),
+                                i18n::t(lang, "SCAN PC", "RICERCA SUL PC"),
+                                i18n::t(lang, "Scanning PC…", "Ricerca sul PC…"),
+                                BtnVariant::Primary,
+                                preset,
+                                Some(Message::OpenPcScanModal),
+                            ),
+                            action_tactile_button(
+                                app,
+                                crate::state::SettingsActionId::RescanLibrary,
+                                Some(icons::refresh_icon("#ffffff")),
+                                i18n::t(lang, "RESCAN LIBRARY", "SCANSIONA ORA"),
+                                i18n::t(lang, "Rescanning…", "Scansione…"),
+                                BtnVariant::Normal,
+                                preset,
+                                Some(Message::RescanLibrary),
+                            ),
+                        ]
+                        .spacing(8)
+                        .into(),
                     ),
-                    tactile_button(
+                    stage_row(
+                        app,
+                        1,
+                        i18n::t(
+                            lang,
+                            "Import Emulator & Auto-Scan Games",
+                            "Aggiungi Emulatore (Auto-Rilevamento ROM)",
+                        ),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Pick Switch (Eden/Ryujinx/Yuzu/Suyu) or any emulator .exe; prompts for folder if 0 ROMs found.",
+                                "Scegli Switch (Eden/Ryujinx/Yuzu/Suyu) o altro .exe; chiede la cartella se non trova ROM.",
+                            )
+                            .to_string(),
+                        ),
+                        tactile_button(
+                            Some(icons::folder_icon()),
+                            i18n::t(lang, "ADD EMULATOR .EXE", "AGGIUNGI EMULATORE"),
+                            BtnVariant::Primary,
+                            preset,
+                            Some(Message::BrowseAddEmulatorExe),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        2,
+                        i18n::t(lang, "Custom Game Title", "Titolo gioco"),
                         None,
-                        i18n::t(lang, "Add to Switch", "Aggiungi"),
-                        BtnVariant::Primary,
-                        preset,
-                        Some(Message::SaveNewCustomGame),
+                        row![
+                            container(
+                                text_input(
+                                    i18n::t(lang, "Game title", "Titolo gioco"),
+                                    &app.new_custom_title,
+                                )
+                                .on_input(|s| Message::KeyboardEvent(iced::keyboard::Event::KeyPressed {
+                                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::F24),
+                                    modified_key: iced::keyboard::Key::Named(
+                                        iced::keyboard::key::Named::F24
+                                    ),
+                                    physical_key: iced::keyboard::key::Physical::Unidentified(
+                                        iced::keyboard::key::NativeCode::Windows(0),
+                                    ),
+                                    location: iced::keyboard::Location::Standard,
+                                    modifiers: iced::keyboard::Modifiers::empty(),
+                                    text: Some(s.into()),
+                                }))
+                                .padding([8, 12]),
+                            )
+                            .width(180),
+                            tactile_button(
+                                Some(icons::rename_icon()),
+                                i18n::t(lang, "Keyboard", "Tastiera"),
+                                BtnVariant::Normal,
+                                preset,
+                                Some(Message::OpenKeyboard(KeyboardTarget::CustomGameTitle)),
+                            ),
+                        ]
+                        .spacing(8)
+                        .into(),
                     ),
-                ),
-            ]
-            .spacing(10)
-            .into(),
-        ),
+                    stage_row(
+                        app,
+                        3,
+                        i18n::t(lang, "Game Executable (.exe / .lnk)", "Eseguibile (.exe / .lnk)"),
+                        Some(if app.new_custom_exe.is_empty() {
+                            i18n::t(lang, "No file selected", "Nessun file selezionato").to_string()
+                        } else {
+                            app.new_custom_exe.clone()
+                        }),
+                        tactile_button(
+                            Some(icons::folder_icon()),
+                            i18n::t(lang, "Browse .exe", "Sfoglia .exe"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::BrowseCustomGameExe),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        4,
+                        i18n::t(lang, "Target Shelf / Category", "Scaffale / Categoria"),
+                        None,
+                        tactile_button(
+                            None,
+                            &target_shelf_label,
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::CycleNewCustomShelf),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        5,
+                        i18n::t(lang, "Save & Fetch Online Info + Art", "Salva e Scarica Info + Cover"),
+                        None,
+                        tactile_button(
+                            None,
+                            i18n::t(lang, "ADD GAME", "AGGIUNGI GIOCO"),
+                            BtnVariant::Primary,
+                            preset,
+                            Some(Message::SaveNewCustomGame),
+                        ),
+                    ),
+                ]
+                .spacing(10)
+                .into(),
+            )
+        }
         StudioItem::RestoreHiddenGames => stage_box(
             app,
             stage_row(
@@ -4837,13 +5155,16 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                         app.config.ui.hidden.join(", ")
                     )
                 }),
-                tactile_button(
+                action_tactile_button(
+                    app,
+                    crate::state::SettingsActionId::RestoreHidden,
                     Some(icons::visibility_icon()),
                     format!(
                         "{} ({})",
                         i18n::t(lang, "Restore All", "Ripristina tutti"),
                         app.config.ui.hidden.len()
                     ),
+                    i18n::t(lang, "Restoring…", "Ripristino…"),
                     BtnVariant::Primary,
                     preset,
                     (!app.config.ui.hidden.is_empty()).then_some(Message::UnhideAllGames),
@@ -5581,6 +5902,18 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                     lang,
                     "Export or restore your categories, custom covers, wallpapers, and settings in one portable archive.",
                     "Esporta o ripristina categorie, copertine, sfondi e impostazioni in un unico file portatile.",
+                ),
+                lang,
+            ),
+        ),
+        StudioItem::PerformanceImpactPlanned => stage_box(
+            app,
+            planned_feature_card(
+                i18n::t(lang, "Performance Impact Labels", "Impatto Prestazioni Opzioni"),
+                i18n::t(
+                    lang,
+                    "Show a Low / Medium / High GPU, CPU, and RAM impact badge next to every setting option across the app.",
+                    "Mostra su ogni opzione un indicatore dell'impatto su GPU, CPU e RAM (Basso / Medio / Alto).",
                 ),
                 lang,
             ),

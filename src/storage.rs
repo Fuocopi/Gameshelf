@@ -1,4 +1,4 @@
-use crate::model::{AppConfig, Game, HistoryEntry, Lang};
+use crate::model::{AppConfig, CachedGameMeta, Game, HistoryEntry, Lang};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -266,4 +266,29 @@ pub fn backup_saves(game: &Game) -> Result<PathBuf, String> {
     )
     .map_err(|e| e.to_string())?;
     Ok(dest)
+}
+
+pub fn load_game_meta_cache() -> HashMap<String, CachedGameMeta> {
+    let path = data_dir().join("game-meta-cache.json");
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, CachedGameMeta>>(&raw) {
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+pub fn save_game_meta_cache(cache: &HashMap<String, CachedGameMeta>) {
+    #[cfg(test)]
+    {
+        let _ = cache;
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        let path = data_dir().join("game-meta-cache.json");
+        if let Ok(json) = serde_json::to_vec_pretty(cache) {
+            let _ = atomic_write_bytes(&path, &json);
+        }
+    }
 }

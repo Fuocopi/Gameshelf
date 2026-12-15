@@ -528,16 +528,20 @@ pub fn build_custom_games(cfg: &AppConfig) -> Vec<Game> {
             .parent()
             .map(|p| p.to_string_lossy().to_string());
 
+        let shelf_id = if cg.shelf.is_empty() {
+            "pc".to_string()
+        } else {
+            cg.shelf.clone()
+        };
+        let t_low = cg.title.to_ascii_lowercase();
+        let is_legacy_nintendo = shelf_id == "sw"
+            && (t_low.contains("zelda") || t_low.contains("mario") || t_low.contains("metroid"));
         games.push(Game {
             id: gid,
             appid: None,
             title: cg.title.clone(),
             source: GameSource::Custom,
-            shelf_id: if cg.shelf.is_empty() {
-                "sw".to_string()
-            } else {
-                cg.shelf.clone()
-            },
+            shelf_id,
             installed: true,
             exe_path: Some(cg.exe.clone()),
             launch_args: if cg.args.trim().is_empty() {
@@ -557,9 +561,9 @@ pub fn build_custom_games(cfg: &AppConfig) -> Vec<Game> {
                 overview,
                 release: year.clone(),
                 year,
-                dev: Some("Nintendo".to_string()),
-                pub_name: Some("Nintendo".to_string()),
-                genres: Some("Action; Adventure".to_string()),
+                dev: is_legacy_nintendo.then(|| "Nintendo".to_string()),
+                pub_name: is_legacy_nintendo.then(|| "Nintendo".to_string()),
+                genres: is_legacy_nintendo.then(|| "Action; Adventure".to_string()),
                 shots: Vec::new(),
                 source_url,
             },

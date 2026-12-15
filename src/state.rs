@@ -15,6 +15,16 @@ pub enum StudioPane {
     Stage,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsActionId {
+    RescanLibrary,
+    PcScan,
+    ImportSteamCategories,
+    ConnectSteam,
+    ConnectEpic,
+    RestoreHidden,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogKind {
     Help,
@@ -47,6 +57,7 @@ pub enum DialogAction {
     },
     SuppressWallpaperHelpForGame(String),
     OpenFeedbackIssue(FeedbackKind),
+    PickRomFolderForPendingEmulator,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +81,7 @@ pub enum Message {
     IntroTick(Instant),
     LaunchTick(Instant),
     AnimTick(Instant),
+    ClockTick,
     StatsPollTick,
     WindowResized(iced::Size),
     WindowMetricsSynced {
@@ -150,6 +162,13 @@ pub enum Message {
     CoverImported(Result<String, String>),
     ResetCustomCover,
     SetCoverFraming(CoverFraming),
+    ToggleCoverCropEdit,
+    AdjustCoverCrop {
+        dz: f32,
+        dx: f32,
+        dy: f32,
+    },
+    ResetCoverCrop,
     OpenKeyboard(KeyboardTarget),
     OpenInstallFolder,
     BackupSavesNow,
@@ -253,6 +272,29 @@ pub enum Message {
     BrowseCustomGameExe,
     CustomGameExePicked(Option<String>),
     SaveNewCustomGame,
+    CycleNewCustomShelf,
+    BrowseAddEmulatorExe,
+    AddEmulatorExePicked(Option<String>),
+    EmulatorRomFolderPicked(CustomEmulatorConfig, Option<String>),
+    AddRomFolderForEmulator(String),
+    AddRomFolderPickedForExisting(String, Option<String>),
+    RemoveCustomEmulator(String),
+    OpenPcScanModal,
+    StartPcScan,
+    PcScanFinished(Vec<PcScanCandidate>),
+    TogglePcScanCandidate(String),
+    BrowsePcScanEmulatorRomDir(String),
+    PcScanEmulatorRomDirPicked(String, Option<String>),
+    ImportPcScanSelection,
+    GameMetaEnriched {
+        game_id: String,
+        info: GameInfo,
+        palette: Option<GamePalette>,
+    },
+    AutoWallpaperFetched {
+        game_id: String,
+        res: Result<crate::media::SavedWallpaper, String>,
+    },
     UnhideAllGames,
     ImportSteamCategories,
     CreateCategory(String),
@@ -357,6 +399,7 @@ pub struct GameshelfApp {
 
     pub cover_handles: HashMap<(String, bool), image::Handle>,
     pub loading_covers: std::collections::HashSet<(String, bool)>,
+    pub failed_covers: std::collections::HashSet<(String, bool)>,
     pub backdrop: Option<(String, image::Handle)>,
     pub prev_backdrop: Option<(String, image::Handle)>,
     pub loading_backdrop_for: Option<String>,
@@ -406,6 +449,18 @@ pub struct GameshelfApp {
     pub new_custom_title: String,
     pub new_custom_exe: String,
     pub new_custom_args: String,
+    pub new_custom_shelf: String,
+
+    pub game_meta_cache: HashMap<String, CachedGameMeta>,
+    pub pc_scan_running: bool,
+    pub pc_scan_results: Vec<PcScanCandidate>,
+    pub pc_scan_focus: usize,
+    pub pending_emu_rom_prompt: Option<CustomEmulatorConfig>,
+    pub auto_wp_attempted: std::collections::HashSet<String>,
+    pub info_fetch_in_flight: std::collections::HashSet<String>,
+    pub cover_crop_editing: bool,
+    pub settings_busy: HashMap<SettingsActionId, Instant>,
+    pub settings_done: HashMap<SettingsActionId, (String, Instant)>,
 
     pub controller_brand: ControllerBrand,
     pub controller_connected: bool,

@@ -2,6 +2,7 @@ use crate::i18n;
 use crate::icons;
 use crate::model::{CoverFraming, CoverOutlineStyle, DetailsTab, ShelfFocus};
 use crate::state::{GameshelfApp, Message};
+use crate::ui::default_art;
 use crate::theme::{self, GradientProgressBar};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree};
@@ -369,21 +370,28 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
                 } else {
                     img.into()
                 }
+            } else if (g.cover_path.is_some()
+                && !app.failed_covers.contains(&(g.id.clone(), desaturated)))
+                || app.loading_covers.contains(&(g.id.clone(), desaturated))
+            {
+                // Local cover exists or is currently decoding: keep a quiet dark frame so D1 never flashes
+                container(Space::new(w, h))
+                    .width(w)
+                    .height(h)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(
+                            0.071, 0.055, 0.098, cover_opacity,
+                        ))),
+                        border: Border {
+                            radius: card_radius.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .into()
             } else {
-                container(
-                    text(&g.title)
-                        .size(if is_center { 20 } else { 14 })
-                        .font(theme::font_semibold())
-                        .color(theme::TEXT_PRIMARY)
-                        .align_x(Alignment::Center),
-                )
-                .width(w)
-                .height(h)
-                .padding(14)
-                .center_x(w)
-                .center_y(h)
-                .style(|_| theme::subtle_card_style())
-                .into()
+                let g_pal = default_art::resolve_palette(app, g);
+                default_art::cover_view(g, g_pal, lang, w, h, card_radius, cover_opacity, false)
             };
 
         let center_focused = is_center && app.shelf_focus == ShelfFocus::Cover;

@@ -1,5 +1,6 @@
 use crate::model::{
-    CoverFraming, Game, WallpaperAspect, WallpaperItem, WallpaperMinRes, WallpaperSearchConfig,
+    CoverCrop, CoverFraming, Game, GameInfo, GamePalette, Lang, WallpaperAspect, WallpaperItem,
+    WallpaperMinRes, WallpaperSearchConfig,
 };
 use crate::storage;
 use iced::widget::image as iced_img;
@@ -863,8 +864,70 @@ pub fn load_cover_handle(
     framing: CoverFraming,
     desaturated: bool,
 ) -> Option<iced_img::Handle> {
+    load_cover_handle_cropped(
+        path,
+        aspect_pct,
+        radius_px,
+        framing,
+        CoverCrop::default(),
+        desaturated,
+        false,
+    )
+}
+
+pub fn load_cover_handle_cropped(
+    path: &Path,
+    aspect_pct: u16,
+    radius_px: f32,
+    framing: CoverFraming,
+    crop: CoverCrop,
+    desaturated: bool,
+    fast_filter: bool,
+) -> Option<iced_img::Handle> {
     let bytes = fs::read(path).ok()?;
-    decode_cover_bytes(&bytes, aspect_pct, radius_px, framing, desaturated)
+    decode_cover_bytes_cropped(
+        &bytes,
+        aspect_pct,
+        radius_px,
+        framing,
+        crop,
+        desaturated,
+        fast_filter,
+    )
+}
+
+pub fn compute_cover_crop_rect(
+    src_w: u32,
+    src_h: u32,
+    target_w: u32,
+    target_h: u32,
+    framing: CoverFraming,
+    crop: CoverCrop,
+) -> (u32, u32, u32, u32) {
+    let c = crop.clamped();
+    let target_ratio = target_w as f32 / target_h.max(1) as f32;
+    let src_ratio = src_w as f32 / src_h.max(1) as f32;
+    let (base_w, base_h) = if src_ratio > target_ratio {
+        let bh = src_h as f32;
+        let bw = (bh * target_ratio).clamp(1.0, src_w as f32);
+        (bw, bh)
+    } else {
+        let bw = src_w as f32;
+        let bh = (bw / target_ratio).clamp(1.0, src_h as f32);
+        (bw, bh)
+    };
+    let cw = (base_w / c.zoom).round().clamp(1.0, src_w as f32) as u32;
+    let ch = (base_h / c.zoom).round().clamp(1.0, src_h as f32) as u32;
+    let avail_x = src_w.saturating_sub(cw) as f32;
+    let avail_y = src_h.saturating_sub(ch) as f32;
+    let x_t = (0.5 - c.offset_x * 0.5).clamp(0.0, 1.0);
+    let y_t = match framing {
+        CoverFraming::Top => (0.0 - c.offset_y).clamp(0.0, 1.0),
+        CoverFraming::Cover | CoverFraming::Contain => (0.5 - c.offset_y * 0.5).clamp(0.0, 1.0),
+    };
+    let cx = (avail_x * x_t).round() as u32;
+    let cy = (avail_y * y_t).round() as u32;
+    (cx.min(src_w.saturating_sub(cw)), cy.min(src_h.saturating_sub(ch)), cw, ch)
 }
 
 pub fn decode_cover_bytes(
@@ -874,44 +937,60 @@ pub fn decode_cover_bytes(
     framing: CoverFraming,
     desaturated: bool,
 ) -> Option<iced_img::Handle> {
+    decode_cover_bytes_cropped(
+        bytes,
+        aspect_pct,
+        radius_px,
+        framing,
+        CoverCrop::default(),
+        desaturated,
+        false,
+    )
+}
+
+pub fn decode_cover_bytes_cropped(
+    bytes: &[u8],
+    aspect_pct: u16,
+    radius_px: f32,
+    framing: CoverFraming,
+    crop: CoverCrop,
+    desaturated: bool,
+    fast_filter: bool,
+) -> Option<iced_img::Handle> {
     let img = image::load_from_memory(bytes).ok()?;
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 {
         return None;
     }
 
+    let c = crop.clamped();
+    let filter = FilterType::Triangle;
+
     // Match shelf.rs's +10% taller cover proportions so pre-rounded corners align 1:1 with zero side-card clipping
     let ratio = ((aspect_pct as f32 / 100.0) / 1.10).clamp(0.52, 1.15);
-    let target_w: u32 = 640;
-    let target_h: u32 = ((target_w as f32 / ratio).round() as u32).clamp(480, 1160);
+    let target_w: u32 = if fast_filter { 360 } else { 480 };
+    let target_h: u32 = ((target_w as f32 / ratio).round() as u32).clamp(280, 880);
 
     let mut rgba: ImageBuffer<Rgba<u8>, Vec<u8>> = match framing {
-        CoverFraming::Cover => img
-            .resize_to_fill(target_w, target_h, FilterType::Lanczos3)
-            .to_rgba8(),
-        CoverFraming::Top => {
-            let target_ratio = target_w as f32 / target_h as f32;
-            let src_ratio = src_w as f32 / src_h as f32;
-            let cropped = if src_ratio > target_ratio {
-                let cw = ((src_h as f32 * target_ratio).round() as u32).clamp(1, src_w);
-                let cx = (src_w - cw) / 2;
-                img.crop_imm(cx, 0, cw, src_h)
-            } else {
-                let ch = ((src_w as f32 / target_ratio).round() as u32).clamp(1, src_h);
-                img.crop_imm(0, 0, src_w, ch)
-            };
-            cropped
-                .resize_exact(target_w, target_h, FilterType::Lanczos3)
+        CoverFraming::Cover | CoverFraming::Top => {
+            let (cx, cy, cw, ch) =
+                compute_cover_crop_rect(src_w, src_h, target_w, target_h, framing, c);
+            img.crop_imm(cx, cy, cw, ch)
+                .resize_exact(target_w, target_h, filter)
                 .to_rgba8()
         }
         CoverFraming::Contain => {
-            let scaled = img.resize(target_w, target_h, FilterType::Lanczos3).to_rgba8();
-            let (sw, sh) = scaled.dimensions();
+            let fit_scale = (target_w as f32 / src_w as f32).min(target_h as f32 / src_h as f32);
+            let sw = (src_w as f32 * fit_scale * c.zoom).round().max(1.0) as u32;
+            let sh = (src_h as f32 * fit_scale * c.zoom).round().max(1.0) as u32;
+            let scaled = img.resize_exact(sw, sh, filter).to_rgba8();
             let mut canvas =
                 ImageBuffer::from_pixel(target_w, target_h, Rgba([22, 18, 28, 255]));
-            let ox = (target_w.saturating_sub(sw)) / 2;
-            let oy = (target_h.saturating_sub(sh)) / 2;
-            image::imageops::overlay(&mut canvas, &scaled, ox as i64, oy as i64);
+            let ox = ((target_w as i64 - sw as i64) / 2)
+                + (c.offset_x * (target_w as f32 * 0.40)) as i64;
+            let oy = ((target_h as i64 - sh as i64) / 2)
+                + (c.offset_y * (target_h as f32 * 0.40)) as i64;
+            image::imageops::overlay(&mut canvas, &scaled, ox, oy);
             canvas
         }
     };
@@ -1206,14 +1285,24 @@ pub async fn fetch_and_cache_emulator_cover(
         }
     }
 
-    // 2. Fallback: Libretro Boxarts CDN for classic/emulator systems
+    // 2. Fallback: Libretro Boxarts CDN for all major classic/modern console systems
     let libretro_sys = match shelf_id {
         "sw" => Some("Nintendo - Nintendo Switch"),
         "wiiu" => Some("Nintendo - Wii U"),
         "n3ds" => Some("Nintendo - Nintendo 3DS"),
+        "nds" => Some("Nintendo - Nintendo DS"),
+        "gba" => Some("Nintendo - Game Boy Advance"),
+        "n64" => Some("Nintendo - Nintendo 64"),
+        "snes" => Some("Nintendo - Super Nintendo Entertainment System"),
+        "nes" => Some("Nintendo - Nintendo Entertainment System"),
         "gc" => Some("Nintendo - GameCube"),
+        "ps1" => Some("Sony - PlayStation"),
         "ps2" => Some("Sony - PlayStation 2"),
+        "ps3" => Some("Sony - PlayStation 3"),
         "psp" => Some("Sony - PlayStation Portable"),
+        "vita" => Some("Sony - PlayStation Vita"),
+        "dc" => Some("Sega - Dreamcast"),
+        "x360" => Some("Microsoft - Xbox 360"),
         _ => None,
     };
     if let Some(sys) = libretro_sys {
@@ -1258,6 +1347,694 @@ pub async fn fetch_and_cache_emulator_cover(
     }
 
     None
+}
+
+/// Download a high-res vertical cover for any non-Steam game (SteamGridDB -> Steam Store -> GOG -> Wikipedia portrait).
+pub async fn fetch_and_cache_any_game_cover(
+    game_id: &str,
+    title: &str,
+    shelf_id: &str,
+    steamgriddb_key: &str,
+    aspect_pct: u16,
+    radius_px: f32,
+    framing: CoverFraming,
+    desaturated: bool,
+) -> Option<(PathBuf, iced_img::Handle)> {
+    let art_dir = storage::data_dir().join("pc-covers");
+    let _ = fs::create_dir_all(&art_dir);
+    let safe_name: String = game_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    let dest = art_dir.join(format!("{safe_name}.jpg"));
+    if dest.exists() && image_width(&dest).unwrap_or(0) >= 260 {
+        if let Some(h) = load_cover_handle(&dest, aspect_pct, radius_px, framing, desaturated) {
+            return Some((dest, h));
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent("Gameshelf/1.0")
+        .timeout(std::time::Duration::from_secs(7))
+        .build()
+        .ok()?;
+
+    let mut urls: Vec<String> = Vec::new();
+    let q = percent_encode(title);
+
+    // 1. SteamGridDB vertical grids (600x900) if API key configured
+    if !steamgriddb_key.trim().is_empty() {
+        let auth = format!("Bearer {}", steamgriddb_key.trim());
+        let search_url = format!("https://www.steamgriddb.com/api/v2/search/autocomplete/{q}");
+        if let Ok(resp) = client
+            .get(&search_url)
+            .header("Authorization", &auth)
+            .send()
+            .await
+        {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(gid) = json["data"]
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter().find(|g| {
+                            g["name"]
+                                .as_str()
+                                .is_some_and(|n| titles_match_closely(title, n))
+                        })
+                    })
+                    .and_then(|g| g["id"].as_u64())
+                {
+                    let grids_url = format!(
+                        "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900,660x930&limit=5"
+                    );
+                    if let Ok(gr) = client
+                        .get(&grids_url)
+                        .header("Authorization", &auth)
+                        .send()
+                        .await
+                    {
+                        if let Ok(gjson) = gr.json::<serde_json::Value>().await {
+                            if let Some(items) = gjson["data"].as_array() {
+                                for it in items {
+                                    if let Some(u) = it["url"].as_str() {
+                                        urls.push(u.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Steam Store search -> library_600x900_2x / 600x900
+    let steam_search =
+        format!("https://store.steampowered.com/api/storesearch/?term={q}&l=english&cc=US");
+    if let Ok(resp) = client.get(&steam_search).send().await {
+        if let Ok(json) = resp.json::<serde_json::Value>().await {
+            if let Some(items) = json["items"].as_array() {
+                for it in items.iter().take(4) {
+                    let name = it["name"].as_str().unwrap_or("");
+                    if !titles_match_closely(title, name) {
+                        continue;
+                    }
+                    if let Some(id_num) = it["id"].as_u64() {
+                        let aid = id_num.to_string();
+                        urls.push(format!(
+                            "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/library_600x900_2x.jpg"
+                        ));
+                        urls.push(format!(
+                            "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/library_600x900.jpg"
+                        ));
+                        urls.push(format!(
+                            "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/header.jpg"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. GOG Catalog vertical cover
+    let gog_url = format!(
+        "https://catalog.gog.com/v1/catalog?limit=4&locale=en-US&order=desc:score&productType=in:game,pack&query=like:{q}"
+    );
+    if let Ok(resp) = client.get(&gog_url).send().await {
+        if let Ok(json) = resp.json::<serde_json::Value>().await {
+            if let Some(prods) = json["products"].as_array() {
+                for p in prods {
+                    let p_title = p["title"].as_str().unwrap_or("");
+                    if !titles_match_closely(title, p_title) {
+                        continue;
+                    }
+                    if let Some(u) = p["coverVertical"].as_str() {
+                        urls.push(u.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Wikipedia page image (only >= 260px wide so low-res icons are rejected cleanly)
+    if let Some(wiki_thumb) = fetch_wikipedia_image_url(&client, title, shelf_id).await {
+        urls.push(wiki_thumb);
+    }
+
+    for url in urls {
+        let Ok(resp) = client.get(&url).send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            continue;
+        };
+        if img.width() < 260 || img.height() < 200 {
+            continue;
+        }
+        if img
+            .to_rgb8()
+            .save_with_format(&dest, image::ImageFormat::Jpeg)
+            .is_ok()
+        {
+            if let Some(h) = load_cover_handle(&dest, aspect_pct, radius_px, framing, desaturated) {
+                return Some((dest, h));
+            }
+        }
+    }
+
+    None
+}
+
+async fn fetch_wikipedia_image_url(
+    client: &reqwest::Client,
+    title: &str,
+    shelf_id: &str,
+) -> Option<String> {
+    let hint = match shelf_id {
+        "pc" => "video game",
+        "sw" => "Switch video game",
+        other => other,
+    };
+    let search_q = percent_encode(&format!("{title} {hint}"));
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={search_q}&srlimit=3&format=json"
+    );
+    let json: serde_json::Value = client.get(&url).send().await.ok()?.json().await.ok()?;
+    let results = json["query"]["search"].as_array()?;
+    let page_title = results
+        .iter()
+        .find_map(|r| {
+            let t = r["title"].as_str()?;
+            titles_match_closely(title, t).then(|| t.to_string())
+        })
+        .or_else(|| {
+            results
+                .first()
+                .and_then(|r| r["title"].as_str())
+                .map(|s| s.to_string())
+        })?;
+
+    let summary_url = format!(
+        "https://en.wikipedia.org/api/rest_v1/page/summary/{}",
+        percent_encode(&page_title.replace(' ', "_"))
+    );
+    let sum: serde_json::Value = client
+        .get(&summary_url)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    sum["originalimage"]["source"]
+        .as_str()
+        .or_else(|| sum["thumbnail"]["source"].as_str())
+        .map(|s| s.to_string())
+}
+
+/// Fetch online game metadata (synopsis, studio/developer, release year, genres, source URL)
+/// AND extract dominant colors from found store/thumbnail artwork if available.
+pub async fn fetch_online_game_info(
+    title: &str,
+    console_hint: Option<&str>,
+    lang: Lang,
+) -> (GameInfo, Option<GamePalette>) {
+    let mut info = GameInfo::default();
+    let mut palette: Option<GamePalette> = None;
+
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("Gameshelf/1.0")
+        .timeout(std::time::Duration::from_secs(7))
+        .build()
+    else {
+        return (info, palette);
+    };
+
+    let q = percent_encode(title);
+    let l_param = match lang {
+        Lang::En => "english",
+        Lang::It => "italian",
+    };
+
+    // 1. Steam Store Search -> appdetails
+    let steam_search =
+        format!("https://store.steampowered.com/api/storesearch/?term={q}&l=english&cc=US");
+    if let Ok(resp) = client.get(&steam_search).send().await {
+        if let Ok(json) = resp.json::<serde_json::Value>().await {
+            if let Some(items) = json["items"].as_array() {
+                if let Some(id_num) = items
+                    .iter()
+                    .find(|it| {
+                        it["name"]
+                            .as_str()
+                            .is_some_and(|n| titles_match_closely(title, n))
+                    })
+                    .and_then(|it| it["id"].as_u64())
+                {
+                    let app_url = format!(
+                        "https://store.steampowered.com/api/appdetails?appids={id_num}&l={l_param}"
+                    );
+                    if let Ok(app_resp) = client.get(&app_url).send().await {
+                        if let Ok(app_json) = app_resp.json::<serde_json::Value>().await {
+                            let id_s = id_num.to_string();
+                            let entry = &app_json[&id_s];
+                            if entry["success"].as_bool() == Some(true) {
+                                let d = &entry["data"];
+                                info.overview = d["short_description"]
+                                    .as_str()
+                                    .map(storage::decode_basic_html_entities)
+                                    .filter(|s| !s.is_empty());
+                                if let Some(rel) = d["release_date"]["date"].as_str() {
+                                    let rel = rel.trim();
+                                    if !rel.is_empty() {
+                                        info.release = Some(rel.to_string());
+                                        info.year = rel
+                                            .split_whitespace()
+                                            .find(|tok| {
+                                                tok.len() == 4
+                                                    && tok.chars().all(|c| c.is_ascii_digit())
+                                            })
+                                            .map(|s| s.to_string());
+                                    }
+                                }
+                                if let Some(devs) = d["developers"].as_array() {
+                                    let joined = devs
+                                        .iter()
+                                        .filter_map(|v| v.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    if !joined.is_empty() {
+                                        info.dev = Some(joined);
+                                    }
+                                }
+                                if let Some(pubs) = d["publishers"].as_array() {
+                                    let joined = pubs
+                                        .iter()
+                                        .filter_map(|v| v.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    if !joined.is_empty() {
+                                        info.pub_name = Some(joined);
+                                    }
+                                }
+                                if let Some(genres) = d["genres"].as_array() {
+                                    let joined = genres
+                                        .iter()
+                                        .filter_map(|v| v["description"].as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("; ");
+                                    if !joined.is_empty() {
+                                        info.genres = Some(joined);
+                                    }
+                                }
+                                info.source_url =
+                                    Some(format!("https://store.steampowered.com/app/{id_s}/"));
+                                if let Some(hdr) = d["header_image"].as_str() {
+                                    if let Some(p) =
+                                        sample_remote_image_palette(&client, hdr, title).await
+                                    {
+                                        palette = Some(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Wikipedia localized summary (Genshin Impact, osu!, Zelda, PS2/Switch/console exclusives)
+    if info.overview.is_none() || info.dev.is_none() || palette.is_none() {
+        let wiki_langs: &[&str] = match lang {
+            Lang::It => &["it", "en"],
+            Lang::En => &["en"],
+        };
+        let suffix = match console_hint {
+            Some("sw") => "Nintendo Switch video game",
+            Some("ps2") => "PlayStation 2 video game",
+            Some("gc") => "GameCube Wii video game",
+            Some("wiiu") => "Wii U video game",
+            Some("n3ds") => "Nintendo 3DS video game",
+            _ => "video game",
+        };
+        'wiki_lang: for wl in wiki_langs {
+            let search_q = percent_encode(&format!("{title} {suffix}"));
+            let search_url = format!(
+                "https://{wl}.wikipedia.org/w/api.php?action=query&list=search&srsearch={search_q}&srlimit=3&format=json"
+            );
+            let Ok(resp) = client.get(&search_url).send().await else {
+                continue;
+            };
+            let Ok(json) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            let Some(results) = json["query"]["search"].as_array() else {
+                continue;
+            };
+            let Some(page_title) = results
+                .iter()
+                .find_map(|r| {
+                    let t = r["title"].as_str()?;
+                    titles_match_closely(title, t).then(|| t.to_string())
+                })
+                .or_else(|| {
+                    results
+                        .first()
+                        .and_then(|r| r["title"].as_str())
+                        .map(|s| s.to_string())
+                })
+            else {
+                continue;
+            };
+
+            let summary_url = format!(
+                "https://{wl}.wikipedia.org/api/rest_v1/page/summary/{}",
+                percent_encode(&page_title.replace(' ', "_"))
+            );
+            if let Ok(sresp) = client.get(&summary_url).send().await {
+                if let Ok(sum) = sresp.json::<serde_json::Value>().await {
+                    if info.overview.is_none() {
+                        if let Some(ex) = sum["extract"].as_str() {
+                            let clean = ex.trim();
+                            if !clean.is_empty() {
+                                info.overview = Some(clean.to_string());
+                            }
+                        }
+                    }
+                    if info.year.is_none() {
+                        if let Some(ex) = sum["extract"].as_str() {
+                            if let Some(y) = extract_year_from_text(ex) {
+                                info.year = Some(y.clone());
+                                if info.release.is_none() {
+                                    info.release = Some(y);
+                                }
+                            }
+                        }
+                    }
+                    if info.genres.is_none() {
+                        if let Some(desc) = sum["description"].as_str() {
+                            if !desc.trim().is_empty() {
+                                info.genres = Some(desc.trim().to_string());
+                            }
+                        }
+                    }
+                    if info.source_url.is_none() {
+                        if let Some(u) = sum["content_urls"]["desktop"]["page"].as_str() {
+                            info.source_url = Some(u.to_string());
+                        }
+                    }
+                    if palette.is_none() {
+                        if let Some(thumb) = sum["thumbnail"]["source"].as_str() {
+                            palette = sample_remote_image_palette(&client, thumb, title).await;
+                        }
+                    }
+                    if info.overview.is_some() {
+                        break 'wiki_lang;
+                    }
+                }
+            }
+        }
+    }
+
+    (info, palette)
+}
+
+fn extract_year_from_text(s: &str) -> Option<String> {
+    for tok in s.split(|c: char| !c.is_ascii_digit()) {
+        if tok.len() == 4 {
+            if let Ok(y) = tok.parse::<u32>() {
+                if (1985..=2030).contains(&y) {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn sample_remote_image_palette(
+    client: &reqwest::Client,
+    url: &str,
+    title: &str,
+) -> Option<GamePalette> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    dominant_palette_from_dynamic_image(&img, title)
+}
+
+/// Extract dominant signature colors from a local artwork image or Windows `.exe` icon,
+/// falling back cleanly to a deterministic jewel/neon palette suited to Night Purple.
+pub fn extract_palette_from_exe_or_image(
+    exe_path: Option<&str>,
+    img_path: Option<&str>,
+    title: &str,
+    platform: &str,
+) -> GamePalette {
+    if let Some(path_str) = img_path {
+        let p = Path::new(path_str);
+        if p.is_file() {
+            if let Ok(img) = image::open(p) {
+                if let Some(pal) = dominant_palette_from_dynamic_image(&img, title) {
+                    return pal;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(exe_str) = exe_path {
+        let p = Path::new(exe_str);
+        if p.is_file() {
+            if let Some(pal) = extract_palette_from_windows_exe_icon(p, title) {
+                return pal;
+            }
+        }
+    }
+
+    deterministic_game_palette(title, platform)
+}
+
+pub fn deterministic_game_palette(title: &str, platform: &str) -> GamePalette {
+    let curated: &[([u8; 3], [u8; 3])] = &[
+        ([255, 102, 170], [255, 179, 217]), // osu! pink
+        ([79, 195, 247], [245, 215, 130]),  // Genshin sky / gold
+        ([56, 217, 169], [232, 196, 104]),  // Hyrule emerald / gold
+        ([59, 130, 246], [147, 197, 253]),  // Persona / PlayStation azure
+        ([166, 124, 255], [220, 198, 255]), // Night Purple lavender
+        ([251, 146, 60], [253, 224, 71]),   // Solar amber
+        ([244, 63, 94], [253, 164, 175]),   // Crimson rose
+        ([34, 211, 238], [165, 243, 252]),  // Cyber cyan
+    ];
+
+    let low = title.to_ascii_lowercase();
+    if low.contains("osu!") || low.contains("osulazer") {
+        return GamePalette {
+            primary: curated[0].0,
+            highlight: curated[0].1,
+        };
+    }
+    if low.contains("genshin") {
+        return GamePalette {
+            primary: curated[1].0,
+            highlight: curated[1].1,
+        };
+    }
+    if low.contains("zelda") {
+        return GamePalette {
+            primary: curated[2].0,
+            highlight: curated[2].1,
+        };
+    }
+    if low.contains("persona") {
+        return GamePalette {
+            primary: curated[3].0,
+            highlight: curated[3].1,
+        };
+    }
+
+    let mut hash = 2166136261u32;
+    for b in title.bytes().chain(platform.bytes()) {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    let idx = (hash as usize) % curated.len();
+    GamePalette {
+        primary: curated[idx].0,
+        highlight: curated[idx].1,
+    }
+}
+
+fn dominant_palette_from_dynamic_image(
+    img: &image::DynamicImage,
+    _title: &str,
+) -> Option<GamePalette> {
+    let small = img.resize(32, 32, FilterType::Triangle).to_rgba8();
+    quantize_rgba_palette(small.as_raw())
+}
+
+fn quantize_rgba_palette(rgba: &[u8]) -> Option<GamePalette> {
+    let mut bucket_score = [0.0f32; 12];
+    let mut bucket_r = [0.0f32; 12];
+    let mut bucket_g = [0.0f32; 12];
+    let mut bucket_b = [0.0f32; 12];
+
+    for px in rgba.chunks_exact(4) {
+        let a = px[3] as f32 / 255.0;
+        if a < 0.4 {
+            continue;
+        }
+        let r = px[0] as f32 / 255.0;
+        let g = px[1] as f32 / 255.0;
+        let b = px[2] as f32 / 255.0;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let delta = max_c - min_c;
+        if max_c < 0.22 || delta < 0.14 {
+            continue;
+        }
+        let sat = delta / max_c;
+        let hue = if (max_c - r).abs() < 1e-4 {
+            ((g - b) / delta).rem_euclid(6.0)
+        } else if (max_c - g).abs() < 1e-4 {
+            (b - r) / delta + 2.0
+        } else {
+            (r - g) / delta + 4.0
+        };
+        let b_idx = ((hue * 2.0).floor() as usize).min(11);
+        let weight = a * sat * max_c;
+        bucket_score[b_idx] += weight;
+        bucket_r[b_idx] += r * weight;
+        bucket_g[b_idx] += g * weight;
+        bucket_b[b_idx] += b * weight;
+    }
+
+    let (best_idx, &best_w) = bucket_score
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+    if best_w <= 0.01 {
+        return None;
+    }
+
+    let pr = ((bucket_r[best_idx] / best_w) * 255.0).clamp(70.0, 255.0) as u8;
+    let pg = ((bucket_g[best_idx] / best_w) * 255.0).clamp(70.0, 255.0) as u8;
+    let pb = ((bucket_b[best_idx] / best_w) * 255.0).clamp(70.0, 255.0) as u8;
+
+    let hr = (pr as f32 + (255.0 - pr as f32) * 0.45) as u8;
+    let hg = (pg as f32 + (255.0 - pg as f32) * 0.45) as u8;
+    let hb = (pb as f32 + (255.0 - pb as f32) * 0.45) as u8;
+
+    Some(GamePalette {
+        primary: [pr, pg, pb],
+        highlight: [hr, hg, hb],
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn extract_palette_from_windows_exe_icon(exe_path: &Path, title: &str) -> Option<GamePalette> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Graphics::Gdi::{
+        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    };
+    use windows_sys::Win32::UI::Shell::ExtractIconExW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, GetIconInfo, HICON, ICONINFO,
+    };
+
+    let wide: Vec<u16> = exe_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hicon: HICON = std::ptr::null_mut();
+    let extracted =
+        unsafe { ExtractIconExW(wide.as_ptr(), 0, &mut hicon, std::ptr::null_mut(), 1) };
+    if extracted == 0 || hicon.is_null() {
+        return None;
+    }
+
+    let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetIconInfo(hicon, &mut info) };
+    if ok == 0 || info.hbmColor.is_null() {
+        unsafe {
+            if !info.hbmMask.is_null() {
+                DeleteObject(info.hbmMask as HGDIOBJ);
+            }
+            DestroyIcon(hicon);
+        }
+        return None;
+    }
+
+    let mut bmp: BITMAP = unsafe { std::mem::zeroed() };
+    let obj_sz = unsafe {
+        GetObjectW(
+            info.hbmColor as HGDIOBJ,
+            std::mem::size_of::<BITMAP>() as i32,
+            &mut bmp as *mut _ as *mut _,
+        )
+    };
+    let mut out_pal = None;
+    if obj_sz > 0 && bmp.bmWidth > 0 && bmp.bmHeight.abs() > 0 && bmp.bmWidth <= 512 {
+        let w = bmp.bmWidth;
+        let h = bmp.bmHeight.abs();
+        let mut bi: BITMAPINFO = unsafe { std::mem::zeroed() };
+        bi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..unsafe { std::mem::zeroed() }
+        };
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        let hdc = unsafe { GetDC(std::ptr::null_mut()) };
+        if !hdc.is_null() {
+            let lines = unsafe {
+                GetDIBits(
+                    hdc,
+                    info.hbmColor,
+                    0,
+                    h as u32,
+                    pixels.as_mut_ptr() as *mut _,
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            unsafe { ReleaseDC(std::ptr::null_mut(), hdc) };
+            if lines > 0 {
+                for px in pixels.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+                let _ = title;
+                out_pal = quantize_rgba_palette(&pixels);
+            }
+        }
+    }
+
+    unsafe {
+        if !info.hbmColor.is_null() {
+            DeleteObject(info.hbmColor as HGDIOBJ);
+        }
+        if !info.hbmMask.is_null() {
+            DeleteObject(info.hbmMask as HGDIOBJ);
+        }
+        DestroyIcon(hicon);
+    }
+
+    out_pal
 }
 
 pub async fn fetch_and_cache_ach_icon(

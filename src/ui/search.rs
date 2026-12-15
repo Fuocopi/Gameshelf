@@ -3,7 +3,7 @@ use crate::icons;
 use crate::model::KeyboardTarget;
 use crate::state::{GameshelfApp, Message};
 use crate::theme;
-use crate::ui::prompts::{self, PromptBtn};
+use crate::ui::{default_art, prompts::{self, PromptBtn}};
 use iced::widget::{button, column, container, image, row, scrollable, svg, text, text_input, Space};
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length};
 
@@ -177,14 +177,28 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
                         ..Default::default()
                     })
                     .into()
-                } else {
-                    container(text("?").size(15).color(theme::TEXT_MUTED))
+                } else if (g.cover_path.is_some()
+                    && !app.failed_covers.contains(&(g.id.clone(), !g.installed)))
+                    || app.loading_covers.contains(&(g.id.clone(), !g.installed))
+                {
+                    container(Space::new(thumb_w, thumb_h))
                         .width(thumb_w)
                         .height(thumb_h)
-                        .center_x(thumb_w)
-                        .center_y(thumb_h)
-                        .style(|_| theme::subtle_card_style())
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgb(
+                                0.071, 0.055, 0.098,
+                            ))),
+                            border: Border {
+                                radius: 9.0.into(),
+                                width: 1.0,
+                                color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+                            },
+                            ..Default::default()
+                        })
                         .into()
+                } else {
+                    let g_pal = default_art::resolve_palette(app, g);
+                    default_art::cover_view(g, g_pal, lang, thumb_w, thumb_h, 9.0, 1.0, true)
                 };
 
             let shelf_badge = if !g.installed {

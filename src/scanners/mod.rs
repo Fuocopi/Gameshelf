@@ -1,8 +1,10 @@
 pub mod emulators;
+pub mod pc_scan;
 pub mod steam;
 pub mod stores;
 
 use crate::model::{AppConfig, DetectedEmulator, Game, HistoryEntry, Shelf};
+use crate::storage;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -67,8 +69,32 @@ pub fn scan_all(cfg: &AppConfig) -> ScanResult {
         games.push(eg);
     }
 
-    // Apply per-game custom renames and custom covers from config
+    // Apply cached online metadata and per-game custom renames/covers from config
+    let meta_cache = storage::load_game_meta_cache();
     for g in &mut games {
+        if let Some(cached) = meta_cache.get(&g.id) {
+            if g.info.overview.is_none() {
+                g.info.overview = cached.info.overview.clone();
+            }
+            if g.info.dev.is_none() {
+                g.info.dev = cached.info.dev.clone();
+            }
+            if g.info.pub_name.is_none() {
+                g.info.pub_name = cached.info.pub_name.clone();
+            }
+            if g.info.year.is_none() {
+                g.info.year = cached.info.year.clone();
+            }
+            if g.info.release.is_none() {
+                g.info.release = cached.info.release.clone();
+            }
+            if g.info.genres.is_none() {
+                g.info.genres = cached.info.genres.clone();
+            }
+            if g.info.source_url.is_none() {
+                g.info.source_url = cached.info.source_url.clone();
+            }
+        }
         if let Some(renamed) = cfg.ui.renamed.get(&g.id) {
             if !renamed.trim().is_empty() {
                 g.title = renamed.clone();
@@ -156,26 +182,22 @@ pub fn build_all_candidate_shelves(
         games: pc_games,
     });
 
-    // Any extra auto-detected emulator shelves (e.g. wiiu, gc, ps2, psp, n3ds) that actually have games
-    let extra_defs = [
-        ("wiiu", "Wii U"),
-        ("gc", "GameCube / Wii"),
-        ("ps2", "PS2"),
-        ("psp", "PSP"),
-        ("n3ds", "3DS"),
-    ];
-    for (sid, label) in extra_defs {
+    // Any extra auto-detected or custom emulator shelves that actually have games
+    for (sid, label) in emulators::ALL_CONSOLE_SHELVES {
+        if *sid == "sw" {
+            continue;
+        }
         let mut list: Vec<Game> = visible
             .iter()
-            .filter(|g| g.installed && g.shelf_id == sid)
+            .filter(|g| g.installed && g.shelf_id == *sid)
             .cloned()
             .collect();
         if !list.is_empty() {
             sort_recent_first(&mut list);
             shelves.push(Shelf {
-                id: sid.to_string(),
-                name_en: label.to_string(),
-                name_it: label.to_string(),
+                id: (*sid).to_string(),
+                name_en: (*label).to_string(),
+                name_it: (*label).to_string(),
                 is_new_games: false,
                 games: list,
             });
