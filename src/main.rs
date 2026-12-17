@@ -6,12 +6,15 @@ mod icons;
 mod launcher;
 mod media;
 mod model;
+mod overlay;
+mod patch_notes;
 mod scanners;
 mod sound;
 mod state;
 mod storage;
 mod theme;
 mod ui;
+mod updater;
 
 use crate::gamepad::{GamepadMsg, NavButton};
 use crate::launcher::LaunchUpdate;
@@ -199,6 +202,7 @@ impl GameshelfApp {
             details_game_id: None,
             intro_visible: config.launch.intro_ms > 0,
             intro_progress: 0.0,
+            intro_first_frame_at: None,
             boot_started,
             first_frame_logged: false,
             sleeping: false,
@@ -276,6 +280,7 @@ impl GameshelfApp {
             studio_pane: StudioPane::Categories,
             studio_item_idx: 0,
             studio_stage_idx: 0,
+            studio_exit_focused: false,
             studio_preview_game_id: None,
             studio_preview_backdrop: None,
             loading_studio_preview_for: None,
@@ -300,10 +305,39 @@ impl GameshelfApp {
             cover_crop_editing: false,
             settings_busy: HashMap::new(),
             settings_done: HashMap::new(),
-            controller_brand: ControllerBrand::Xbox,
+            controller_brand: resolve_brand(
+                config.launch.prompt_override,
+                ControllerBrand::Xbox,
+            ),
+            detected_controller_brand: ControllerBrand::Xbox,
+            detected_controller_name: None,
             controller_connected: false,
+            playing_game_id: None,
+            playing_started_at: None,
+            playing_initial_unlocked: 0,
+            now_playing_tab: NowPlayingTab::Achievements,
+            now_playing_ach_idx: 0,
+            window_focused: true,
+            available_update: None,
+            update_download_pct: None,
+            update_in_progress: false,
             toast: None,
+            power_menu_focus: 0,
+            seen_unlocked_achievements: HashMap::new(),
+            test_popup_cycle: 0,
+            feedback_issues: Vec::new(),
+            feedback_loading: false,
+            feedback_error: None,
+            feedback_filter: FeedbackFilter::All,
+            feedback_selected_idx: 0,
+            last_non_steam_poll: None,
         };
+        updater::cleanup_old_exe_on_startup();
+        sound::set_sound_pack(app.config.audio.sound_pack);
+        gamepad::NINTENDO_SWAP_AB.store(app.config.launch.nintendo_swap_ab, Ordering::SeqCst);
+        gamepad::set_stick_deadzone_pct(app.config.launch.stick_deadzone_pct);
+        gamepad::set_rumble_enabled(app.config.launch.rumble_enabled);
+        gamepad::set_remap_preset(app.config.launch.controller_remap);
 
         if !app.config.ui.steam_categories_imported {
             let imported = scanners::steam::load_steam_collections(&app.config.steam);
@@ -314,7 +348,23 @@ impl GameshelfApp {
             let _ = storage::save_config(&app.config);
         }
 
-        app.rebuild_shelves_inner(false, Some(&config.ui.last_shelf));
+        let startup_target = match app.config.ui.startup_shelf.as_str() {
+            "" | "last" => config.ui.last_shelf.clone(),
+            "all" | "home" => "home".to_string(),
+            other => other.to_string(),
+        };
+        app.rebuild_shelves_inner(false, Some(&startup_target));
+
+        if !app.onboarding_open {
+            if app.config.ui.last_seen_version.is_empty() {
+                app.config.ui.last_seen_version = updater::APP_VERSION.to_string();
+                let _ = storage::save_config(&app.config);
+            } else if app.config.ui.last_seen_version != updater::APP_VERSION {
+                app.active_modal = ActiveModal::PatchNotes;
+                app.config.ui.last_seen_version = updater::APP_VERSION.to_string();
+                let _ = storage::save_config(&app.config);
+            }
+        }
         app.sort_target_shelf_id = app
             .shelves
             .get(app.active_shelf_idx)
@@ -419,6 +469,10 @@ impl GameshelfApp {
             ),
             app.warmup_visible_media_task(),
             sync_window_metrics_task(),
+            Task::perform(
+                updater::check_latest_release(),
+                Message::UpdateCheckCompleted,
+            ),
         ];
 
         if start_fullscreen {
@@ -509,6 +563,9 @@ impl GameshelfApp {
         {
             return true;
         }
+        if matches!(self.active_modal, ActiveModal::NowPlaying) {
+            return false;
+        }
         // PS4 wave dynamic backdrop animates only when visible and enabled
         let studio_anim_visible = matches!(self.active_modal, ActiveModal::Studio(_))
             && matches!(
@@ -548,6 +605,7 @@ impl GameshelfApp {
 
         let mut subs = vec![
             gamepad::subscription().map(Message::Gamepad),
+            window::events().map(|(_, ev)| Message::WindowEvent(ev)),
             window::resize_events().map(|(_, size)| Message::WindowResized(size)),
             iced::keyboard::on_key_press(|key, modifiers| {
                 Some(Message::KeyboardEvent(KeyEvent::KeyPressed {
@@ -582,16 +640,38 @@ impl GameshelfApp {
         }
         let poll_secs = self.config.launch.ach_poll_secs;
         if poll_secs > 0
-            && self
+            && (self
                 .active_details_or_current_game()
                 .map(|g| g.source == GameSource::Steam)
                 .unwrap_or(false)
+                || (matches!(self.active_modal, ActiveModal::NowPlaying)
+                    && self
+                        .playing_game_id
+                        .as_deref()
+                        .and_then(|gid| self.games.iter().find(|g| g.id == gid))
+                        .map(|g| {
+                            matches!(
+                                g.source,
+                                GameSource::Steam
+                                    | GameSource::Emulator
+                                    | GameSource::Gog
+                                    | GameSource::Xbox
+                            )
+                        })
+                        .unwrap_or(false)))
         {
             subs.push(
                 iced::time::every(Duration::from_secs(poll_secs)).map(|_| Message::StatsPollTick),
             );
         }
-        if self.config.appearance.show_clock {
+        if let Some(scan_secs) = self.config.ui.auto_scan_schedule.interval_secs() {
+            subs.push(
+                iced::time::every(Duration::from_secs(scan_secs)).map(|_| Message::AutoScanTick),
+            );
+        }
+        if matches!(self.active_modal, ActiveModal::NowPlaying) {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::ClockTick));
+        } else if self.config.appearance.show_clock {
             let interval = if self.config.appearance.clock_show_seconds {
                 Duration::from_millis(500)
             } else {
@@ -875,7 +955,7 @@ impl GameshelfApp {
             }
             if self.loading_achievements_for.as_deref() != Some(&sel_game.id) {
                 tasks.push(spawn_achievements_load(
-                    self.config.steam.clone(),
+                    self.config.clone(),
                     sel_game.clone(),
                     self.config.language,
                 ));
@@ -1003,6 +1083,24 @@ impl GameshelfApp {
         self.ach_focus_idx = 0;
         self.ach_sort_menu_open = false;
         self.ach_sort_focused = false;
+        self.ach_filter = match self.config.ui.default_ach_filter {
+            AchFilterMode::All => AchFilter::All,
+            AchFilterMode::Unlocked => AchFilter::Unlocked,
+            AchFilterMode::Locked => AchFilter::Locked,
+        };
+        self.ach_sort = match self.config.ui.default_ach_sort {
+            AchSortMode::Default | AchSortMode::UnlockedFirst => AchSort::UnlockedRarest,
+            AchSortMode::LockedFirst => AchSort::MostCommon,
+            AchSortMode::RarestFirst => AchSort::Rarest,
+        };
+        self.ach_filter_pos = match self.ach_filter {
+            AchFilter::All => 0.0,
+            AchFilter::Unlocked => 1.0,
+            AchFilter::Locked => 2.0,
+        };
+        self.ach_filter_from = self.ach_filter_pos;
+        self.ach_filter_to = self.ach_filter_pos;
+        self.ach_filter_start = None;
         self.details_focus_idx = match tab {
             DetailsTab::Info => 0,
             DetailsTab::Achievements => 1,
@@ -1061,11 +1159,9 @@ impl GameshelfApp {
                 self.loading_hero_for = Some(g.id.clone());
                 tasks.push(spawn_hero_banner_load(g.clone()));
             }
-            if g.source == GameSource::Steam
-                && self.loading_achievements_for.as_deref() != Some(&g.id)
-            {
+            if self.loading_achievements_for.as_deref() != Some(&g.id) {
                 tasks.push(spawn_achievements_load(
-                    self.config.steam.clone(),
+                    self.config.clone(),
                     g.clone(),
                     self.config.language,
                 ));
@@ -1141,6 +1237,9 @@ impl GameshelfApp {
             ActiveModal::PcScan => "PC Games & Emulators Scanner".to_string(),
             ActiveModal::Keyboard(t) => format!("On-Screen Keyboard ({t:?})"),
             ActiveModal::Launching => "Launching Game".to_string(),
+            ActiveModal::NowPlaying => "Now Playing Hub".to_string(),
+            ActiveModal::PowerMenu => "Power & Session".to_string(),
+            ActiveModal::PatchNotes => "Patch Notes".to_string(),
         }
     }
 
@@ -1478,7 +1577,58 @@ impl GameshelfApp {
                     |(ce, dir)| Message::EmulatorRomFolderPicked(ce, dir),
                 )
             }
+            DialogAction::ConfirmExitApp => iced::exit(),
+            DialogAction::StartAppUpdate => self.update(Message::StartAppUpdate),
+            DialogAction::DownloadMissingLauncher {
+                game_id,
+                game_title,
+                source,
+                appid,
+                install_url,
+            } => {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &install_url])
+                    .spawn();
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if !self
+                    .config
+                    .ui
+                    .pending_launcher_installs
+                    .iter()
+                    .any(|p| p.game_id == game_id)
+                {
+                    self.config
+                        .ui
+                        .pending_launcher_installs
+                        .push(PendingLauncherInstall {
+                            game_id,
+                            game_title: game_title.clone(),
+                            source,
+                            appid,
+                            requested_at: now_ts,
+                        });
+                    let _ = storage::save_config(&self.config);
+                }
+                let launcher_nm = launcher::store_launcher_info(source)
+                    .map(|i| i.name)
+                    .unwrap_or("Launcher");
+                self.show_toast(match self.config.language {
+                    Lang::En => format!("Opening {launcher_nm} installer — queued {game_title}"),
+                    Lang::It => format!("Apro installer {launcher_nm} — in coda {game_title}"),
+                });
+                Task::none()
+            }
         }
+    }
+
+    fn resolve_effective_brand(&mut self) {
+        self.controller_brand = resolve_brand(
+            self.config.launch.prompt_override,
+            self.detected_controller_brand,
+        );
     }
 
     fn count_uncategorized_visible(&self) -> usize {
@@ -1529,8 +1679,14 @@ impl GameshelfApp {
                     let ms = self.boot_started.elapsed().as_millis();
                     storage::log_line(&format!("First GPU frame rendered in {ms} ms"));
                 }
-                let elapsed = now.duration_since(self.boot_started).as_millis() as f32;
-                let target = self.config.launch.intro_ms.max(150) as f32;
+                if self.config.launch.intro_ms == 0 {
+                    self.intro_progress = 1.0;
+                    self.intro_visible = false;
+                    return Task::none();
+                }
+                let start = *self.intro_first_frame_at.get_or_insert(now);
+                let elapsed = now.duration_since(start).as_millis() as f32;
+                let target = self.config.launch.intro_ms as f32;
                 self.intro_progress = (elapsed / target).clamp(0.0, 1.0);
                 if elapsed >= target {
                     self.intro_visible = false;
@@ -1567,11 +1723,31 @@ impl GameshelfApp {
                             if mtime.is_some() && mtime != self.active_ach_stats_mtime {
                                 self.active_ach_stats_mtime = mtime;
                                 return spawn_achievements_load(
-                                    self.config.steam.clone(),
+                                    self.config.clone(),
                                     g,
                                     self.config.language,
                                 );
                             }
+                        }
+                    }
+                    if matches!(self.active_modal, ActiveModal::NowPlaying)
+                        && matches!(
+                            g.source,
+                            GameSource::Emulator | GameSource::Gog | GameSource::Xbox
+                        )
+                    {
+                        let min_gap = Duration::from_secs(self.config.launch.ach_poll_secs.max(10));
+                        let due = self
+                            .last_non_steam_poll
+                            .map(|t| t.elapsed() >= min_gap)
+                            .unwrap_or(true);
+                        if due {
+                            self.last_non_steam_poll = Some(Instant::now());
+                            return spawn_achievements_load(
+                                self.config.clone(),
+                                g,
+                                self.config.language,
+                            );
                         }
                     }
                 }
@@ -1715,7 +1891,12 @@ impl GameshelfApp {
                 if self.selected_game_idx == 0
                     && self.boot_started.elapsed() < Duration::from_secs(5)
                 {
-                    self.rebuild_shelves_inner(false, None);
+                    let target_override = match self.config.ui.startup_shelf.as_str() {
+                        "" | "last" => None,
+                        "all" | "home" => Some("home".to_string()),
+                        other => Some(other.to_string()),
+                    };
+                    self.rebuild_shelves_inner(false, target_override.as_deref());
                 } else {
                     self.rebuild_shelves();
                 }
@@ -1873,13 +2054,104 @@ impl GameshelfApp {
                 Task::none()
             }
             Message::AchievementsLoaded { game_id, summary } => {
+                let mut tasks = Vec::new();
+
+                // Seed or detect newly unlocked achievements for live A1-2 + M3 overlay popups
+                if let Some(ref sum) = summary {
+                    let is_first = !self.seen_unlocked_achievements.contains_key(&game_id);
+                    let seen = self
+                        .seen_unlocked_achievements
+                        .entry(game_id.clone())
+                        .or_default();
+                    if is_first {
+                        for a in &sum.items {
+                            if a.unlocked {
+                                seen.insert(a.id.clone());
+                            }
+                        }
+                    } else {
+                        let new_unlocks: Vec<Achievement> = sum
+                            .items
+                            .iter()
+                            .filter(|a| a.unlocked && seen.insert(a.id.clone()))
+                            .cloned()
+                            .collect();
+                        if self.config.launch.ach_popups_enabled
+                            && self.playing_game_id.as_deref() == Some(&game_id)
+                            && !new_unlocks.is_empty()
+                        {
+                            let platform = self
+                                .games
+                                .iter()
+                                .find(|g| g.id == game_id)
+                                .map(|g| match g.source {
+                                    GameSource::Steam => "STEAM",
+                                    GameSource::Gog => "GOG",
+                                    GameSource::Epic => "EPIC",
+                                    GameSource::Xbox => "XBOX",
+                                    GameSource::Emulator => "RETROACHIEVEMENTS",
+                                    GameSource::Ubisoft => "UBISOFT",
+                                    GameSource::Ea => "EA",
+                                    GameSource::Custom => "GAMESHELF",
+                                })
+                                .unwrap_or("STEAM")
+                                .to_string();
+                            let corner = self.config.launch.ach_popup_corner;
+                            let lang = self.config.language;
+                            let duration_ms = self.config.launch.ach_popup_duration_ms;
+                            let glow = self.config.launch.ach_popup_glow;
+                            let show_rarity = self.config.launch.ach_popup_show_rarity;
+                            let show_desc = self.config.launch.ach_popup_show_desc;
+                            let show_bar = self.config.launch.ach_popup_show_bar;
+                            if self.config.launch.ach_popup_sound {
+                                sound::play(
+                                    UiSound::Achievement,
+                                    self.config.audio.sound_enabled,
+                                    self.config.audio.volume,
+                                );
+                            }
+                            let unlocked_count = sum.unlocked;
+                            let total_count = sum.total;
+                            for a in new_unlocks {
+                                let gid = game_id.clone();
+                                let plat = platform.clone();
+                                tasks.push(Task::perform(
+                                    async move {
+                                        let icon_rgba = if let Some(ref url) = a.icon_url {
+                                            overlay::fetch_icon_rgba_for_popup(&gid, &a.id, url).await
+                                        } else {
+                                            overlay::load_cached_icon_rgba(&gid, &a.id)
+                                        };
+                                        overlay::show_achievement_popup(overlay::PopupRequest {
+                                            title: a.name,
+                                            description: a.description,
+                                            platform: plat,
+                                            rarity_pct: a.rarity_pct,
+                                            unlocked_count,
+                                            total_count,
+                                            corner,
+                                            lang,
+                                            icon_rgba,
+                                            duration_ms,
+                                            glow,
+                                            show_rarity,
+                                            show_desc,
+                                            show_bar,
+                                        });
+                                    },
+                                    |_| Message::Noop,
+                                ));
+                            }
+                        }
+                    }
+                }
+
                 if self
                     .active_details_or_current_game()
                     .map(|g| g.id.as_str())
                     == Some(&game_id)
                 {
                     self.active_achievements = summary.clone();
-                    let mut icon_tasks = Vec::new();
                     if let Some(sum) = summary {
                         for a in sum.items.into_iter().take(48) {
                             if let Some(url) = a.icon_url {
@@ -1891,7 +2163,7 @@ impl GameshelfApp {
                                     self.loading_ach_icons.insert(key.clone());
                                     let gid = game_id.clone();
                                     let aid = a.id.clone();
-                                    icon_tasks.push(Task::perform(
+                                    tasks.push(Task::perform(
                                         async move {
                                             let h = media::fetch_and_cache_ach_icon(
                                                 &gid, &aid, &url, locked,
@@ -1910,9 +2182,8 @@ impl GameshelfApp {
                             }
                         }
                     }
-                    return Task::batch(icon_tasks);
                 }
-                Task::none()
+                Task::batch(tasks)
             }
             Message::AchIconLoaded { key, handle } => {
                 self.loading_ach_icons.remove(&key);
@@ -2052,6 +2323,7 @@ impl GameshelfApp {
                 self.studio_pane = StudioPane::Categories;
                 self.studio_item_idx = 0;
                 self.studio_stage_idx = 0;
+                self.studio_exit_focused = false;
                 self.top_bar_focus = TopBarFocus::Tools;
                 self.active_modal = ActiveModal::Studio(tab);
                 self.sync_studio_preview_media_task()
@@ -2149,6 +2421,7 @@ impl GameshelfApp {
                         self.manage_wp_hovered = false;
                         self.manage_thumb_hovered = None;
                         self.kb_return_to_manage = false;
+                        self.studio_exit_focused = false;
                         self.details_game_id = None;
                         self.wp_discover_attempts = 0;
                         self.active_modal = ActiveModal::None;
@@ -2428,6 +2701,7 @@ impl GameshelfApp {
                 );
                 self.onboarding_open = false;
                 self.config.ui.onboarding_completed = true;
+                self.config.ui.last_seen_version = updater::APP_VERSION.to_string();
                 let _ = storage::save_config(&self.config);
                 Task::none()
             }
@@ -2440,6 +2714,7 @@ impl GameshelfApp {
                 let imported = self.import_selected_pc_scan_candidates();
                 self.onboarding_open = false;
                 self.config.ui.onboarding_completed = true;
+                self.config.ui.last_seen_version = updater::APP_VERSION.to_string();
                 let _ = storage::save_config(&self.config);
                 self.show_toast(if imported > 0 {
                     match self.config.language {
@@ -2907,6 +3182,14 @@ impl GameshelfApp {
                         .find(|c| &c.id == cid)
                         .map(|c| c.name.clone())
                         .unwrap_or_default(),
+                    KeyboardTarget::GithubToken => self.config.ui.github_token.clone(),
+                    KeyboardTarget::RetroAchUser => {
+                        self.config.emulators.retroachievements_user.clone()
+                    }
+                    KeyboardTarget::RetroAchApiKey => {
+                        self.config.emulators.retroachievements_api_key.clone()
+                    }
+                    KeyboardTarget::XboxOpenXblKey => self.config.stores.xbox_openxbl_key.clone(),
                 };
                 self.kb_return_to_manage =
                     matches!(self.active_modal, ActiveModal::Details(DetailsTab::Manage));
@@ -3038,18 +3321,26 @@ impl GameshelfApp {
                 self.sync_studio_preview_media_task()
             }
             Message::SelectSettingsSection(sec) => {
+                self.studio_exit_focused = false;
                 self.studio_section = sec;
                 self.studio_item_idx = 0;
                 self.studio_stage_idx = 0;
                 self.sync_studio_preview_media_task()
             }
             Message::SelectStudioItem(idx) => {
-                let max = ui::studio::section_items(self.studio_section)
-                    .len()
-                    .saturating_sub(1);
+                let items = ui::studio::section_items(self.studio_section);
+                let max = items.len().saturating_sub(1);
                 self.studio_item_idx = idx.min(max);
                 self.studio_stage_idx = 0;
                 self.studio_pane = StudioPane::Items;
+                if matches!(
+                    items.get(self.studio_item_idx),
+                    Some(ui::studio::StudioItem::FeedbackManager)
+                ) && self.feedback_issues.is_empty()
+                    && !self.feedback_loading
+                {
+                    return self.update(Message::RefreshFeedbackIssues);
+                }
                 Task::none()
             }
             Message::FocusStudioStage(idx) => {
@@ -3708,6 +3999,8 @@ impl GameshelfApp {
             }
             Message::ToggleRumble(v) => {
                 self.config.audio.rumble = v;
+                self.config.launch.rumble_enabled = v;
+                gamepad::set_rumble_enabled(v);
                 let _ = storage::save_config(&self.config);
                 Task::none()
             }
@@ -3734,6 +4027,23 @@ impl GameshelfApp {
             }
             Message::ToggleTrueSleep(v) => {
                 self.config.launch.true_sleep_mode = v;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetInGameMode(mode) => {
+                self.config.launch.in_game_mode = mode;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetPromptOverride(mode) => {
+                self.config.launch.prompt_override = mode;
+                self.resolve_effective_brand();
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::ToggleNintendoSwapAb(v) => {
+                self.config.launch.nintendo_swap_ab = v;
+                gamepad::NINTENDO_SWAP_AB.store(v, Ordering::SeqCst);
                 let _ = storage::save_config(&self.config);
                 Task::none()
             }
@@ -3785,6 +4095,216 @@ impl GameshelfApp {
                 launcher::open_folder(&storage::data_dir().to_string_lossy());
                 Task::none()
             }
+            Message::RequestExitApp => {
+                let lang = self.config.language;
+                self.open_dialog(AppDialog {
+                    kind: DialogKind::Danger,
+                    eyebrow: i18n::t(lang, "EXIT GAMESHELF", "ESCI DA GAMESHELF").to_string(),
+                    title: i18n::t(lang, "Close Gameshelf?", "Vuoi chiudere Gameshelf?").to_string(),
+                    lead: i18n::t(
+                        lang,
+                        "Any running games stay open. Your shelves, categories, and settings are already saved.",
+                        "I giochi aperti continueranno a girare. Libreria, categorie e impostazioni sono già salvate.",
+                    )
+                    .to_string(),
+                    bullets: Vec::new(),
+                    path_prefix: None,
+                    path_segments: Vec::new(),
+                    extra_label: None,
+                    extra_action: None,
+                    primary_label: Some(
+                        i18n::t(lang, "EXIT GAMESHELF", "ESCI DA GAMESHELF").to_string(),
+                    ),
+                    primary_action: Some(DialogAction::ConfirmExitApp),
+                    cancel_label: i18n::t(lang, "Cancel", "Annulla").to_string(),
+                });
+                Task::none()
+            }
+            Message::MinimizeWindow => {
+                window::get_latest().and_then(|id| window::minimize(id, true))
+            }
+            Message::ForceCloseActiveGame => {
+                if launcher::force_close_active_game() {
+                    self.show_toast(i18n::t(
+                        self.config.language,
+                        "Closing running game…",
+                        "Chiusura del gioco in corso…",
+                    ));
+                }
+                Task::none()
+            }
+            Message::ExitNowPlayingView => {
+                self.exit_true_sleep();
+                gamepad::NOW_PLAYING_ACTIVE.store(false, Ordering::SeqCst);
+                self.playing_game_id = None;
+                self.playing_started_at = None;
+                self.now_playing_ach_idx = 0;
+                self.active_modal = ActiveModal::None;
+                self.warmup_visible_media_task()
+            }
+            Message::SetNowPlayingTab(tab) => {
+                self.now_playing_tab = tab;
+                Task::none()
+            }
+            Message::TogglePinAchievement(gid, api_name) => {
+                let entry = self
+                    .config
+                    .ui
+                    .pinned_achievements
+                    .entry(gid)
+                    .or_default();
+                if let Some(pos) = entry.iter().position(|id| id == &api_name) {
+                    entry.remove(pos);
+                } else {
+                    let cap = self.config.launch.max_pinned_achievements.clamp(1, 5);
+                    while entry.len() >= cap {
+                        entry.remove(0);
+                    }
+                    entry.push(api_name);
+                }
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::CheckForUpdates => {
+                self.mark_action_busy(SettingsActionId::CheckUpdates);
+                Task::perform(
+                    updater::check_latest_release(),
+                    Message::UpdateCheckCompleted,
+                )
+            }
+            Message::UpdateCheckCompleted(res) => {
+                let manual = self
+                    .settings_busy
+                    .remove(&SettingsActionId::CheckUpdates)
+                    .is_some();
+                match res {
+                    Ok(Some(info)) => {
+                        let tag = info.tag.clone();
+                        self.available_update = Some(info);
+                        if manual {
+                            let msg = match self.config.language {
+                                Lang::En => format!("Found {tag}"),
+                                Lang::It => format!("Trovata {tag}"),
+                            };
+                            self.mark_action_done(SettingsActionId::CheckUpdates, msg);
+                            return self.update(Message::OpenUpdateDialog);
+                        }
+                    }
+                    Ok(None) => {
+                        if manual {
+                            let msg = i18n::t(
+                                self.config.language,
+                                "Up to date",
+                                "Già aggiornato",
+                            )
+                            .to_string();
+                            self.mark_action_done(SettingsActionId::CheckUpdates, msg.clone());
+                            self.show_toast(msg);
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.show_toast(format!(
+                                "{}: {e}",
+                                i18n::t(
+                                    self.config.language,
+                                    "Update check failed",
+                                    "Controllo aggiornamenti fallito",
+                                )
+                            ));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenUpdateDialog => {
+                let Some(upd) = self.available_update.clone() else {
+                    return Task::none();
+                };
+                let lang = self.config.language;
+                let summary = updater::summarize_release_notes(&upd.notes, 5);
+                let mut bullets = vec![(
+                    i18n::t(lang, "Version:", "Versione:").to_string(),
+                    format!("v{}  →  {}", updater::APP_VERSION, upd.tag),
+                )];
+                if !summary.is_empty() {
+                    bullets.push((
+                        i18n::t(lang, "Highlights:", "Novità:").to_string(),
+                        summary,
+                    ));
+                }
+                self.open_dialog(AppDialog {
+                    kind: DialogKind::Help,
+                    eyebrow: i18n::t(lang, "UPDATE AVAILABLE", "AGGIORNAMENTO DISPONIBILE")
+                        .to_string(),
+                    title: match lang {
+                        Lang::En => format!("Gameshelf {}", upd.tag),
+                        Lang::It => format!("Gameshelf {}", upd.tag),
+                    },
+                    lead: i18n::t(
+                        lang,
+                        "Download and install directly from GitHub Releases? Your portable data/ folder, covers, and settings stay untouched.",
+                        "Vuoi scaricare e installare subito da GitHub Releases? La tua cartella data/, copertine e impostazioni restano intatte.",
+                    )
+                    .to_string(),
+                    bullets,
+                    path_prefix: None,
+                    path_segments: Vec::new(),
+                    extra_label: None,
+                    extra_action: None,
+                    primary_label: Some(
+                        i18n::t(lang, "UPDATE NOW", "AGGIORNA ORA").to_string(),
+                    ),
+                    primary_action: Some(DialogAction::StartAppUpdate),
+                    cancel_label: i18n::t(lang, "Later", "Più tardi").to_string(),
+                });
+                Task::none()
+            }
+            Message::StartAppUpdate => {
+                if self.update_in_progress {
+                    return Task::none();
+                }
+                let Some(upd) = self.available_update.clone() else {
+                    return Task::none();
+                };
+                let Some(asset_url) = upd.asset_url else {
+                    launcher::open_url(&upd.html_url);
+                    return Task::none();
+                };
+                self.update_in_progress = true;
+                self.update_download_pct = Some(0);
+                Task::run(
+                    iced::stream::channel(32, move |mut tx| async move {
+                        updater::download_and_apply_update(asset_url, |ev| {
+                            let _ = tx.try_send(ev);
+                        })
+                        .await;
+                    }),
+                    Message::AppUpdateProgress,
+                )
+            }
+            Message::AppUpdateProgress(ev) => match ev {
+                updater::UpdateProgress::Progress { downloaded, total } => {
+                    let pct = if total > 0 {
+                        ((downloaded * 100) / total).min(100) as u8
+                    } else {
+                        0
+                    };
+                    self.update_download_pct = Some(pct);
+                    Task::none()
+                }
+                updater::UpdateProgress::ReadyToRestart => {
+                    self.update_download_pct = Some(100);
+                    self.update_in_progress = false;
+                    iced::exit()
+                }
+                updater::UpdateProgress::Failed(err) => {
+                    self.update_download_pct = None;
+                    self.update_in_progress = false;
+                    self.show_toast(err);
+                    Task::none()
+                }
+            },
             Message::BrowseCustomGameExe => Task::perform(
                 async move {
                     tokio::task::spawn_blocking(|| {
@@ -4758,14 +5278,42 @@ impl GameshelfApp {
                         self.studio_section = SettingsSection::ShelvesSort;
                         self.active_modal = ActiveModal::Studio(StudioTab::Settings);
                     }
+                    KeyboardTarget::GithubToken => {
+                        self.config.ui.github_token = val;
+                        let _ = storage::save_config(&self.config);
+                        self.studio_section = SettingsSection::SetupData;
+                        self.active_modal = ActiveModal::Studio(StudioTab::Settings);
+                    }
+                    KeyboardTarget::RetroAchUser => {
+                        self.config.emulators.retroachievements_user = val;
+                        let _ = storage::save_config(&self.config);
+                        self.studio_section = SettingsSection::Emulators;
+                        self.active_modal = ActiveModal::Studio(StudioTab::Settings);
+                    }
+                    KeyboardTarget::RetroAchApiKey => {
+                        self.config.emulators.retroachievements_api_key = val;
+                        let _ = storage::save_config(&self.config);
+                        self.studio_section = SettingsSection::Emulators;
+                        self.active_modal = ActiveModal::Studio(StudioTab::Settings);
+                    }
+                    KeyboardTarget::XboxOpenXblKey => {
+                        self.config.stores.xbox_openxbl_key = val;
+                        let _ = storage::save_config(&self.config);
+                        self.studio_section = SettingsSection::Library;
+                        self.active_modal = ActiveModal::Studio(StudioTab::Settings);
+                    }
                 }
                 Task::none()
             }
 
             // Hardware & Lifecycle
             Message::Gamepad(gp) => match gp {
-                GamepadMsg::BrandDetected(b) => {
-                    self.controller_brand = b;
+                GamepadMsg::BrandDetected(b, name) => {
+                    self.detected_controller_brand = b;
+                    if !name.trim().is_empty() {
+                        self.detected_controller_name = Some(name);
+                    }
+                    self.resolve_effective_brand();
                     Task::none()
                 }
                 GamepadMsg::ConnectionChanged(c) => {
@@ -4812,6 +5360,10 @@ impl GameshelfApp {
                     Task::none()
                 }
                 KeyEvent::KeyPressed { key, text: typed_text, .. } => {
+                    if self.detected_controller_brand != ControllerBrand::KeyboardMouse {
+                        self.detected_controller_brand = ControllerBrand::KeyboardMouse;
+                        self.resolve_effective_brand();
+                    }
                     // Handle custom title text_input synthetic key
                     if matches!(key, Key::Named(Named::F24)) {
                         if let Some(s) = typed_text {
@@ -4840,6 +5392,7 @@ impl GameshelfApp {
                         Key::Named(Named::Tab) => Some(NavButton::Menu),
                         Key::Character(c) if c.as_str() == "/" => Some(NavButton::View),
                         Key::Named(Named::F1) => Some(NavButton::Feedback),
+                        Key::Named(Named::F2) => Some(NavButton::UpdateCheck),
                         Key::Character(c) if c.eq_ignore_ascii_case("q") => {
                             Some(NavButton::PrevTab)
                         }
@@ -4887,7 +5440,43 @@ impl GameshelfApp {
                 LaunchUpdate::Started { .. } => Task::none(),
                 LaunchUpdate::GameReadyEnterSleep => {
                     self.active_modal = ActiveModal::None;
-                    if self.config.launch.true_sleep_mode {
+                    if self.config.launch.in_game_mode == InGameMode::NowPlayingHub {
+                        let gid = self.launching_cover_id.clone();
+                        self.playing_game_id = gid.clone();
+                        self.playing_started_at = Some(Instant::now());
+                        self.now_playing_tab = NowPlayingTab::Achievements;
+                        self.now_playing_ach_idx = 0;
+                        self.playing_initial_unlocked =
+                            self.active_achievements.as_ref().map(|s| s.unlocked).unwrap_or(0);
+                        // Keep only the active game cover & backdrop in RAM so GPU/RAM stays near 0%
+                        if let Some(keep_id) = &gid {
+                            self.cover_handles.retain(|(id, _), _| id == keep_id);
+                        } else {
+                            self.cover_handles.clear();
+                        }
+                        self.prev_backdrop = None;
+                        self.hero_banner = None;
+                        self.loading_covers.clear();
+                        self.loading_hero_for = None;
+                        self.loading_backdrop_for = None;
+                        launcher::SLEEPING_FLAG.store(true, Ordering::SeqCst);
+                        gamepad::NOW_PLAYING_ACTIVE.store(true, Ordering::SeqCst);
+                        self.active_modal = ActiveModal::NowPlaying;
+                        if let Some(g) = gid
+                            .as_deref()
+                            .and_then(|id| self.games.iter().find(|g| g.id == id))
+                            .cloned()
+                        {
+                            if self.active_achievements.is_none() {
+                                return spawn_achievements_load(
+                                    self.config.clone(),
+                                    g,
+                                    self.config.language,
+                                );
+                            }
+                        }
+                        return Task::none();
+                    } else if self.config.launch.true_sleep_mode {
                         self.enter_true_sleep();
                         return window::get_latest().and_then(|id| window::minimize(id, true));
                     }
@@ -4897,14 +5486,40 @@ impl GameshelfApp {
                     game_id,
                     duration_ms,
                 } => {
+                    let prev_unlocked = self.playing_initial_unlocked;
+                    self.playing_game_id = None;
+                    self.playing_started_at = None;
+                    self.now_playing_ach_idx = 0;
+                    gamepad::NOW_PLAYING_ACTIVE.store(false, Ordering::SeqCst);
                     self.active_modal = ActiveModal::None;
                     let was_sleeping = self.sleeping;
                     if was_sleeping {
                         self.exit_true_sleep();
+                    } else {
+                        launcher::SLEEPING_FLAG.store(false, Ordering::SeqCst);
                     }
                     if duration_ms >= 3_000 {
                         storage::record_session(&mut self.history, &game_id, duration_ms);
                         self.rebuild_shelves();
+                    }
+                    let mins = (duration_ms / 60_000).max(1);
+                    let ach_delta = self
+                        .active_achievements
+                        .as_ref()
+                        .map(|s| s.unlocked.saturating_sub(prev_unlocked))
+                        .unwrap_or(0);
+                    if duration_ms >= 3_000 {
+                        let recap = match (self.config.language, ach_delta > 0) {
+                            (Lang::En, true) => {
+                                format!("Session complete · +{mins}m · +{ach_delta} achievement(s)")
+                            }
+                            (Lang::En, false) => format!("Session complete · +{mins}m"),
+                            (Lang::It, true) => {
+                                format!("Sessione conclusa · +{mins}m · +{ach_delta} nuovi obiettivi")
+                            }
+                            (Lang::It, false) => format!("Sessione conclusa · +{mins}m"),
+                        };
+                        self.show_toast(recap);
                     }
                     let mut tasks = vec![self.warmup_visible_media_task()];
                     if was_sleeping {
@@ -4916,13 +5531,11 @@ impl GameshelfApp {
                         }));
                     }
                     if let Some(g) = self.current_game_cloned() {
-                        if g.source == GameSource::Steam {
-                            tasks.push(spawn_achievements_load(
-                                self.config.steam.clone(),
-                                g,
-                                self.config.language,
-                            ));
-                        }
+                        tasks.push(spawn_achievements_load(
+                            self.config.clone(),
+                            g,
+                            self.config.language,
+                        ));
                     }
                     Task::batch(tasks)
                 }
@@ -4945,7 +5558,385 @@ impl GameshelfApp {
                     Task::none()
                 }
             },
-            Message::WindowEvent(_) | Message::Noop => Task::none(),
+            Message::WindowEvent(ev) => {
+                match ev {
+                    window::Event::Focused => {
+                        self.window_focused = true;
+                        gamepad::WINDOW_FOCUSED.store(true, Ordering::SeqCst);
+                    }
+                    window::Event::Unfocused => {
+                        self.window_focused = false;
+                        gamepad::WINDOW_FOCUSED.store(false, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::OpenPowerMenu => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.power_menu_focus = 0;
+                self.active_modal = ActiveModal::PowerMenu;
+                Task::none()
+            }
+            Message::ClosePowerMenu => {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.power_menu_focus = 0;
+                self.active_modal = ActiveModal::None;
+                Task::none()
+            }
+            Message::MinimizeApp => {
+                self.power_menu_focus = 0;
+                self.active_modal = ActiveModal::None;
+                window::get_latest().and_then(|id| window::minimize(id, true))
+            }
+            Message::ExitApp => iced::exit(),
+            Message::ToggleAchPopups => {
+                self.config.launch.ach_popups_enabled = !self.config.launch.ach_popups_enabled;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetAchPopupCorner(corner) => {
+                self.config.launch.ach_popup_corner = corner;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::ToggleSuppressOtherPopups => {
+                let target = !self.config.launch.ach_suppress_other_popups;
+                self.config.launch.ach_suppress_other_popups = target;
+                let _ = storage::save_config(&self.config);
+                let steam_cfg = self.config.steam.clone();
+                match overlay::apply_suppress_other_store_popups(&steam_cfg, target) {
+                    Ok(summary) => self.show_toast(summary),
+                    Err(e) => self.show_toast(e),
+                }
+                Task::none()
+            }
+            Message::TestAchPopup => {
+                let lang = self.config.language;
+                let samples: [(&str, &str, &str, f32, usize, usize); 4] = [
+                    (
+                        "Master of the Realm",
+                        "Defeat the ancient guardian without taking damage",
+                        "STEAM",
+                        1.8,
+                        18,
+                        42,
+                    ),
+                    (
+                        "Shadow Cartographer",
+                        "Uncover every hidden shrine across the kingdom",
+                        "RETROACHIEVEMENTS",
+                        9.4,
+                        27,
+                        50,
+                    ),
+                    (
+                        "Speedrunner's Mark",
+                        "Complete Act I in under 25 minutes",
+                        "GOG",
+                        24.6,
+                        31,
+                        40,
+                    ),
+                    (
+                        "First Steps",
+                        "Complete the prologue and step onto the open frontier",
+                        "XBOX",
+                        74.2,
+                        5,
+                        30,
+                    ),
+                ];
+                let idx = (self.test_popup_cycle as usize) % samples.len();
+                self.test_popup_cycle = self.test_popup_cycle.wrapping_add(1);
+                let (title, desc, plat, pct, unl, tot) = samples[idx];
+                if self.config.launch.ach_popup_sound {
+                    sound::play(
+                        UiSound::Achievement,
+                        self.config.audio.sound_enabled,
+                        self.config.audio.volume,
+                    );
+                }
+                overlay::show_achievement_popup(overlay::PopupRequest {
+                    title: title.to_string(),
+                    description: desc.to_string(),
+                    platform: plat.to_string(),
+                    rarity_pct: Some(pct),
+                    unlocked_count: unl,
+                    total_count: tot,
+                    corner: self.config.launch.ach_popup_corner,
+                    lang,
+                    icon_rgba: None,
+                    duration_ms: self.config.launch.ach_popup_duration_ms,
+                    glow: self.config.launch.ach_popup_glow,
+                    show_rarity: self.config.launch.ach_popup_show_rarity,
+                    show_desc: self.config.launch.ach_popup_show_desc,
+                    show_bar: self.config.launch.ach_popup_show_bar,
+                });
+                Task::none()
+            }
+            Message::ToggleShowPerfImpact => {
+                self.config.launch.show_perf_impact = !self.config.launch.show_perf_impact;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::AdjustStickDeadzone(delta) => {
+                let cur = self.config.launch.stick_deadzone_pct as i16;
+                let next = (cur + delta as i16).clamp(15, 75) as u8;
+                self.config.launch.stick_deadzone_pct = next;
+                gamepad::set_stick_deadzone_pct(next);
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::TestRumble => {
+                gamepad::set_rumble_enabled(self.config.launch.rumble_enabled);
+                gamepad::request_rumble_test();
+                self.show_toast(i18n::t(
+                    self.config.language,
+                    "Sent rumble pulse to connected controllers",
+                    "Impulso di vibrazione inviato ai controller collegati",
+                ));
+                Task::none()
+            }
+            Message::SetControllerRemap(preset) => {
+                self.config.launch.controller_remap = preset;
+                gamepad::set_remap_preset(preset);
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::AutoScanTick => {
+                if self.sleeping
+                    || matches!(
+                        self.active_modal,
+                        ActiveModal::Launching | ActiveModal::NowPlaying
+                    )
+                {
+                    return Task::none();
+                }
+                let cfg = self.config.clone();
+                Task::perform(
+                    tokio::task::spawn_blocking(move || {
+                        let res = scanners::scan_all(&cfg);
+                        storage::save_fast_cache(&res.games);
+                        res
+                    }),
+                    |res| match res {
+                        Ok(r) => Message::ScanCompleted(r),
+                        Err(_) => Message::Noop,
+                    },
+                )
+            }
+            Message::OpenPatchNotes => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.active_modal = ActiveModal::PatchNotes;
+                self.config.ui.last_seen_version = updater::APP_VERSION.to_string();
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::ClosePatchNotes => {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                if matches!(self.active_modal, ActiveModal::PatchNotes) {
+                    self.active_modal = ActiveModal::None;
+                }
+                self.config.ui.last_seen_version = updater::APP_VERSION.to_string();
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::RemoveKnownGame(id) => {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                if !self.config.ui.removed_known_games.iter().any(|r| r == &id) {
+                    self.config.ui.removed_known_games.push(id.clone());
+                }
+                self.games.retain(|g| !(g.id == id && !g.installed));
+                let mut known = storage::load_known_owned();
+                if known.remove(&id).is_some() {
+                    storage::save_known_owned(&known);
+                }
+                storage::save_fast_cache(&self.games);
+                if self.details_game_id.as_deref() == Some(&id) {
+                    self.active_modal = ActiveModal::None;
+                    self.details_game_id = None;
+                }
+                self.rebuild_shelves();
+                let _ = storage::save_config(&self.config);
+                self.show_toast(i18n::t(
+                    self.config.language,
+                    "Removed uninstalled title from library",
+                    "Gioco non installato rimosso dalla libreria",
+                ));
+                Task::none()
+            }
+            Message::SetStartupShelf(shelf_id) => {
+                self.config.ui.startup_shelf = shelf_id;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetAutoScanSchedule(sched) => {
+                self.config.ui.auto_scan_schedule = sched;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetSoundPack(pack) => {
+                self.config.audio.sound_pack = pack;
+                sound::set_sound_pack(pack);
+                sound::play_pack(
+                    UiSound::Confirm,
+                    Some(pack),
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::PreviewSoundPack(pack) => {
+                sound::play_pack(
+                    UiSound::Achievement,
+                    Some(pack),
+                    true,
+                    self.config.audio.volume.max(0.45),
+                );
+                Task::none()
+            }
+            Message::AdjustAchPopupDuration(delta_ms) => {
+                let next = (self.config.launch.ach_popup_duration_ms as i64 + delta_ms)
+                    .clamp(2000, 10000) as u64;
+                self.config.launch.ach_popup_duration_ms = next;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetAchPopupGlow(glow) => {
+                self.config.launch.ach_popup_glow = glow;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::ToggleAchPopupSound => {
+                self.config.launch.ach_popup_sound = !self.config.launch.ach_popup_sound;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::ToggleAchPopupRarity => {
+                self.config.launch.ach_popup_show_rarity =
+                    !self.config.launch.ach_popup_show_rarity;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::ToggleAchPopupDesc => {
+                self.config.launch.ach_popup_show_desc = !self.config.launch.ach_popup_show_desc;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::ToggleAchPopupBar => {
+                self.config.launch.ach_popup_show_bar = !self.config.launch.ach_popup_show_bar;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::AdjustMaxPinnedAchievements(delta) => {
+                let next =
+                    (self.config.launch.max_pinned_achievements as i32 + delta).clamp(1, 5) as usize;
+                self.config.launch.max_pinned_achievements = next;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetDefaultAchSort(sort) => {
+                self.config.ui.default_ach_sort = sort;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::SetDefaultAchFilter(filter) => {
+                self.config.ui.default_ach_filter = filter;
+                let _ = storage::save_config(&self.config);
+                Task::none()
+            }
+            Message::RefreshFeedbackIssues => {
+                if self.feedback_loading {
+                    return Task::none();
+                }
+                self.feedback_loading = true;
+                self.feedback_error = None;
+                let tok = self.config.ui.github_token.clone();
+                Task::perform(
+                    async move { updater::fetch_github_issues(Some(tok.as_str())).await },
+                    Message::FeedbackIssuesLoaded,
+                )
+            }
+            Message::FeedbackIssuesLoaded(res) => {
+                self.feedback_loading = false;
+                match res {
+                    Ok(issues) => {
+                        self.feedback_issues = issues;
+                        self.feedback_error = None;
+                    }
+                    Err(e) => {
+                        self.feedback_error = Some(e);
+                    }
+                }
+                Task::none()
+            }
+            Message::SetFeedbackFilter(filter) => {
+                self.feedback_filter = filter;
+                Task::none()
+            }
+            Message::ToggleFeedbackIssueState(num, currently_open) => {
+                let tok = self.config.ui.github_token.clone();
+                if tok.trim().is_empty() {
+                    self.show_toast(i18n::t(
+                        self.config.language,
+                        "Set a GitHub Token first to close/reopen issues",
+                        "Imposta prima un Token GitHub per chiudere/riaprire i ticket",
+                    ));
+                    return Task::none();
+                }
+                let next_state = if currently_open { "closed" } else { "open" };
+                Task::perform(
+                    async move { updater::update_github_issue_state(num, next_state, &tok).await },
+                    Message::FeedbackIssueUpdated,
+                )
+            }
+            Message::FeedbackIssueUpdated(res) => {
+                match res {
+                    Ok(updated) => {
+                        if let Some(slot) = self
+                            .feedback_issues
+                            .iter_mut()
+                            .find(|it| it.number == updated.number)
+                        {
+                            *slot = updated;
+                        }
+                        self.show_toast(i18n::t(
+                            self.config.language,
+                            "GitHub issue status updated",
+                            "Stato del ticket GitHub aggiornato",
+                        ));
+                    }
+                    Err(e) => self.show_toast(e),
+                }
+                Task::none()
+            }
+            Message::OpenFeedbackUrl(url) => {
+                launcher::open_url(&url);
+                Task::none()
+            }
+            Message::Noop => Task::none(),
         }
     }
 
@@ -4953,6 +5944,7 @@ impl GameshelfApp {
         self.held_nav_key = None;
         self.sleeping = true;
         launcher::SLEEPING_FLAG.store(true, Ordering::SeqCst);
+        gamepad::NOW_PLAYING_ACTIVE.store(false, Ordering::SeqCst);
         // Release decoded RGBA image buffers immediately so RAM/VRAM drops to minimum
         self.cover_handles.clear();
         self.backdrop = None;
@@ -4973,6 +5965,117 @@ impl GameshelfApp {
     }
 
     fn start_launch_game(&mut self, game: Game) -> Task<Message> {
+        if !game.installed {
+            let lang = self.config.language;
+            if game.source == GameSource::Emulator {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.dialog_focus_idx = 0;
+                self.active_dialog = Some(AppDialog {
+                    kind: DialogKind::AmberWarning,
+                    eyebrow: i18n::t(lang, "EMULATOR DOWNLOAD · WIP", "DOWNLOAD EMULATORE · WIP")
+                        .to_string(),
+                    title: i18n::t(lang, "Emulator Game Restore", "Ripristino Gioco Emulatore")
+                        .to_string(),
+                    lead: match lang {
+                        Lang::En => format!(
+                            "Automatic downloading of emulated games ({}) is currently WIP.",
+                            game.title
+                        ),
+                        Lang::It => format!(
+                            "Il download automatico dei giochi emulati ({}) è al momento WIP.",
+                            game.title
+                        ),
+                    },
+                    bullets: vec![(
+                        i18n::t(lang, "Manual restore", "Ripristino manuale").to_string(),
+                        i18n::t(
+                            lang,
+                            "Place your dumped ROM/NSP/ISO file back inside your watched ROM folder and press RESCAN NOW.",
+                            "Rimetti il file ROM/NSP/ISO nella tua cartella ROM monitorata e premi SCANSIONA ORA.",
+                        )
+                        .to_string(),
+                    )],
+                    path_prefix: Some(i18n::t(lang, "Open in", "Apri in").to_string()),
+                    path_segments: vec![
+                        i18n::t(lang, "Settings", "Impostazioni").to_string(),
+                        i18n::t(lang, "Emulators & Scan", "Emulatori e Scansione").to_string(),
+                    ],
+                    extra_label: None,
+                    extra_action: None,
+                    primary_label: Some(
+                        i18n::t(lang, "GO TO EMULATORS", "VAI A EMULATORI").to_string(),
+                    ),
+                    primary_action: Some(DialogAction::OpenSettingsSection(
+                        SettingsSection::Emulators,
+                    )),
+                    cancel_label: i18n::t(lang, "CLOSE", "CHIUDI").to_string(),
+                });
+                return Task::none();
+            }
+            if let Some(info) = launcher::store_launcher_info(game.source) {
+                if !launcher::is_store_launcher_installed(game.source) {
+                    sound::play(
+                        UiSound::Back,
+                        self.config.audio.sound_enabled,
+                        self.config.audio.volume,
+                    );
+                    self.dialog_focus_idx = 1;
+                    self.active_dialog = Some(AppDialog {
+                        kind: DialogKind::AmberWarning,
+                        eyebrow: i18n::t(
+                            lang,
+                            "LAUNCHER REQUIRED · PREREQUISITE",
+                            "LAUNCHER RICHIESTO · PREREQUISITO",
+                        )
+                        .to_string(),
+                        title: match lang {
+                            Lang::En => format!("{} Not Installed", info.name),
+                            Lang::It => format!("{} non installato", info.name),
+                        },
+                        lead: match lang {
+                            Lang::En => format!(
+                                "To install {}, this PC needs {} first. Open the official installer now and queue {}?",
+                                game.title, info.name, game.title
+                            ),
+                            Lang::It => format!(
+                                "Per installare {}, serve prima {}. Vuoi aprire il programma di installazione ufficiale e mettere {} in coda?",
+                                game.title, info.name, game.title
+                            ),
+                        },
+                        bullets: vec![],
+                        path_prefix: Some(i18n::t(lang, "Flow", "Flusso").to_string()),
+                        path_segments: vec![
+                            info.name.to_string(),
+                            game.title.clone(),
+                        ],
+                        extra_label: None,
+                        extra_action: None,
+                        primary_label: Some(
+                            i18n::t(
+                                lang,
+                                "DOWNLOAD LAUNCHER & QUEUE GAME",
+                                "SCARICA LAUNCHER E METTI IN CODA",
+                            )
+                            .to_string(),
+                        ),
+                        primary_action: Some(DialogAction::DownloadMissingLauncher {
+                            game_id: game.id.clone(),
+                            game_title: game.title.clone(),
+                            source: game.source,
+                            appid: game.appid.clone(),
+                            install_url: info.install_url.to_string(),
+                        }),
+                        cancel_label: i18n::t(lang, "CANCEL", "ANNULLA").to_string(),
+                    });
+                    return Task::none();
+                }
+            }
+        }
+
         sound::play(
             UiSound::Launch,
             self.config.audio.sound_enabled,
@@ -5072,6 +6175,18 @@ impl GameshelfApp {
         {
             return self.update(Message::OpenFeedbackDialog);
         }
+        if btn == NavButton::UpdateCheck
+            && !matches!(
+                self.active_modal,
+                ActiveModal::Launching | ActiveModal::Keyboard(_) | ActiveModal::NowPlaying
+            )
+        {
+            return if self.available_update.is_some() {
+                self.update(Message::OpenUpdateDialog)
+            } else {
+                self.update(Message::CheckForUpdates)
+            };
+        }
         if self.onboarding_open && !matches!(self.active_modal, ActiveModal::Keyboard(_)) {
             match btn {
                 NavButton::Back => {
@@ -5125,6 +6240,79 @@ impl GameshelfApp {
             ActiveModal::PcScan => self.nav_pc_scan(btn),
             ActiveModal::Keyboard(_) => self.nav_keyboard(btn),
             ActiveModal::Launching => Task::none(),
+            ActiveModal::NowPlaying => {
+                let playing_game = self
+                    .playing_game_id
+                    .as_deref()
+                    .and_then(|gid| self.games.iter().find(|g| g.id == gid))
+                    .or_else(|| self.current_game())
+                    .cloned();
+                match btn {
+                    NavButton::PrevTab => {
+                        self.update(Message::SetNowPlayingTab(NowPlayingTab::Achievements))
+                    }
+                    NavButton::NextTab => {
+                        self.update(Message::SetNowPlayingTab(NowPlayingTab::Info))
+                    }
+                    NavButton::Up if self.now_playing_tab == NowPlayingTab::Achievements => {
+                        self.now_playing_ach_idx = self.now_playing_ach_idx.saturating_sub(1);
+                        Task::none()
+                    }
+                    NavButton::Down if self.now_playing_tab == NowPlayingTab::Achievements => {
+                        let len = playing_game
+                            .as_ref()
+                            .map(|g| ui::now_playing::pinnable_achievements(self, g).len())
+                            .unwrap_or(0);
+                        if len > 0 {
+                            self.now_playing_ach_idx = (self.now_playing_ach_idx + 1).min(len - 1);
+                        }
+                        Task::none()
+                    }
+                    NavButton::Confirm if self.now_playing_tab == NowPlayingTab::Achievements => {
+                        let target = playing_game.as_ref().and_then(|g| {
+                            ui::now_playing::pinnable_achievements(self, g)
+                                .get(self.now_playing_ach_idx)
+                                .map(|a| (g.id.clone(), a.id.clone()))
+                        });
+                        if let Some((gid, aid)) = target {
+                            return self.update(Message::TogglePinAchievement(gid, aid));
+                        }
+                        Task::none()
+                    }
+                    NavButton::ActionX => self.update(Message::MinimizeWindow),
+                    NavButton::Back => self.update(Message::ExitNowPlayingView),
+                    _ => Task::none(),
+                }
+            }
+            ActiveModal::PowerMenu => match btn {
+                NavButton::Up => {
+                    self.power_menu_focus = if self.power_menu_focus == 0 {
+                        2
+                    } else {
+                        self.power_menu_focus - 1
+                    };
+                    sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                    Task::none()
+                }
+                NavButton::Down => {
+                    self.power_menu_focus = (self.power_menu_focus + 1) % 3;
+                    sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                    Task::none()
+                }
+                NavButton::Confirm => match self.power_menu_focus {
+                    0 => self.update(Message::ClosePowerMenu),
+                    1 => self.update(Message::MinimizeApp),
+                    _ => self.update(Message::ExitApp),
+                },
+                NavButton::Back => self.update(Message::ClosePowerMenu),
+                _ => Task::none(),
+            },
+            ActiveModal::PatchNotes => match btn {
+                NavButton::Back | NavButton::Confirm | NavButton::Menu => {
+                    self.update(Message::ClosePatchNotes)
+                }
+                _ => Task::none(),
+            },
         }
     }
 
@@ -5208,10 +6396,12 @@ impl GameshelfApp {
             NavButton::Back => {
                 if self.shelf_focus != ShelfFocus::Cover {
                     self.shelf_focus = ShelfFocus::Cover;
+                    Task::none()
+                } else {
+                    self.update(Message::OpenPowerMenu)
                 }
-                Task::none()
             }
-            NavButton::Feedback => Task::none(),
+            NavButton::Feedback | NavButton::UpdateCheck => Task::none(),
         }
     }
 
@@ -5592,6 +6782,7 @@ impl GameshelfApp {
                     (3, 0) => self.update(Message::OpenKeyboard(KeyboardTarget::RenameGame(g.id))),
                     (3, 1) => self.update(Message::OpenInstallFolder),
                     (3, 2) => self.update(Message::RequestHideGame),
+                    (3, 3) if !g.installed => self.update(Message::RemoveKnownGame(g.id)),
                     _ => Task::none(),
                 }
             }
@@ -5610,7 +6801,13 @@ impl GameshelfApp {
             }
             1 => self.wallpapers.len() + 1,
             2 => self.config.ui.categories.len(),
-            _ => 2,
+            _ => {
+                let uninstalled = self
+                    .details_game()
+                    .map(|g| !g.installed)
+                    .unwrap_or(false);
+                if uninstalled { 3 } else { 2 }
+            }
         }
     }
 
@@ -5630,11 +6827,13 @@ impl GameshelfApp {
         match btn {
             NavButton::PrevTab => {
                 let prev = (sec_idx + sections.len() - 1) % sections.len();
+                self.studio_exit_focused = false;
                 sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
                 return self.update(Message::SelectSettingsSection(sections[prev]));
             }
             NavButton::NextTab => {
                 let next = (sec_idx + 1) % sections.len();
+                self.studio_exit_focused = false;
                 sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
                 return self.update(Message::SelectSettingsSection(sections[next]));
             }
@@ -5642,17 +6841,52 @@ impl GameshelfApp {
         }
 
         match self.studio_pane {
+            StudioPane::Categories if self.studio_exit_focused => match btn {
+                NavButton::Back => {
+                    self.studio_exit_focused = false;
+                    self.update(Message::CloseModal)
+                }
+                NavButton::Up => {
+                    self.studio_exit_focused = false;
+                    sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                    self.update(Message::SelectSettingsSection(sections[sections.len() - 1]))
+                }
+                NavButton::Down => {
+                    self.studio_exit_focused = false;
+                    sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                    self.update(Message::SelectSettingsSection(sections[0]))
+                }
+                NavButton::Right => {
+                    self.studio_exit_focused = false;
+                    self.studio_pane = StudioPane::Items;
+                    self.studio_stage_idx = 0;
+                    sound::play(UiSound::Confirm, self.config.audio.sound_enabled, self.config.audio.volume);
+                    Task::none()
+                }
+                NavButton::Confirm => self.update(Message::RequestExitApp),
+                _ => Task::none(),
+            },
             StudioPane::Categories => match btn {
                 NavButton::Back => self.update(Message::CloseModal),
                 NavButton::Up => {
-                    let prev = (sec_idx + sections.len() - 1) % sections.len();
-                    sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
-                    self.update(Message::SelectSettingsSection(sections[prev]))
+                    if sec_idx == 0 {
+                        self.studio_exit_focused = true;
+                        sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        Task::none()
+                    } else {
+                        sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        self.update(Message::SelectSettingsSection(sections[sec_idx - 1]))
+                    }
                 }
                 NavButton::Down => {
-                    let next = (sec_idx + 1) % sections.len();
-                    sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
-                    self.update(Message::SelectSettingsSection(sections[next]))
+                    if sec_idx + 1 >= sections.len() {
+                        self.studio_exit_focused = true;
+                        sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        Task::none()
+                    } else {
+                        sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        self.update(Message::SelectSettingsSection(sections[sec_idx + 1]))
+                    }
                 }
                 NavButton::Right | NavButton::Confirm => {
                     self.studio_pane = StudioPane::Items;
@@ -5853,13 +7087,67 @@ impl GameshelfApp {
                 }
                 _ => None,
             },
+            StudioItem::StartupShelf => {
+                let mut ids = vec![
+                    "last".to_string(),
+                    "all".to_string(),
+                    "favorites".to_string(),
+                    "uncategorized".to_string(),
+                ];
+                for sh in &self.shelves {
+                    if !ids.iter().any(|x| x == &sh.id) {
+                        ids.push(sh.id.clone());
+                    }
+                }
+                let cur_k = if self.config.ui.startup_shelf.is_empty() {
+                    "last"
+                } else {
+                    self.config.ui.startup_shelf.as_str()
+                };
+                let cur = ids.iter().position(|id| id == cur_k).unwrap_or(0);
+                let next = if forward {
+                    (cur + 1) % ids.len()
+                } else {
+                    (cur + ids.len() - 1) % ids.len()
+                };
+                Some(self.update(Message::SetStartupShelf(ids[next].clone())))
+            }
+            StudioItem::AutoScanSchedule if stage_idx == 0 => {
+                let opts = ScanSchedule::ALL;
+                let cur = opts
+                    .iter()
+                    .position(|&s| s == self.config.ui.auto_scan_schedule)
+                    .unwrap_or(0);
+                let next = if forward {
+                    (cur + 1) % opts.len()
+                } else {
+                    (cur + opts.len() - 1) % opts.len()
+                };
+                Some(self.update(Message::SetAutoScanSchedule(opts[next])))
+            }
+            StudioItem::SoundPacks if stage_idx == 0 => {
+                let opts = SoundPack::ALL;
+                let cur = opts
+                    .iter()
+                    .position(|&p| p == self.config.audio.sound_pack)
+                    .unwrap_or(0);
+                let next = if forward {
+                    (cur + 1) % opts.len()
+                } else {
+                    (cur + opts.len() - 1) % opts.len()
+                };
+                Some(self.update(Message::SetSoundPack(opts[next])))
+            }
             StudioItem::PauseWhilePlaying => match stage_idx {
                 1 => {
-                    let opts = [0u64, 180, 350];
-                    let cur = opts
-                        .iter()
-                        .position(|&x| x == self.config.launch.intro_ms)
-                        .unwrap_or(1);
+                    let opts = [0u64, 650, 1100];
+                    let cur = if self.config.launch.intro_ms == 0 {
+                        0
+                    } else if self.config.launch.intro_ms <= 750 {
+                        1
+                    } else {
+                        2
+                    };
                     let next = if forward { (cur + 1) % 3 } else { (cur + 2) % 3 };
                     Some(self.update(Message::SetIntroMs(opts[next])))
                 }
@@ -5885,8 +7173,132 @@ impl GameshelfApp {
                     let next = if forward { (cur + 1) % 3 } else { (cur + 2) % 3 };
                     Some(self.update(Message::SetAchPollSecs(opts[next])))
                 }
+                5 => {
+                    let next = match self.config.launch.in_game_mode {
+                        InGameMode::NowPlayingHub => InGameMode::DeepSleep,
+                        InGameMode::DeepSleep => InGameMode::NowPlayingHub,
+                    };
+                    Some(self.update(Message::SetInGameMode(next)))
+                }
                 _ => None,
             },
+            StudioItem::ControllerPrompts => match stage_idx {
+                0 => {
+                    let opts = [
+                        PromptStyleOverride::Auto,
+                        PromptStyleOverride::Xbox,
+                        PromptStyleOverride::PlayStation,
+                        PromptStyleOverride::Nintendo,
+                        PromptStyleOverride::KeyboardMouse,
+                    ];
+                    let cur = opts
+                        .iter()
+                        .position(|&m| m == self.config.launch.prompt_override)
+                        .unwrap_or(0);
+                    let next = if forward {
+                        (cur + 1) % opts.len()
+                    } else {
+                        (cur + opts.len() - 1) % opts.len()
+                    };
+                    Some(self.update(Message::SetPromptOverride(opts[next])))
+                }
+                2 => Some(self.update(Message::AdjustStickDeadzone(if forward { 5 } else { -5 }))),
+                3 => Some(self.update(Message::ToggleRumble(!self.config.launch.rumble_enabled))),
+                4 => {
+                    let opts = ControllerRemapPreset::ALL;
+                    let cur = opts
+                        .iter()
+                        .position(|&r| r == self.config.launch.controller_remap)
+                        .unwrap_or(0);
+                    let next = if forward { (cur + 1) % 3 } else { (cur + 2) % 3 };
+                    Some(self.update(Message::SetControllerRemap(opts[next])))
+                }
+                _ => None,
+            },
+            StudioItem::AchPopupStyle => match stage_idx {
+                1 => {
+                    let opts = PopupCorner::ALL;
+                    let cur = opts
+                        .iter()
+                        .position(|&c| c == self.config.launch.ach_popup_corner)
+                        .unwrap_or(0);
+                    let next = if forward { (cur + 1) % 4 } else { (cur + 3) % 4 };
+                    Some(self.update(Message::SetAchPopupCorner(opts[next])))
+                }
+                2 => Some(self.update(Message::AdjustAchPopupDuration(if forward {
+                    500
+                } else {
+                    -500
+                }))),
+                3 => {
+                    let opts = PopupGlowLevel::ALL;
+                    let cur = opts
+                        .iter()
+                        .position(|&g| g == self.config.launch.ach_popup_glow)
+                        .unwrap_or(1);
+                    let next = if forward { (cur + 1) % 3 } else { (cur + 2) % 3 };
+                    Some(self.update(Message::SetAchPopupGlow(opts[next])))
+                }
+                _ => None,
+            },
+            StudioItem::AchPopupElements if stage_idx == 3 => {
+                Some(self.update(Message::AdjustMaxPinnedAchievements(if forward {
+                    1
+                } else {
+                    -1
+                })))
+            }
+            StudioItem::AchTracking => match stage_idx {
+                1 => {
+                    let opts = [0u64, 3, 10];
+                    let cur = opts
+                        .iter()
+                        .position(|&x| x == self.config.launch.ach_poll_secs)
+                        .unwrap_or(1);
+                    let next = if forward { (cur + 1) % 3 } else { (cur + 2) % 3 };
+                    Some(self.update(Message::SetAchPollSecs(opts[next])))
+                }
+                2 => {
+                    let opts = AchSortMode::ALL;
+                    let cur = opts
+                        .iter()
+                        .position(|&s| s == self.config.ui.default_ach_sort)
+                        .unwrap_or(0);
+                    let next = if forward {
+                        (cur + 1) % opts.len()
+                    } else {
+                        (cur + opts.len() - 1) % opts.len()
+                    };
+                    Some(self.update(Message::SetDefaultAchSort(opts[next])))
+                }
+                3 => {
+                    let opts = AchFilterMode::ALL;
+                    let cur = opts
+                        .iter()
+                        .position(|&f| f == self.config.ui.default_ach_filter)
+                        .unwrap_or(0);
+                    let next = if forward {
+                        (cur + 1) % opts.len()
+                    } else {
+                        (cur + opts.len() - 1) % opts.len()
+                    };
+                    Some(self.update(Message::SetDefaultAchFilter(opts[next])))
+                }
+                _ => None,
+            },
+            StudioItem::FeedbackManager if stage_idx == 0 => {
+                let opts = FeedbackFilter::ALL;
+                let cur = opts
+                    .iter()
+                    .position(|&f| f == self.feedback_filter)
+                    .unwrap_or(0);
+                let next = if forward {
+                    (cur + 1) % opts.len()
+                } else {
+                    (cur + opts.len() - 1) % opts.len()
+                };
+                Some(self.update(Message::SetFeedbackFilter(opts[next])))
+            }
             StudioItem::SteamLaunchBehavior if stage_idx == 0 => {
                 let opts = [
                     SteamLaunchMode::FastestQuiet,
@@ -6066,7 +7478,8 @@ impl GameshelfApp {
                 1 => self.update(Message::ToggleGog(!self.config.stores.gog)),
                 2 => self.update(Message::ToggleUbisoft(!self.config.stores.ubisoft)),
                 3 => self.update(Message::ToggleEa(!self.config.stores.ea)),
-                _ => self.update(Message::ToggleXbox(!self.config.stores.xbox)),
+                4 => self.update(Message::ToggleXbox(!self.config.stores.xbox)),
+                _ => self.update(Message::OpenKeyboard(KeyboardTarget::XboxOpenXblKey)),
             },
             StudioItem::EmulatorsAndScan => {
                 self.update(Message::ToggleAutoEmulators(!self.config.emulators.auto_detect))
@@ -6074,8 +7487,10 @@ impl GameshelfApp {
             StudioItem::CustomRomFolders => match stage_idx {
                 0 => self.update(Message::BrowseAddEmulatorExe),
                 1 => self.update(Message::OpenPcScanModal),
+                2 => self.update(Message::OpenKeyboard(KeyboardTarget::RetroAchUser)),
+                3 => self.update(Message::OpenKeyboard(KeyboardTarget::RetroAchApiKey)),
                 n => {
-                    if let Some(ce) = self.config.emulators.custom_emulators.get(n - 2) {
+                    if let Some(ce) = self.config.emulators.custom_emulators.get(n - 4) {
                         let id = ce.id.clone();
                         self.update(Message::AddRomFolderForEmulator(id))
                     } else {
@@ -6158,6 +7573,80 @@ impl GameshelfApp {
             StudioItem::ControllerAndInGame => {
                 self.update(Message::ToggleQuitCombo(!self.config.launch.quit_combo_l3_r3))
             }
+            StudioItem::ControllerPrompts => match stage_idx {
+                0 => self
+                    .adjust_stage_control(item, stage_idx, true)
+                    .unwrap_or_else(Task::none),
+                1 => self.update(Message::ToggleNintendoSwapAb(
+                    !self.config.launch.nintendo_swap_ab,
+                )),
+                2 => self
+                    .adjust_stage_control(item, stage_idx, true)
+                    .unwrap_or_else(Task::none),
+                3 => self.update(Message::TestRumble),
+                _ => self
+                    .adjust_stage_control(item, 4, true)
+                    .unwrap_or_else(Task::none),
+            },
+            StudioItem::StartupShelf => self
+                .adjust_stage_control(item, 0, true)
+                .unwrap_or_else(Task::none),
+            StudioItem::AutoScanSchedule => match stage_idx {
+                0 => self
+                    .adjust_stage_control(item, 0, true)
+                    .unwrap_or_else(Task::none),
+                _ => self.update(Message::RescanLibrary),
+            },
+            StudioItem::SoundPacks => match stage_idx {
+                0 => self
+                    .adjust_stage_control(item, 0, true)
+                    .unwrap_or_else(Task::none),
+                _ => self.update(Message::PreviewSoundPack(self.config.audio.sound_pack)),
+            },
+            StudioItem::AchPopupStyle => match stage_idx {
+                0 => self.update(Message::ToggleAchPopups),
+                1 | 2 | 3 => self
+                    .adjust_stage_control(item, stage_idx, true)
+                    .unwrap_or_else(Task::none),
+                4 => self.update(Message::ToggleAchPopupSound),
+                _ => self.update(Message::TestAchPopup),
+            },
+            StudioItem::AchPopupElements => match stage_idx {
+                0 => self.update(Message::ToggleAchPopupRarity),
+                1 => self.update(Message::ToggleAchPopupDesc),
+                2 => self.update(Message::ToggleAchPopupBar),
+                _ => self
+                    .adjust_stage_control(item, 3, true)
+                    .unwrap_or_else(Task::none),
+            },
+            StudioItem::AchTracking => match stage_idx {
+                0 => self.update(Message::ToggleSuppressOtherPopups),
+                _ => self
+                    .adjust_stage_control(item, stage_idx, true)
+                    .unwrap_or_else(Task::none),
+            },
+            StudioItem::AchAccounts => match stage_idx {
+                0 => self.update(Message::OpenKeyboard(KeyboardTarget::XboxOpenXblKey)),
+                1 => self.update(Message::OpenKeyboard(KeyboardTarget::RetroAchUser)),
+                _ => self.update(Message::OpenKeyboard(KeyboardTarget::RetroAchApiKey)),
+            },
+            StudioItem::PerformanceImpact => self.update(Message::ToggleShowPerfImpact),
+            StudioItem::FeedbackManager => match stage_idx {
+                0 => self
+                    .adjust_stage_control(item, 0, true)
+                    .unwrap_or_else(Task::none),
+                1 => self.update(Message::RefreshFeedbackIssues),
+                2 => self.update(Message::OpenKeyboard(KeyboardTarget::GithubToken)),
+                3 => self.update(Message::OpenFeedbackDialog),
+                n => {
+                    if let Some(iss) = self.feedback_issues.get(n - 4) {
+                        let url = iss.html_url.clone();
+                        self.update(Message::OpenFeedbackUrl(url))
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
             StudioItem::SteamLaunchBehavior => match stage_idx {
                 0 => self
                     .adjust_stage_control(item, stage_idx, true)
@@ -6166,7 +7655,15 @@ impl GameshelfApp {
             },
             StudioItem::SetupAndBackup => match stage_idx {
                 0 => self.update(Message::OpenOnboarding),
-                _ => self.update(Message::OpenDataFolder),
+                1 => self.update(Message::OpenDataFolder),
+                2 => {
+                    if self.available_update.is_some() {
+                        self.update(Message::OpenUpdateDialog)
+                    } else {
+                        self.update(Message::CheckForUpdates)
+                    }
+                }
+                _ => self.update(Message::OpenPatchNotes),
             },
             _ => Task::none(),
         }
@@ -6682,20 +8179,11 @@ fn load_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
-fn spawn_achievements_load(cfg: SteamConfig, game: Game, lang: Lang) -> Task<Message> {
-    if game.source != GameSource::Steam {
-        return Task::done(Message::AchievementsLoaded {
-            game_id: game.id,
-            summary: None,
-        });
-    }
-    let Some(appid) = game.appid else {
-        return Task::none();
-    };
-    let gid = game.id;
+fn spawn_achievements_load(cfg: AppConfig, game: Game, lang: Lang) -> Task<Message> {
+    let gid = game.id.clone();
     Task::perform(
         async move {
-            let sum = scanners::steam::fetch_live_steam_achievements(&cfg, &appid, lang).await;
+            let sum = scanners::achievements_multi::fetch_game_achievements(&cfg, &game, lang).await;
             (gid, sum)
         },
         |(game_id, summary)| Message::AchievementsLoaded { game_id, summary },
@@ -6788,6 +8276,7 @@ mod tests {
             details_game_id: None,
             intro_visible: false,
             intro_progress: 1.0,
+            intro_first_frame_at: None,
             boot_started: Instant::now(),
             first_frame_logged: true,
             sleeping: false,
@@ -6865,6 +8354,7 @@ mod tests {
             studio_pane: StudioPane::Categories,
             studio_item_idx: 0,
             studio_stage_idx: 0,
+            studio_exit_focused: false,
             studio_preview_game_id: None,
             studio_preview_backdrop: None,
             loading_studio_preview_for: None,
@@ -6890,10 +8380,30 @@ mod tests {
             settings_busy: HashMap::new(),
             settings_done: HashMap::new(),
             controller_brand: ControllerBrand::Xbox,
+            detected_controller_brand: ControllerBrand::Xbox,
+            detected_controller_name: Some("Xbox Wireless Controller".to_string()),
             controller_connected: true,
+            playing_game_id: None,
+            playing_started_at: None,
+            playing_initial_unlocked: 0,
+            now_playing_tab: NowPlayingTab::Achievements,
+            now_playing_ach_idx: 0,
+            window_focused: true,
+            available_update: None,
+            update_download_pct: None,
+            update_in_progress: false,
             toast: None,
             epic_connected: false,
             steam_owned_count: 1,
+            power_menu_focus: 0,
+            seen_unlocked_achievements: HashMap::new(),
+            test_popup_cycle: 0,
+            feedback_issues: Vec::new(),
+            feedback_loading: false,
+            feedback_error: None,
+            feedback_filter: FeedbackFilter::All,
+            feedback_selected_idx: 0,
+            last_non_steam_poll: None,
         }
     }
 
@@ -8034,21 +9544,24 @@ mod tests {
     fn studio_section_wip_badges_and_shelves_rework() {
         assert_eq!(ui::studio::section_wip_count(SettingsSection::Covers), 0);
         assert_eq!(ui::studio::section_wip_count(SettingsSection::Display), 1);
-        assert_eq!(ui::studio::section_wip_count(SettingsSection::ShelvesSort), 1);
-        assert_eq!(ui::studio::section_wip_count(SettingsSection::Emulators), 1);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::ShelvesSort), 0);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Emulators), 0);
         assert_eq!(ui::studio::section_wip_count(SettingsSection::Downloads), 1);
-        assert_eq!(ui::studio::section_wip_count(SettingsSection::Audio), 1);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Audio), 0);
         assert_eq!(ui::studio::section_wip_count(SettingsSection::Language), 0);
-        assert_eq!(ui::studio::section_wip_count(SettingsSection::Controller), 2);
-        assert_eq!(ui::studio::section_wip_count(SettingsSection::Performance), 1);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Controller), 0);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Achievements), 0);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Performance), 0);
         assert_eq!(ui::studio::section_wip_count(SettingsSection::SetupData), 1);
 
         // Shelf & Category Order is #1 first item under Shelves & Sort, Single Category Settings is #2
         let shelves_items = ui::studio::section_items(SettingsSection::ShelvesSort);
         assert_eq!(shelves_items[0], ui::studio::StudioItem::ManageShelves);
         assert_eq!(shelves_items[1], ui::studio::StudioItem::SortAndFilter);
-        assert!(ui::studio::is_planned_item(shelves_items[2]));
+        assert_eq!(shelves_items[2], ui::studio::StudioItem::StartupShelf);
+        assert!(!ui::studio::is_planned_item(shelves_items[2]));
         assert!(!ui::studio::is_planned_item(shelves_items[0]));
+        assert_eq!(ui::studio::section_items(SettingsSection::Achievements).len(), 4);
     }
 
     #[test]
@@ -8359,5 +9872,411 @@ mod tests {
             cached_path: None,
         });
         assert!(!app.failed_covers.contains(&("steam-1".to_string(), false)));
+    }
+
+    #[test]
+    fn controller_vid_pid_and_live_brand_detection() {
+        let mut app = test_app();
+        assert_eq!(
+            gamepad::detect_brand_info(Some(0x054C), None, "Wireless Controller", ""),
+            ControllerBrand::PlayStation
+        );
+        assert_eq!(
+            gamepad::detect_brand_info(Some(0x057E), None, "Pro Controller", ""),
+            ControllerBrand::Nintendo
+        );
+        assert_eq!(
+            gamepad::detect_brand_info(Some(0x045E), None, "Controller", ""),
+            ControllerBrand::Xbox
+        );
+
+        let _ = app.update(Message::Gamepad(GamepadMsg::BrandDetected(
+            ControllerBrand::PlayStation,
+            "DualSense Wireless Controller".to_string(),
+        )));
+        assert_eq!(app.controller_brand, ControllerBrand::PlayStation);
+        assert_eq!(i18n::prompts(app.controller_brand).confirm, "✕");
+
+        // Pressing a keyboard key in Auto switches icons to KeyboardMouse
+        let _ = app.update(Message::KeyboardEvent(KeyEvent::KeyPressed {
+            key: Key::Named(Named::ArrowRight),
+            modified_key: Key::Named(Named::ArrowRight),
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Windows(0),
+            ),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: None,
+        }));
+        assert_eq!(app.controller_brand, ControllerBrand::KeyboardMouse);
+
+        // Manual override locks icons regardless of incoming controller/keyboard events
+        let _ = app.update(Message::SetPromptOverride(PromptStyleOverride::Nintendo));
+        assert_eq!(app.controller_brand, ControllerBrand::Nintendo);
+        let p_default = i18n::prompts_for(ControllerBrand::Nintendo, false);
+        let p_swap = i18n::prompts_for(ControllerBrand::Nintendo, true);
+        assert_eq!(p_default.confirm, "B");
+        assert_eq!(p_swap.confirm, "A");
+        assert_eq!(p_swap.back, "B");
+    }
+
+    #[test]
+    fn exit_app_dialog_and_now_playing_pinned_achievements() {
+        let prev_cfg = storage::load_config();
+        let mut app = test_app();
+
+        // Exit button opens Danger confirmation with ConfirmExitApp
+        let _ = app.update(Message::RequestExitApp);
+        let dlg = app.active_dialog.as_ref().expect("Exit dialog expected");
+        assert_eq!(dlg.kind, DialogKind::Danger);
+        assert_eq!(dlg.primary_action, Some(DialogAction::ConfirmExitApp));
+        let _ = app.update(Message::DismissDialog);
+
+        // GameReadyEnterSleep enters NowPlayingHub by default
+        app.launching_cover_id = Some("steam-1245620".to_string());
+        let _ = app.update(Message::LaunchEvent(LaunchUpdate::GameReadyEnterSleep));
+        assert_eq!(app.active_modal, ActiveModal::NowPlaying);
+        assert_eq!(app.playing_game_id.as_deref(), Some("steam-1245620"));
+
+        // Pinning achievements caps at 3 and toggles off cleanly
+        for id in ["ACH_1", "ACH_2", "ACH_3", "ACH_4"] {
+            let _ = app.update(Message::TogglePinAchievement(
+                "steam-1245620".to_string(),
+                id.to_string(),
+            ));
+        }
+        let pins = app
+            .config
+            .ui
+            .pinned_achievements
+            .get("steam-1245620")
+            .unwrap();
+        assert_eq!(pins, &vec!["ACH_2".to_string(), "ACH_3".to_string(), "ACH_4".to_string()]);
+        let _ = app.update(Message::TogglePinAchievement(
+            "steam-1245620".to_string(),
+            "ACH_3".to_string(),
+        ));
+        assert_eq!(
+            app.config.ui.pinned_achievements.get("steam-1245620").unwrap(),
+            &vec!["ACH_2".to_string(), "ACH_4".to_string()]
+        );
+
+        let _ = app.update(Message::ExitNowPlayingView);
+        assert_eq!(app.active_modal, ActiveModal::None);
+        let _ = storage::save_config(&prev_cfg);
+    }
+
+    #[test]
+    fn semver_prerelease_update_comparison() {
+        assert!(updater::is_newer_version("0.1.0-alpha.3", "v0.1.0-alpha.4"));
+        assert!(updater::is_newer_version("0.1.0-alpha.9", "v0.1.0-alpha.10"));
+        assert!(updater::is_newer_version("0.1.0-alpha.4", "v0.1.0-beta.1"));
+        assert!(updater::is_newer_version("0.1.0-alpha.4", "v0.1.0"));
+        assert!(!updater::is_newer_version("0.1.0", "v0.1.0-alpha.9"));
+        assert!(!updater::is_newer_version("0.1.0-alpha.4", "v0.1.0-alpha.4"));
+        assert!(!updater::is_newer_version("0.2.0", "v0.1.9"));
+    }
+
+    #[test]
+    fn controller_navigation_for_exit_update_and_now_playing() {
+        let prev_cfg = storage::load_config();
+        let mut app = test_app();
+
+        // Home Back on cover opens P2 Power Blade defaulting to Cancel (index 0)
+        app.shelf_focus = ShelfFocus::Cover;
+        let _ = app.handle_nav(NavButton::Back);
+        assert_eq!(app.active_modal, ActiveModal::PowerMenu);
+        assert_eq!(app.power_menu_focus, 0);
+        let _ = app.handle_nav(NavButton::Back);
+        assert_eq!(app.active_modal, ActiveModal::None);
+
+        // Settings Categories Down past Setup & Data focuses EXIT GAMESHELF button
+        let _ = app.update(Message::SelectTool(StudioTab::Settings));
+        let _ = app.update(Message::SelectSettingsSection(SettingsSection::SetupData));
+        let _ = app.handle_nav(NavButton::Down);
+        assert!(app.studio_exit_focused);
+        let _ = app.handle_nav(NavButton::Confirm);
+        assert_eq!(
+            app.active_dialog.as_ref().and_then(|d| d.primary_action.as_ref()),
+            Some(&DialogAction::ConfirmExitApp)
+        );
+        let _ = app.update(Message::DismissDialog);
+        let _ = app.update(Message::CloseModal);
+
+        // L3 UpdateCheck checks when no update is known, and opens Update dialog when ready
+        let _ = app.handle_nav(NavButton::UpdateCheck);
+        assert!(app.settings_busy.contains_key(&SettingsActionId::CheckUpdates));
+        app.available_update = Some(updater::ReleaseInfo {
+            tag: "v0.1.0-alpha.5".to_string(),
+            version: "0.1.0-alpha.5".to_string(),
+            notes: "- Test note".to_string(),
+            html_url: "https://github.com/Fuocopi/Gameshelf/releases".to_string(),
+            asset_url: Some("https://example.com/Gameshelf.exe".to_string()),
+            asset_size: Some(1_000_000),
+        });
+        let _ = app.handle_nav(NavButton::UpdateCheck);
+        assert_eq!(
+            app.active_dialog.as_ref().and_then(|d| d.primary_action.as_ref()),
+            Some(&DialogAction::StartAppUpdate)
+        );
+        let _ = app.update(Message::DismissDialog);
+
+        // NowPlaying controller navigation: Down -> Confirm pins achievement, NextTab -> Info, Back -> Shelf
+        app.launching_cover_id = Some("steam-1245620".to_string());
+        let _ = app.update(Message::LaunchEvent(LaunchUpdate::GameReadyEnterSleep));
+        app.active_achievements = Some(AchievementSummary {
+            total: 2,
+            unlocked: 0,
+            items: vec![
+                Achievement {
+                    id: "LOCKED_1".to_string(),
+                    name: "Locked 1".to_string(),
+                    description: String::new(),
+                    unlocked: false,
+                    unlock_time: 0,
+                    icon_url: None,
+                    rarity_pct: Some(50.0),
+                },
+                Achievement {
+                    id: "LOCKED_2".to_string(),
+                    name: "Locked 2".to_string(),
+                    description: String::new(),
+                    unlocked: false,
+                    unlock_time: 0,
+                    icon_url: None,
+                    rarity_pct: Some(25.0),
+                },
+            ],
+            unavailable_reason: None,
+        });
+        let _ = app.handle_nav(NavButton::Down);
+        assert_eq!(app.now_playing_ach_idx, 1);
+        let _ = app.handle_nav(NavButton::Confirm);
+        assert_eq!(
+            app.config.ui.pinned_achievements.get("steam-1245620"),
+            Some(&vec!["LOCKED_2".to_string()])
+        );
+        let _ = app.handle_nav(NavButton::NextTab);
+        assert_eq!(app.now_playing_tab, NowPlayingTab::Info);
+        let _ = app.handle_nav(NavButton::Back);
+        assert_eq!(app.active_modal, ActiveModal::None);
+        let _ = storage::save_config(&prev_cfg);
+    }
+
+    #[test]
+    fn rarity_tier_classification_matches_thresholds() {
+        assert_eq!(overlay::rarity_tier(Some(0.4)), overlay::RarityTier::UltraRare);
+        assert_eq!(overlay::rarity_tier(Some(4.9)), overlay::RarityTier::UltraRare);
+        assert_eq!(overlay::rarity_tier(Some(5.0)), overlay::RarityTier::Rare);
+        assert_eq!(overlay::rarity_tier(Some(14.9)), overlay::RarityTier::Rare);
+        assert_eq!(overlay::rarity_tier(Some(15.0)), overlay::RarityTier::Uncommon);
+        assert_eq!(overlay::rarity_tier(Some(39.9)), overlay::RarityTier::Uncommon);
+        assert_eq!(overlay::rarity_tier(Some(40.0)), overlay::RarityTier::Common);
+        assert_eq!(overlay::rarity_tier(None), overlay::RarityTier::Common);
+    }
+
+    #[test]
+    fn intro_timer_starts_from_first_rendered_frame() {
+        let mut app = test_app();
+        app.config.launch.intro_ms = 350;
+        app.intro_visible = true;
+        app.intro_progress = 0.0;
+        app.boot_started = Instant::now() - Duration::from_secs(3);
+        app.intro_first_frame_at = None;
+
+        let t0 = Instant::now();
+        let _ = app.update(Message::IntroTick(t0));
+        assert!(app.intro_visible);
+        assert_eq!(app.intro_first_frame_at, Some(t0));
+
+        let t_mid = t0 + Duration::from_millis(200);
+        let _ = app.update(Message::IntroTick(t_mid));
+        assert!(app.intro_visible);
+        assert!(app.intro_progress > 0.5 && app.intro_progress < 0.7);
+
+        let t_done = t0 + Duration::from_millis(360);
+        let _ = app.update(Message::IntroTick(t_done));
+        assert!(!app.intro_visible);
+        assert_eq!(app.intro_progress, 1.0);
+    }
+
+    #[test]
+    fn power_menu_defaults_to_cancel_and_navigates_three_rows() {
+        let mut app = test_app();
+        app.shelf_focus = ShelfFocus::Cover;
+        let _ = app.handle_nav(NavButton::Back);
+        assert_eq!(app.active_modal, ActiveModal::PowerMenu);
+        assert_eq!(app.power_menu_focus, 0);
+
+        let _ = app.handle_nav(NavButton::Down);
+        assert_eq!(app.power_menu_focus, 1);
+
+        let _ = app.handle_nav(NavButton::Down);
+        assert_eq!(app.power_menu_focus, 2);
+
+        let _ = app.handle_nav(NavButton::Up);
+        assert_eq!(app.power_menu_focus, 1);
+
+        // Confirm on row 0 closes back to shelf cleanly
+        let _ = app.handle_nav(NavButton::Up);
+        assert_eq!(app.power_menu_focus, 0);
+        let _ = app.handle_nav(NavButton::Confirm);
+        assert_eq!(app.active_modal, ActiveModal::None);
+    }
+
+    #[test]
+    fn pre_push_gate_patch_notes_and_bilingual_integrity() {
+        assert!(!patch_notes::PATCH_RELEASES.is_empty());
+        for rel in patch_notes::PATCH_RELEASES {
+            assert!(!rel.version.trim().is_empty());
+            assert!(!rel.date.trim().is_empty());
+            assert!(!rel.headline_en.trim().is_empty());
+            assert!(!rel.headline_it.trim().is_empty());
+            assert!(!rel.entries.is_empty());
+            for entry in rel.entries {
+                assert!(!entry.title_en.trim().is_empty());
+                assert!(!entry.title_it.trim().is_empty());
+                assert!(!entry.detail_en.trim().is_empty());
+                assert!(!entry.detail_it.trim().is_empty());
+            }
+        }
+        let mut app = test_app();
+        let _ = app.update(Message::OpenPatchNotes);
+        assert_eq!(app.active_modal, ActiveModal::PatchNotes);
+        assert_eq!(app.config.ui.last_seen_version, updater::APP_VERSION);
+        let _ = app.handle_nav(NavButton::Back);
+        assert_eq!(app.active_modal, ActiveModal::None);
+    }
+
+    #[test]
+    fn pre_push_gate_store_launcher_info_and_missing_prompt() {
+        for src in [
+            GameSource::Steam,
+            GameSource::Epic,
+            GameSource::Gog,
+            GameSource::Ubisoft,
+            GameSource::Ea,
+            GameSource::Xbox,
+        ] {
+            let info = launcher::store_launcher_info(src).expect("store launcher metadata");
+            assert!(!info.name.trim().is_empty());
+            assert!(!info.install_url.trim().is_empty());
+        }
+        assert!(launcher::store_launcher_info(GameSource::Emulator).is_none());
+
+        // Emulator uninstalled game shows AmberWarning WIP prompt
+        let mut app = test_app();
+        let emu_game = Game {
+            id: "emu-test-zelda".to_string(),
+            appid: None,
+            title: "Zelda TotK".to_string(),
+            source: GameSource::Emulator,
+            shelf_id: "new".to_string(),
+            installed: false,
+            exe_path: None,
+            launch_args: None,
+            install_dir: None,
+            size_bytes: 0,
+            steam_minutes: 0,
+            last_played: 0,
+            cover_path: None,
+            cover_url: None,
+            hero_path: None,
+            hero_url: None,
+            info: GameInfo::default(),
+        };
+        let _ = app.start_launch_game(emu_game);
+        let dlg = app.active_dialog.as_ref().expect("emulator wip dialog");
+        assert_eq!(dlg.kind, DialogKind::AmberWarning);
+        assert_eq!(
+            dlg.primary_action,
+            Some(DialogAction::OpenSettingsSection(SettingsSection::Emulators))
+        );
+    }
+
+    #[test]
+    fn pre_push_gate_achievements_studio_and_roadmap_controls() {
+        let mut app = test_app();
+        assert_eq!(SettingsSection::ALL.len(), 14);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Achievements), 0);
+
+        let _ = app.update(Message::SetSoundPack(SoundPack::Retro));
+        assert_eq!(app.config.audio.sound_pack, SoundPack::Retro);
+        let _ = app.update(Message::SetAutoScanSchedule(ScanSchedule::Every30m));
+        assert_eq!(
+            app.config.ui.auto_scan_schedule.interval_secs(),
+            Some(1800)
+        );
+        let _ = app.update(Message::SetStartupShelf("favorites".to_string()));
+        assert_eq!(app.config.ui.startup_shelf, "favorites");
+
+        let _ = app.update(Message::AdjustAchPopupDuration(10_000));
+        assert_eq!(app.config.launch.ach_popup_duration_ms, 10_000);
+        let _ = app.update(Message::AdjustAchPopupDuration(-20_000));
+        assert_eq!(app.config.launch.ach_popup_duration_ms, 2000);
+        let _ = app.update(Message::SetAchPopupGlow(PopupGlowLevel::Bright));
+        assert_eq!(app.config.launch.ach_popup_glow, PopupGlowLevel::Bright);
+        let _ = app.update(Message::AdjustMaxPinnedAchievements(10));
+        assert_eq!(app.config.launch.max_pinned_achievements, 5);
+        let _ = app.update(Message::SetDefaultAchSort(AchSortMode::RarestFirst));
+        let _ = app.update(Message::SetDefaultAchFilter(AchFilterMode::Unlocked));
+
+        let _ = app.open_details_for("steam-1245620".to_string(), DetailsTab::Achievements);
+        assert_eq!(app.ach_sort, AchSort::Rarest);
+        assert_eq!(app.ach_filter, AchFilter::Unlocked);
+    }
+
+    #[test]
+    fn pre_push_gate_remove_known_game_and_config_roundtrip() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.launch.intro_ms, 1100);
+        assert_eq!(cfg.audio.sound_pack, SoundPack::Aero);
+        assert!(matches!(cfg.ui.startup_shelf.as_str(), "" | "last"));
+        let empty_back: AppConfig =
+            serde_json::from_str("{\"ui\":{},\"launch\":{}}").expect("legacy empty config");
+        assert_eq!(empty_back.ui.startup_shelf, "last");
+        assert_eq!(empty_back.launch.intro_ms, 1100);
+        let json = serde_json::to_string(&cfg).expect("serialize config");
+        let back: AppConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert_eq!(back.launch.intro_ms, 1100);
+        assert_eq!(back.audio.sound_pack, SoundPack::Aero);
+
+        let mut app = test_app();
+        app.games.push(Game {
+            id: "epic-uninstalled-test".to_string(),
+            appid: Some("uninstalled-app".to_string()),
+            title: "Remembered Game".to_string(),
+            source: GameSource::Epic,
+            shelf_id: "new".to_string(),
+            installed: false,
+            exe_path: None,
+            launch_args: None,
+            install_dir: None,
+            size_bytes: 0,
+            steam_minutes: 0,
+            last_played: 0,
+            cover_path: None,
+            cover_url: None,
+            hero_path: None,
+            hero_url: None,
+            info: GameInfo::default(),
+        });
+        let _ = app.update(Message::RemoveKnownGame("epic-uninstalled-test".to_string()));
+        assert!(!app.games.iter().any(|g| g.id == "epic-uninstalled-test"));
+        assert!(app
+            .config
+            .ui
+            .removed_known_games
+            .contains(&"epic-uninstalled-test".to_string()));
+    }
+}
+
+fn resolve_brand(override_mode: PromptStyleOverride, detected: ControllerBrand) -> ControllerBrand {
+    match override_mode {
+        PromptStyleOverride::Auto => detected,
+        PromptStyleOverride::Xbox => ControllerBrand::Xbox,
+        PromptStyleOverride::PlayStation => ControllerBrand::PlayStation,
+        PromptStyleOverride::Nintendo => ControllerBrand::Nintendo,
+        PromptStyleOverride::KeyboardMouse => ControllerBrand::KeyboardMouse,
     }
 }

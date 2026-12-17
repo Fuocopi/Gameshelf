@@ -101,6 +101,99 @@ pub fn force_close_active_game() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct StoreLauncherInfo {
+    pub name: &'static str,
+    pub install_url: &'static str,
+}
+
+pub fn store_launcher_info(source: GameSource) -> Option<StoreLauncherInfo> {
+    match source {
+        GameSource::Steam => Some(StoreLauncherInfo {
+            name: "Steam",
+            install_url: "https://store.steampowered.com/about/",
+        }),
+        GameSource::Epic => Some(StoreLauncherInfo {
+            name: "Epic Games Launcher",
+            install_url: "https://store.epicgames.com/download",
+        }),
+        GameSource::Gog => Some(StoreLauncherInfo {
+            name: "GOG Galaxy",
+            install_url: "https://www.gog.com/galaxy",
+        }),
+        GameSource::Ubisoft => Some(StoreLauncherInfo {
+            name: "Ubisoft Connect",
+            install_url: "https://ubisoftconnect.com/",
+        }),
+        GameSource::Ea => Some(StoreLauncherInfo {
+            name: "EA App",
+            install_url: "https://www.ea.com/ea-app",
+        }),
+        GameSource::Xbox => Some(StoreLauncherInfo {
+            name: "Xbox App",
+            install_url: "ms-windows-store://pdp/?ProductId=9MV0B5HZVK9Z",
+        }),
+        GameSource::Custom | GameSource::Emulator => None,
+    }
+}
+
+pub fn is_store_launcher_installed(source: GameSource) -> bool {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    match source {
+        GameSource::Steam => {
+            hkcu.open_subkey(r"Software\Valve\Steam")
+                .and_then(|k| k.get_value::<String, _>("SteamExe"))
+                .map(|p| PathBuf::from(p).exists())
+                .unwrap_or(false)
+                || PathBuf::from(r"C:\Program Files (x86)\Steam\steam.exe").exists()
+        }
+        GameSource::Epic => {
+            PathBuf::from(
+                r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe",
+            )
+            .exists()
+                || PathBuf::from(
+                    r"C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe",
+                )
+                .exists()
+                || PathBuf::from(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests")
+                    .exists()
+        }
+        GameSource::Gog => {
+            PathBuf::from(r"C:\Program Files (x86)\GOG Galaxy\GalaxyClient.exe").exists()
+                || PathBuf::from(r"C:\Program Files\GOG Galaxy\GalaxyClient.exe").exists()
+        }
+        GameSource::Ubisoft => {
+            PathBuf::from(r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\upc.exe")
+                .exists()
+                || PathBuf::from(r"C:\Program Files\Ubisoft\Ubisoft Game Launcher\upc.exe")
+                    .exists()
+        }
+        GameSource::Ea => {
+            PathBuf::from(r"C:\Program Files\Electronic Arts\EA Desktop\EA Desktop\EADesktop.exe")
+                .exists()
+                || PathBuf::from(
+                    r"C:\Program Files (x86)\Electronic Arts\EA Desktop\EA Desktop\EADesktop.exe",
+                )
+                .exists()
+        }
+        GameSource::Xbox => {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|base| PathBuf::from(base).join("Packages"))
+                .and_then(|pkgs| std::fs::read_dir(pkgs).ok())
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("Microsoft.GamingApp_")
+                    })
+                })
+                .unwrap_or(false)
+        }
+        GameSource::Custom | GameSource::Emulator => true,
+    }
+}
+
 pub fn launch_or_install_blocking<F>(game: &Game, cfg: &AppConfig, mut emit: F)
 where
     F: FnMut(LaunchUpdate),
@@ -118,7 +211,7 @@ where
                 }
             }
             GameSource::Epic => {
-                if let Some(target) = &game.launch_args {
+                if let Some(target) = game.launch_args.as_deref().or(game.appid.as_deref()) {
                     let uri = format!("com.epicgames.launcher://apps/{target}?action=install&silent=true");
                     let _ = Command::new("cmd").args(["/C", "start", "", &uri]).spawn();
                     emit(LaunchUpdate::InstallDispatched {
@@ -126,6 +219,50 @@ where
                     });
                     return;
                 }
+            }
+            GameSource::Gog => {
+                if let Some(appid) = &game.appid {
+                    let uri = format!("goggalaxy://openGameView/{appid}");
+                    let _ = Command::new("cmd").args(["/C", "start", "", &uri]).spawn();
+                    emit(LaunchUpdate::InstallDispatched {
+                        title: game.title.clone(),
+                    });
+                    return;
+                }
+            }
+            GameSource::Ubisoft => {
+                if let Some(appid) = &game.appid {
+                    let uri = format!("uplay://launch/{appid}/0");
+                    let _ = Command::new("cmd").args(["/C", "start", "", &uri]).spawn();
+                    emit(LaunchUpdate::InstallDispatched {
+                        title: game.title.clone(),
+                    });
+                    return;
+                }
+            }
+            GameSource::Ea => {
+                let uri = game
+                    .appid
+                    .as_deref()
+                    .map(|id| format!("origin2://game/launch?offerIds={id}"))
+                    .unwrap_or_else(|| "origin2://open".to_string());
+                let _ = Command::new("cmd").args(["/C", "start", "", &uri]).spawn();
+                emit(LaunchUpdate::InstallDispatched {
+                    title: game.title.clone(),
+                });
+                return;
+            }
+            GameSource::Xbox => {
+                let uri = game
+                    .appid
+                    .as_deref()
+                    .map(|id| format!("msxbox://game/?productId={id}"))
+                    .unwrap_or_else(|| "msxbox://".to_string());
+                let _ = Command::new("cmd").args(["/C", "start", "", &uri]).spawn();
+                emit(LaunchUpdate::InstallDispatched {
+                    title: game.title.clone(),
+                });
+                return;
             }
             _ => {}
         }

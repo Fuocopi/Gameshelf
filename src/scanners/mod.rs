@@ -1,3 +1,4 @@
+pub mod achievements_multi;
 pub mod emulators;
 pub mod pc_scan;
 pub mod steam;
@@ -63,11 +64,32 @@ pub fn scan_all(cfg: &AppConfig) -> ScanResult {
 
     // 5. Owned uninstalled games -> New Games shelf
     for ug in steam::scan_owned_uninstalled_steam(&cfg.steam, &installed_steam_ids) {
+        installed_titles.insert(ug.title.to_ascii_lowercase());
         games.push(ug);
     }
     for eg in stores::scan_owned_uninstalled_epic(&cfg.stores, &installed_titles) {
+        installed_titles.insert(eg.title.to_ascii_lowercase());
         games.push(eg);
     }
+    for gg in stores::scan_owned_uninstalled_gog(&cfg.stores, &installed_titles) {
+        installed_titles.insert(gg.title.to_ascii_lowercase());
+        games.push(gg);
+    }
+    for xg in stores::scan_owned_uninstalled_xbox(&cfg.stores, &installed_titles) {
+        installed_titles.insert(xg.title.to_ascii_lowercase());
+        games.push(xg);
+    }
+    for ubg in stores::scan_owned_uninstalled_ubisoft(&cfg.stores, &installed_titles) {
+        installed_titles.insert(ubg.title.to_ascii_lowercase());
+        games.push(ubg);
+    }
+    for eag in stores::scan_owned_uninstalled_ea(&cfg.stores, &installed_titles) {
+        installed_titles.insert(eag.title.to_ascii_lowercase());
+        games.push(eag);
+    }
+
+    // Preserve every game ever detected installed as an uninstalled owned entry
+    storage::merge_known_owned_with_scan(&mut games, &cfg.ui.removed_known_games);
 
     // Apply cached online metadata and per-game custom renames/covers from config
     let meta_cache = storage::load_game_meta_cache();

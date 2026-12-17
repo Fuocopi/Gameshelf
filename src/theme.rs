@@ -618,6 +618,124 @@ impl<Message> canvas::Program<Message> for IntroCanvas {
     }
 }
 
+pub struct SwitchIntroBackdrop {
+    pub fade: f32,
+}
+
+impl<Message> canvas::Program<Message> for SwitchIntroBackdrop {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let a = self.fade.clamp(0.0, 1.0);
+        if a <= 0.002 {
+            return vec![frame.into_geometry()];
+        }
+        // Plain solid Night Purple opaque backdrop (zero banded circles)
+        frame.fill_rectangle(
+            Point::ORIGIN,
+            bounds.size(),
+            Color::from_rgba8(0x1f, 0x1a, 0x28, a),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+pub struct SwitchEmblemCanvas {
+    pub progress: f32,
+    pub fade: f32,
+}
+
+impl<Message> canvas::Program<Message> for SwitchEmblemCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let a = self.fade.clamp(0.0, 1.0);
+        if a <= 0.002 {
+            return vec![frame.into_geometry()];
+        }
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+
+        // Twin Joy-Con halves scaled ~1.55x in Switch Library lavender #d9c1ed matching #1f1a28 backdrop
+        let lav = Color::from_rgba8(0xd9, 0xc1, 0xed, a);
+        let dark = Color::from_rgba8(0x1f, 0x1a, 0x28, a);
+
+        // Right half plays `controller-seat` drop (-20px -> +1.8px -> 0) over initial ~38%
+        let seat_t = (self.progress / 0.38).clamp(0.0, 1.0);
+        let right_dy = if seat_t < 0.68 {
+            let u = seat_t / 0.68;
+            let ease = 1.0 - (1.0 - u).powi(3);
+            -20.0 * (1.0 - ease) + 1.8 * ease
+        } else {
+            let u = (seat_t - 0.68) / 0.32;
+            1.8 * (1.0 - u)
+        };
+
+        // Left fixed Joy-Con body (46 x 112)
+        let left_radii = iced::border::Radius {
+            top_left: 30.0,
+            top_right: 8.0,
+            bottom_right: 8.0,
+            bottom_left: 30.0,
+        };
+        let left_body = Path::rounded_rectangle(
+            Point::new(cx - 52.0, cy - 56.0),
+            iced::Size::new(46.0, 112.0),
+            left_radii,
+        );
+        frame.fill(&left_body, lav);
+        let left_stick = Path::circle(Point::new(cx - 29.0, cy - 22.0), 9.5);
+        frame.fill(&left_stick, dark);
+
+        // Right animated Joy-Con body (hollow bezel + solid circle stick)
+        let right_radii = iced::border::Radius {
+            top_left: 8.0,
+            top_right: 30.0,
+            bottom_right: 30.0,
+            bottom_left: 8.0,
+        };
+        let right_y = cy - 56.0 + right_dy;
+        let right_outer = Path::rounded_rectangle(
+            Point::new(cx + 6.0, right_y),
+            iced::Size::new(46.0, 112.0),
+            right_radii,
+        );
+        frame.fill(&right_outer, lav);
+        let right_inner_radii = iced::border::Radius {
+            top_left: 3.0,
+            top_right: 20.0,
+            bottom_right: 20.0,
+            bottom_left: 3.0,
+        };
+        let right_inner = Path::rounded_rectangle(
+            Point::new(cx + 14.0, right_y + 8.0),
+            iced::Size::new(30.0, 96.0),
+            right_inner_radii,
+        );
+        frame.fill(&right_inner, dark);
+        let right_stick = Path::circle(Point::new(cx + 29.0, right_y + 65.0), 9.5);
+        frame.fill(&right_stick, lav);
+
+        vec![frame.into_geometry()]
+    }
+}
+
 pub struct GradientProgressBar {
     pub ratio: f32,
     pub height: f32,

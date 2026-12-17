@@ -1,16 +1,20 @@
 use crate::i18n;
 use crate::icons;
 use crate::model::{
-    AccentPreset, AppearanceConfig, AppearanceResetScope, BackdropMode, ClockDateMode,
-    ClockPosition, ClockSize, ClockStyle, CoverPreloadDepth, DisplayConfig, FilterMode,
-    KeyboardTarget, Lang, SettingsSection, SortMode, SteamLaunchMode, StudioTab, WallpaperAspect,
-    WallpaperMinRes,
+    AccentPreset, AchFilterMode, AchSortMode, AppearanceConfig, AppearanceResetScope,
+    BackdropMode, ClockDateMode, ClockPosition, ClockSize, ClockStyle, ControllerBrand,
+    ControllerRemapPreset, CoverPreloadDepth, DisplayConfig, FeedbackFilter, FilterMode,
+    InGameMode, KeyboardTarget, Lang, PopupCorner, PopupGlowLevel, PromptStyleOverride,
+    ScanSchedule, SettingsSection, SortMode, SoundPack, SteamLaunchMode, StudioTab,
+    WallpaperAspect, WallpaperMinRes,
 };
+use crate::overlay::{rarity_label, rarity_rgb, rarity_tier, RarityTier};
 use crate::scanners;
 use crate::state::{GameshelfApp, Message, StudioPane};
 use crate::theme::{self, DefaultThemeBackdrop};
 use crate::ui::prompts::{self, PromptBtn};
 use crate::ui::topbar;
+use crate::updater;
 use iced::widget::text::Wrapping;
 use iced::widget::{
     button, canvas, column, container, opaque, rich_text, row, scrollable, slider, span, stack,
@@ -41,7 +45,7 @@ pub enum StudioItem {
     // Shelves & Sort (rearranged: Order #1 first, Single Category/Shelf Settings #2)
     ManageShelves,
     SortAndFilter,
-    StartupShelfPlanned,
+    StartupShelf,
     // Game Stores (Library)
     SteamSetup,
     OtherPcStores,
@@ -50,7 +54,7 @@ pub enum StudioItem {
     // Emulators & Scan
     EmulatorsAndScan,
     CustomRomFolders,
-    AutoScanSchedulePlanned,
+    AutoScanSchedule,
     // Downloads
     DownloadsTrackerPlanned,
     // Wallpaper Search
@@ -60,19 +64,24 @@ pub enum StudioItem {
     MutedReminders,
     // Audio
     AudioAndVolume,
-    SoundPacksPlanned,
+    SoundPacks,
     // Language
     Language,
     // Controller & In-Game
     ControllerAndInGame,
-    ControllerOverridesPlanned,
-    AchievementPopupsPlanned,
+    ControllerPrompts,
+    // Achievements
+    AchPopupStyle,
+    AchPopupElements,
+    AchTracking,
+    AchAccounts,
     // Performance & Launch
     PauseWhilePlaying,
     SteamLaunchBehavior,
-    PerformanceImpactPlanned,
+    PerformanceImpact,
     // Setup & Data
     SetupAndBackup,
+    FeedbackManager,
     LibraryBackupPlanned,
 }
 
@@ -108,7 +117,7 @@ const CLOCK_ITEMS: [StudioItem; 3] = [
 const SHELVES_ITEMS: [StudioItem; 3] = [
     StudioItem::ManageShelves,
     StudioItem::SortAndFilter,
-    StudioItem::StartupShelfPlanned,
+    StudioItem::StartupShelf,
 ];
 
 const LIBRARY_ITEMS: [StudioItem; 4] = [
@@ -121,7 +130,7 @@ const LIBRARY_ITEMS: [StudioItem; 4] = [
 const EMULATORS_ITEMS: [StudioItem; 3] = [
     StudioItem::EmulatorsAndScan,
     StudioItem::CustomRomFolders,
-    StudioItem::AutoScanSchedulePlanned,
+    StudioItem::AutoScanSchedule,
 ];
 
 const DOWNLOADS_ITEMS: [StudioItem; 1] = [StudioItem::DownloadsTrackerPlanned];
@@ -133,23 +142,33 @@ const WALLPAPER_ITEMS: [StudioItem; 4] = [
     StudioItem::MutedReminders,
 ];
 
-const AUDIO_ITEMS: [StudioItem; 2] = [StudioItem::AudioAndVolume, StudioItem::SoundPacksPlanned];
+const AUDIO_ITEMS: [StudioItem; 2] = [StudioItem::AudioAndVolume, StudioItem::SoundPacks];
 
 const LANGUAGE_ITEMS: [StudioItem; 1] = [StudioItem::Language];
 
-const CONTROLLER_ITEMS: [StudioItem; 3] = [
+const CONTROLLER_ITEMS: [StudioItem; 2] = [
     StudioItem::ControllerAndInGame,
-    StudioItem::ControllerOverridesPlanned,
-    StudioItem::AchievementPopupsPlanned,
+    StudioItem::ControllerPrompts,
+];
+
+const ACHIEVEMENTS_ITEMS: [StudioItem; 4] = [
+    StudioItem::AchPopupStyle,
+    StudioItem::AchPopupElements,
+    StudioItem::AchTracking,
+    StudioItem::AchAccounts,
 ];
 
 const PERFORMANCE_ITEMS: [StudioItem; 3] = [
     StudioItem::PauseWhilePlaying,
     StudioItem::SteamLaunchBehavior,
-    StudioItem::PerformanceImpactPlanned,
+    StudioItem::PerformanceImpact,
 ];
 
-const SETUP_ITEMS: [StudioItem; 2] = [StudioItem::SetupAndBackup, StudioItem::LibraryBackupPlanned];
+const SETUP_ITEMS: [StudioItem; 3] = [
+    StudioItem::SetupAndBackup,
+    StudioItem::FeedbackManager,
+    StudioItem::LibraryBackupPlanned,
+];
 
 pub fn section_items(sec: SettingsSection) -> &'static [StudioItem] {
     match sec {
@@ -164,6 +183,7 @@ pub fn section_items(sec: SettingsSection) -> &'static [StudioItem] {
         SettingsSection::Audio => &AUDIO_ITEMS,
         SettingsSection::Language => &LANGUAGE_ITEMS,
         SettingsSection::Controller => &CONTROLLER_ITEMS,
+        SettingsSection::Achievements => &ACHIEVEMENTS_ITEMS,
         SettingsSection::Performance => &PERFORMANCE_ITEMS,
         SettingsSection::SetupData => &SETUP_ITEMS,
     }
@@ -204,13 +224,7 @@ pub fn is_planned_item(item: StudioItem) -> bool {
     matches!(
         item,
         StudioItem::Library3dEnvironment
-            | StudioItem::StartupShelfPlanned
-            | StudioItem::AutoScanSchedulePlanned
             | StudioItem::DownloadsTrackerPlanned
-            | StudioItem::SoundPacksPlanned
-            | StudioItem::ControllerOverridesPlanned
-            | StudioItem::AchievementPopupsPlanned
-            | StudioItem::PerformanceImpactPlanned
             | StudioItem::LibraryBackupPlanned
     )
 }
@@ -218,20 +232,16 @@ pub fn is_planned_item(item: StudioItem) -> bool {
 pub fn stage_control_count(app: &GameshelfApp, item: StudioItem) -> usize {
     match item {
         StudioItem::Library3dEnvironment
-        | StudioItem::StartupShelfPlanned
+        | StudioItem::StartupShelf
         | StudioItem::EmulatorsAndScan
-        | StudioItem::AutoScanSchedulePlanned
         | StudioItem::RestoreHiddenGames
         | StudioItem::DownloadsTrackerPlanned
         | StudioItem::SteamGridDbKey
         | StudioItem::Language
-        | StudioItem::SoundPacksPlanned
         | StudioItem::ControllerAndInGame
-        | StudioItem::ControllerOverridesPlanned
-        | StudioItem::AchievementPopupsPlanned
-        | StudioItem::PerformanceImpactPlanned
+        | StudioItem::PerformanceImpact
         | StudioItem::LibraryBackupPlanned => 1,
-        StudioItem::CustomRomFolders => 2 + app.config.emulators.custom_emulators.len(),
+        StudioItem::CustomRomFolders => 4 + app.config.emulators.custom_emulators.len(),
         StudioItem::CoverSize
         | StudioItem::CornerRadius
         | StudioItem::CardSpacing
@@ -239,13 +249,15 @@ pub fn stage_control_count(app: &GameshelfApp, item: StudioItem) -> usize {
         | StudioItem::AccentColor
         | StudioItem::BackgroundStyle
         | StudioItem::AudioAndVolume
-        | StudioItem::SteamLaunchBehavior
-        | StudioItem::SetupAndBackup => 2,
+        | StudioItem::SoundPacks
+        | StudioItem::AutoScanSchedule
+        | StudioItem::SteamLaunchBehavior => 2,
         StudioItem::CoverShapeAndTitles
         | StudioItem::DisplayAndAnimations
         | StudioItem::ClockDateAndStyle
         | StudioItem::ClockSizeAndPosition
-        | StudioItem::WallpaperQuality => 3,
+        | StudioItem::WallpaperQuality
+        | StudioItem::AchAccounts => 3,
         StudioItem::SortAndFilter => {
             let all = scanners::build_all_candidate_shelves(&app.games, &app.config, &app.history);
             let target_id = all
@@ -262,9 +274,17 @@ pub fn stage_control_count(app: &GameshelfApp, item: StudioItem) -> usize {
                 4
             }
         }
-        StudioItem::ClockTimeFormat | StudioItem::SteamSetup => 4,
-        StudioItem::ScanAndManualExe => 6,
-        StudioItem::OtherPcStores | StudioItem::WallpaperSources | StudioItem::PauseWhilePlaying => 5,
+        StudioItem::ClockTimeFormat
+        | StudioItem::SteamSetup
+        | StudioItem::AchPopupElements
+        | StudioItem::AchTracking
+        | StudioItem::SetupAndBackup => 4,
+        StudioItem::ControllerPrompts | StudioItem::WallpaperSources => 5,
+        StudioItem::OtherPcStores
+        | StudioItem::ScanAndManualExe
+        | StudioItem::AchPopupStyle
+        | StudioItem::PauseWhilePlaying => 6,
+        StudioItem::FeedbackManager => 4 + app.feedback_issues.len().min(30),
         StudioItem::ManageShelves => {
             2 + scanners::build_all_candidate_shelves(&app.games, &app.config, &app.history).len()
         }
@@ -425,6 +445,7 @@ fn section_label(sec: SettingsSection, lang: Lang) -> &'static str {
         SettingsSection::Audio => i18n::t(lang, "Audio", "Audio"),
         SettingsSection::Language => i18n::t(lang, "Language", "Lingua"),
         SettingsSection::Controller => i18n::t(lang, "Controller & In-Game", "Controller e In-Gioco"),
+        SettingsSection::Achievements => i18n::t(lang, "Achievements", "Obiettivi"),
         SettingsSection::Performance => i18n::t(lang, "Performance & Launch", "Prestazioni e Avvio"),
         SettingsSection::SetupData => i18n::t(lang, "Setup & Data", "Configurazione e Dati"),
     }
@@ -443,6 +464,7 @@ fn section_icon(sec: SettingsSection, hex: &str) -> svg::Handle {
         SettingsSection::Audio => icons::volume_icon(hex),
         SettingsSection::Language => icons::globe_icon(hex),
         SettingsSection::Controller => icons::gamepad_icon(),
+        SettingsSection::Achievements => icons::trophy_icon(hex),
         SettingsSection::Performance => icons::moon_icon(hex),
         SettingsSection::SetupData => icons::folder_icon(),
     }
@@ -476,7 +498,7 @@ fn item_title(item: StudioItem, lang: Lang) -> &'static str {
         StudioItem::ManageShelves => {
             i18n::t(lang, "Shelf & Category Order", "Ordine Scaffali e Categorie")
         }
-        StudioItem::StartupShelfPlanned => {
+        StudioItem::StartupShelf => {
             i18n::t(lang, "Default Startup Shelf", "Scaffale all'avvio")
         }
         StudioItem::SteamSetup => i18n::t(lang, "Steam & Web API Key", "Steam e Chiave Web API"),
@@ -493,7 +515,7 @@ fn item_title(item: StudioItem, lang: Lang) -> &'static str {
         StudioItem::CustomRomFolders => {
             i18n::t(lang, "Custom Emulators & ROMs", "Emulatori e Cartelle ROM")
         }
-        StudioItem::AutoScanSchedulePlanned => {
+        StudioItem::AutoScanSchedule => {
             i18n::t(lang, "Auto-Scan Schedule", "Scansione Automatica")
         }
         StudioItem::DownloadsTrackerPlanned => {
@@ -508,16 +530,25 @@ fn item_title(item: StudioItem, lang: Lang) -> &'static str {
             i18n::t(lang, "Muted Game Alerts", "Avvisi Disattivati")
         }
         StudioItem::AudioAndVolume => i18n::t(lang, "Sounds & Volume", "Suoni e Volume"),
-        StudioItem::SoundPacksPlanned => i18n::t(lang, "UI Sound Packs", "Pacchetti Sonori"),
+        StudioItem::SoundPacks => i18n::t(lang, "UI Sound Packs", "Pacchetti Sonori UI"),
         StudioItem::Language => i18n::t(lang, "Interface Language", "Lingua dell'App"),
         StudioItem::ControllerAndInGame => {
             i18n::t(lang, "Force-Close Shortcut (L3+R3)", "Chiusura Rapida (L3+R3)")
         }
-        StudioItem::ControllerOverridesPlanned => {
-            i18n::t(lang, "Prompts, Deadzone & Rumble", "Tasti, Zona Morta e Vibrazione")
+        StudioItem::ControllerPrompts => {
+            i18n::t(lang, "Button Prompts & Layout", "Icone Tasti e Layout")
         }
-        StudioItem::AchievementPopupsPlanned => {
-            i18n::t(lang, "In-Game Achievement Pop-Ups", "Notifiche Obiettivi in Gioco")
+        StudioItem::AchPopupStyle => {
+            i18n::t(lang, "In-Game Pop-Ups & Style", "Stile Notifiche in Gioco")
+        }
+        StudioItem::AchPopupElements => {
+            i18n::t(lang, "Pop-Up Elements & Pins", "Dettagli Notifica e Fissati")
+        }
+        StudioItem::AchTracking => {
+            i18n::t(lang, "Live Tracking & Polling", "Aggiornamento e Filtri Live")
+        }
+        StudioItem::AchAccounts => {
+            i18n::t(lang, "Achievement Accounts", "Account Obiettivi")
         }
         StudioItem::PauseWhilePlaying => {
             i18n::t(lang, "Speed & Memory Tuning", "Prestazioni e Memoria")
@@ -525,11 +556,14 @@ fn item_title(item: StudioItem, lang: Lang) -> &'static str {
         StudioItem::SteamLaunchBehavior => {
             i18n::t(lang, "Steam Launch Mode", "Modalità Avvio Steam")
         }
-        StudioItem::PerformanceImpactPlanned => {
-            i18n::t(lang, "Performance Impact Labels", "Impatto Prestazioni Opzioni")
+        StudioItem::PerformanceImpact => {
+            i18n::t(lang, "Performance Impact Labels", "Etichette Impatto Prestazioni")
         }
         StudioItem::SetupAndBackup => {
             i18n::t(lang, "Setup Wizard & Data Folder", "Configurazione e Cartella Dati")
+        }
+        StudioItem::FeedbackManager => {
+            i18n::t(lang, "GitHub Feedback Manager", "Gestione Feedback GitHub")
         }
         StudioItem::LibraryBackupPlanned => {
             i18n::t(lang, "Backup & Export Library", "Backup ed Esportazione")
@@ -594,7 +628,22 @@ fn item_value(app: &GameshelfApp, item: StudioItem) -> String {
             app.shelves.len(),
             i18n::t(lang, "shelves", "scaffali")
         ),
-        StudioItem::StartupShelfPlanned => tbd(),
+        StudioItem::StartupShelf => match app.config.ui.startup_shelf.as_str() {
+            "" | "last" => i18n::t(lang, "Last Opened", "Ultimo aperto").to_string(),
+            "all" | "home" => i18n::t(lang, "All Games", "Tutti i giochi").to_string(),
+            "favorites" => i18n::t(lang, "Favorites", "Preferiti").to_string(),
+            "uncategorized" => i18n::t(lang, "Uncategorized", "Senza categoria").to_string(),
+            other => {
+                if let Some(sh) = app.shelves.iter().find(|s| s.id == other) {
+                    match lang {
+                        Lang::En => sh.name_en.clone(),
+                        Lang::It => sh.name_it.clone(),
+                    }
+                } else {
+                    other.to_string()
+                }
+            }
+        },
         StudioItem::SteamSetup => {
             if app.config.steam.enabled {
                 if app.steam_owned_count > 0 {
@@ -616,7 +665,7 @@ fn item_value(app: &GameshelfApp, item: StudioItem) -> String {
         }
         StudioItem::EmulatorsAndScan => on_off(app.config.emulators.auto_detect),
         StudioItem::CustomRomFolders => format!("{}", app.config.emulators.custom_emulators.len()),
-        StudioItem::AutoScanSchedulePlanned => tbd(),
+        StudioItem::AutoScanSchedule => app.config.ui.auto_scan_schedule.label(lang).to_string(),
         StudioItem::ScanAndManualExe => i18n::t(lang, "Tools", "Strumenti").to_string(),
         StudioItem::RestoreHiddenGames => format!("{}", app.config.ui.hidden.len()),
         StudioItem::DownloadsTrackerPlanned => tbd(),
@@ -647,18 +696,41 @@ fn item_value(app: &GameshelfApp, item: StudioItem) -> String {
                 i18n::t(lang, "Muted", "Muto").to_string()
             }
         }
-        StudioItem::SoundPacksPlanned => tbd(),
+        StudioItem::SoundPacks => app.config.audio.sound_pack.label(lang).to_string(),
         StudioItem::ControllerAndInGame => on_off(app.config.launch.quit_combo_l3_r3),
-        StudioItem::ControllerOverridesPlanned => tbd(),
-        StudioItem::AchievementPopupsPlanned => tbd(),
+        StudioItem::ControllerPrompts => match app.config.launch.prompt_override {
+            PromptStyleOverride::Auto => i18n::t(lang, "Auto", "Auto").to_string(),
+            PromptStyleOverride::Xbox => "Xbox".to_string(),
+            PromptStyleOverride::PlayStation => "PlayStation".to_string(),
+            PromptStyleOverride::Nintendo => "Nintendo".to_string(),
+            PromptStyleOverride::KeyboardMouse => i18n::t(lang, "KB / Mouse", "Tastiera").to_string(),
+        },
+        StudioItem::AchPopupStyle => on_off(app.config.launch.ach_popups_enabled),
+        StudioItem::AchPopupElements => format!(
+            "{} pin",
+            app.config.launch.max_pinned_achievements.clamp(1, 5)
+        ),
+        StudioItem::AchTracking => {
+            if app.config.launch.ach_poll_secs == 0 {
+                i18n::t(lang, "Off", "Spento").to_string()
+            } else {
+                format!("{}s", app.config.launch.ach_poll_secs)
+            }
+        }
+        StudioItem::AchAccounts => {
+            let n = (!app.config.stores.xbox_openxbl_key.trim().is_empty()) as usize
+                + (!app.config.emulators.retroachievements_user.trim().is_empty()) as usize;
+            format!("{n}/2")
+        }
         StudioItem::PauseWhilePlaying => on_off(app.config.launch.true_sleep_mode),
         StudioItem::SteamLaunchBehavior => match app.config.launch.steam_launch_mode {
             SteamLaunchMode::FastestQuiet => i18n::t(lang, "Fastest", "Rapido").to_string(),
             SteamLaunchMode::QuietOnly => i18n::t(lang, "Quiet", "Silenzioso").to_string(),
             SteamLaunchMode::Normal => i18n::t(lang, "Normal", "Normale").to_string(),
         },
-        StudioItem::PerformanceImpactPlanned => tbd(),
+        StudioItem::PerformanceImpact => on_off(app.config.launch.show_perf_impact),
         StudioItem::SetupAndBackup => i18n::t(lang, "Open", "Apri").to_string(),
+        StudioItem::FeedbackManager => format!("{}", app.feedback_issues.len()),
         StudioItem::LibraryBackupPlanned => tbd(),
     }
 }
@@ -715,6 +787,57 @@ pub fn view(app: &GameshelfApp, _tab: StudioTab) -> Element<'_, Message> {
             .size(13.5)
             .font(theme::font_semibold())
             .color(theme::TEXT_MUTED),
+            {
+                let (pill_label, pill_msg, has_upd) = if let Some(upd) = &app.available_update {
+                    (
+                        match lang {
+                            Lang::En => format!("UPDATE {}", upd.tag),
+                            Lang::It => format!("AGGIORNA {}", upd.tag),
+                        },
+                        Message::OpenUpdateDialog,
+                        true,
+                    )
+                } else {
+                    (
+                        format!("v{}", updater::APP_VERSION),
+                        Message::CheckForUpdates,
+                        false,
+                    )
+                };
+                button(
+                    text(pill_label)
+                        .size(11.5)
+                        .font(theme::font_bold())
+                        .color(if has_upd {
+                            Color::from_rgb(0.76, 0.98, 0.88)
+                        } else {
+                            Color::from_rgb(0.84, 0.80, 0.92)
+                        }),
+                )
+                .padding([5, 11])
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if has_upd {
+                            Color::from_rgba(0.11, 0.29, 0.22, if hov { 0.95 } else { 0.84 })
+                        } else {
+                            Color::from_rgba(0.16, 0.125, 0.23, if hov { 0.95 } else { 0.82 })
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 1.0,
+                            color: if has_upd {
+                                Color::from_rgba(0.455, 0.890, 0.678, 0.65)
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                            },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(pill_msg)
+            },
         ]
         .spacing(12)
         .align_y(Alignment::Center),
@@ -755,6 +878,7 @@ pub fn view(app: &GameshelfApp, _tab: StudioTab) -> Element<'_, Message> {
                 SettingsSection::Audio,
                 SettingsSection::Language,
                 SettingsSection::Controller,
+                SettingsSection::Achievements,
                 SettingsSection::Performance,
                 SettingsSection::SetupData,
             ],
@@ -781,7 +905,7 @@ pub fn view(app: &GameshelfApp, _tab: StudioTab) -> Element<'_, Message> {
         );
         for &sec in *secs {
             let active = app.studio_section == sec;
-            let focused = active && app.studio_pane == StudioPane::Categories;
+            let focused = active && app.studio_pane == StudioPane::Categories && !app.studio_exit_focused;
             let ico = section_icon(sec, if active { "#ffffff" } else { "#b0a2c2" });
             let lbl = section_label(sec, lang);
             let wip_cnt = section_wip_count(sec);
@@ -875,9 +999,66 @@ pub fn view(app: &GameshelfApp, _tab: StudioTab) -> Element<'_, Message> {
         }
     }
 
+    let exit_focused = app.studio_pane == StudioPane::Categories && app.studio_exit_focused;
+    let exit_footer = container(
+        button(
+            row![
+                svg(icons::power_icon("#fda4af")).width(16).height(16),
+                text(i18n::t(lang, "EXIT GAMESHELF", "ESCI DA GAMESHELF"))
+                    .size(13)
+                    .font(theme::font_bold())
+                    .color(if exit_focused {
+                        Color::WHITE
+                    } else {
+                        Color::from_rgb(0.992, 0.72, 0.76)
+                    }),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding([11, 14])
+        .style(move |_, status| {
+            let hov = matches!(status, iced::widget::button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    0.863,
+                    0.149,
+                    0.267,
+                    if exit_focused {
+                        0.36
+                    } else if hov {
+                        0.28
+                    } else {
+                        0.16
+                    },
+                ))),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 12.0.into(),
+                    width: if exit_focused { 2.2 } else { 1.0 },
+                    color: if exit_focused {
+                        Color::WHITE
+                    } else {
+                        Color::from_rgba(0.984, 0.443, 0.522, if hov { 0.72 } else { 0.36 })
+                    },
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(Message::RequestExitApp),
+    )
+    .padding([10, 16])
+    .width(Length::Fill);
+
     let pane1 = container(
-        hidden_vscroll(container(cats_col).padding([18, 16]).width(Length::Fill))
-            .height(Length::Fill),
+        column![
+            hidden_vscroll(container(cats_col).padding([18, 16]).width(Length::Fill))
+                .height(Length::Fill),
+            exit_footer,
+        ]
+        .height(Length::Fill),
     )
     .width(Length::FillPortion(24))
     .height(Length::Fill)
@@ -951,27 +1132,30 @@ pub fn view(app: &GameshelfApp, _tab: StudioTab) -> Element<'_, Message> {
             .into()
         };
 
+        let mut item_row = row![
+            text(item_title(it, lang))
+                .size(15.5)
+                .font(theme::font_bold())
+                .color(if selected {
+                    Color::WHITE
+                } else {
+                    Color::from_rgb(0.86, 0.81, 0.92)
+                })
+                .wrapping(Wrapping::None)
+                .width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if let Some(impact) = perf_impact_badge(it, app.config.launch.show_perf_impact, lang) {
+            item_row = item_row.push(impact);
+        }
+        item_row = item_row.push(badge);
+
         items_col = items_col.push(
             button(
-                container(
-                    row![
-                        text(item_title(it, lang))
-                            .size(15.5)
-                            .font(theme::font_bold())
-                            .color(if selected {
-                                Color::WHITE
-                            } else {
-                                Color::from_rgb(0.86, 0.81, 0.92)
-                            })
-                            .wrapping(Wrapping::None)
-                            .width(Length::Fill),
-                        badge,
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .height(Length::Fixed(62.0))
-                .center_y(62.0),
+                container(item_row)
+                    .height(Length::Fixed(62.0))
+                    .center_y(62.0),
             )
             .width(Length::Fill)
             .padding([0, 17])
@@ -1103,7 +1287,7 @@ pub fn view(app: &GameshelfApp, _tab: StudioTab) -> Element<'_, Message> {
         top: 13.0,
         right: 28.0,
         bottom: 13.0,
-        left: 176.0,
+        left: 28.0,
     })
     .style(|_| container::Style {
         background: Some(Background::Color(Color::from_rgb(0.078, 0.063, 0.114))),
@@ -1243,6 +1427,59 @@ fn stage_row<'a>(
     .into()
 }
 
+fn stage_row_stacked<'a>(
+    app: &GameshelfApp,
+    ctrl_idx: usize,
+    label: impl Into<String>,
+    subtitle: Option<String>,
+    control: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let focused = app.studio_pane == StudioPane::Stage && app.studio_stage_idx == ctrl_idx;
+
+    let mut head_col = column![
+        text(label.into())
+            .size(16.5)
+            .font(theme::font_bold())
+            .color(Color::WHITE),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+    if let Some(sub) = subtitle {
+        head_col = head_col.push(
+            text(sub)
+                .size(13)
+                .line_height(1.4)
+                .color(theme::TEXT_MUTED),
+        );
+    }
+
+    container(
+        column![head_col, control]
+            .spacing(10)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([15, 18])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(if focused {
+            Color::from_rgb(0.185, 0.145, 0.265)
+        } else {
+            Color::from_rgb(0.125, 0.098, 0.175)
+        })),
+        border: Border {
+            radius: 13.0.into(),
+            width: if focused { 2.2 } else { 1.0 },
+            color: if focused {
+                Color::WHITE
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.07)
+            },
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
 fn toggle_switch<'a>(on: bool, on_press: Message) -> Element<'a, Message> {
     let mint = Color::from_rgb(0.494, 0.886, 0.659);
     let knob = container(Space::with_width(24).height(24)).style(move |_| container::Style {
@@ -1305,16 +1542,21 @@ fn segmented_bar<'a>(
     for (lbl, selected, msg) in options {
         r = r.push(
             button(
-                text(lbl)
-                    .size(13.5)
-                    .font(theme::font_bold())
-                    .color(if selected {
-                        Color::WHITE
-                    } else {
-                        theme::TEXT_MUTED
-                    }),
+                container(
+                    text(lbl)
+                        .size(13.5)
+                        .font(theme::font_bold())
+                        .wrapping(Wrapping::None)
+                        .color(if selected {
+                            Color::WHITE
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                )
+                .height(Length::Fixed(30.0))
+                .center_y(30.0),
             )
-            .padding([8, 13])
+            .padding([0, 13])
             .style(move |_, status| {
                 let hov = matches!(status, iced::widget::button::Status::Hovered);
                 button::Style {
@@ -1508,11 +1750,16 @@ fn tactile_button<'a>(
         text(label.into())
             .size(14)
             .font(theme::font_bold())
+            .wrapping(Wrapping::None)
             .color(txt_color),
     );
 
-    let btn = button(content)
-        .padding([9, 16])
+    let btn = button(
+        container(content)
+            .height(Length::Fixed(36.0))
+            .center_y(36.0),
+    )
+    .padding([0, 16])
         .style(move |_, status| {
             let hov = enabled && matches!(status, iced::widget::button::Status::Hovered);
             let bg = match (enabled, variant) {
@@ -1655,7 +1902,7 @@ fn caution_banner<'a>(
     .into()
 }
 
-fn hidden_vscroll<'a>(
+pub fn hidden_vscroll<'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> scrollable::Scrollable<'a, Message> {
     scrollable(content)
@@ -3075,6 +3322,55 @@ fn stage_box<'a>(app: &GameshelfApp, body: Element<'a, Message>) -> Element<'a, 
 
 // Removed inline_reset_row in favor of per-submenu scoped_reset_row.
 
+fn perf_impact_badge(item: StudioItem, enabled: bool, lang: Lang) -> Option<Element<'static, Message>> {
+    if !enabled {
+        return None;
+    }
+    let (label, rgb): (&'static str, (f32, f32, f32)) = match item {
+        StudioItem::BackgroundStyle
+        | StudioItem::DisplayAndAnimations
+        | StudioItem::Library3dEnvironment => (
+            i18n::t(lang, "HIGH · GPU", "ALTO · GPU"),
+            (0.973, 0.443, 0.443),
+        ),
+        StudioItem::WallpaperQuality
+        | StudioItem::WallpaperSources
+        | StudioItem::SteamSetup
+        | StudioItem::OtherPcStores
+        | StudioItem::EmulatorsAndScan
+        | StudioItem::AchPopupStyle
+        | StudioItem::AchTracking
+        | StudioItem::PauseWhilePlaying
+        | StudioItem::SteamLaunchBehavior => (
+            i18n::t(lang, "MED · RAM", "MEDIO · RAM"),
+            (0.984, 0.749, 0.141),
+        ),
+        _ => (
+            i18n::t(lang, "LOW · 0%", "BASSO · 0%"),
+            (0.204, 0.827, 0.600),
+        ),
+    };
+    Some(
+        container(
+            text(label)
+                .size(10)
+                .font(theme::font_bold())
+                .color(Color::from_rgb(rgb.0, rgb.1, rgb.2)),
+        )
+        .padding([3, 7])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(rgb.0, rgb.1, rgb.2, 0.14))),
+            border: Border {
+                radius: 999.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(rgb.0, rgb.1, rgb.2, 0.48),
+            },
+            ..Default::default()
+        })
+        .into(),
+    )
+}
+
 fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
     let lang = app.config.language;
     let preset = app.config.appearance.accent;
@@ -3317,12 +3613,12 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 theme::TEXT_MUTED,
             ),
         },
-        StudioItem::StartupShelfPlanned => action_rich_text(
+        StudioItem::StartupShelf => action_rich_text(
             &[(
                 i18n::t(
                     lang,
-                    "Upcoming option: choose which shelf opens automatically every time you start Gameshelf (Home, Switch, PC, or a custom category).",
-                    "Funzione in arrivo: scegli quale scaffale aprire automaticamente all'avvio di Gameshelf (Home, Switch, PC o una categoria).",
+                    "Choose which shelf opens automatically whenever Gameshelf launches (Last Opened, All Games, Favorites, Uncategorized, or a custom category).",
+                    "Scegli quale scaffale aprire automaticamente ogni volta che avvii Gameshelf (Ultimo aperto, Tutti i giochi, Preferiti, Senza categoria o una categoria).",
                 ),
                 false,
             )],
@@ -3464,19 +3760,28 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 theme::TEXT_MUTED,
             ),
         },
-        StudioItem::AutoScanSchedulePlanned => action_rich_text(
-            &[(
-                i18n::t(
-                    lang,
-                    "Upcoming feature: choose whether library detection runs only on launch, on a background timer, or manually.",
-                    "Funzione in arrivo: scegli se scansionare la libreria solo all'avvio, a intervalli regolari oppure solo manualmente.",
-                ),
-                false,
-            )],
-            15.5,
-            1.5,
-            theme::TEXT_MUTED,
-        ),
+        StudioItem::AutoScanSchedule => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Set how often Gameshelf refreshes installed stores and ROM folders in the background, or run ", false),
+                    ("RESCAN NOW", true),
+                    (" immediately.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Imposta ogni quanto Gameshelf aggiorna automaticamente store e cartelle ROM in background, oppure premi ", false),
+                    ("SCANSIONA ORA", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
         StudioItem::DownloadsTrackerPlanned => action_rich_text(
             &[(
                 i18n::t(
@@ -3595,19 +3900,28 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             1.5,
             theme::TEXT_MUTED,
         ),
-        StudioItem::SoundPacksPlanned => action_rich_text(
-            &[(
-                i18n::t(
-                    lang,
-                    "Upcoming sound customization: switch between Minimal, Console, and Retro audio themes with separate menu and launch levels.",
-                    "Funzione in arrivo: scegli tra temi sonori Minimal, Console o Retro e regola separatamente i suoni dei menu e dell'avvio.",
-                ),
-                false,
-            )],
-            15.5,
-            1.5,
-            theme::TEXT_MUTED,
-        ),
+        StudioItem::SoundPacks => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Switch between synthesized UI audio themes (Aero, Console, Minimal, Retro) and test any pack with ", false),
+                    ("PREVIEW SOUND", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Cambia stile audio dell'interfaccia (Aero, Console, Minimale, Retro) e ascoltalo subito con ", false),
+                    ("PROVA SUONO", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
         StudioItem::Language => action_rich_text(
             &[(
                 i18n::t(
@@ -3634,12 +3948,12 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             1.5,
             theme::TEXT_MUTED,
         ),
-        StudioItem::ControllerOverridesPlanned => action_rich_text(
+        StudioItem::ControllerPrompts => action_rich_text(
             &[(
                 i18n::t(
                     lang,
-                    "Upcoming controller options: manually lock button prompts to Xbox/PlayStation/Nintendo, tune stick deadzone, and toggle rumble.",
-                    "Funzione in arrivo: scegli manualmente lo stile dei tasti (Xbox/PlayStation/Nintendo), regola la zona morta degli stick e attiva la vibrazione.",
+                    "Auto-detect Xbox, DualSense/DualShock, Switch Pro, and Generic gamepads via USB/Bluetooth IDs and switch button icons live on any press — or lock your favorite style.",
+                    "Riconosce automaticamente controller Xbox, PlayStation, Nintendo Switch e generici cambiando subito le icone dei tasti, oppure blocca lo stile preferito.",
                 ),
                 false,
             )],
@@ -3647,12 +3961,69 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             1.5,
             theme::TEXT_MUTED,
         ),
-        StudioItem::AchievementPopupsPlanned => action_rich_text(
+        StudioItem::AchPopupStyle => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Customize native anti-cheat-safe unlock notifications: corner, display duration, rarity halo glow, chime and ", false),
+                    ("TEST POP-UP", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Personalizza le notifiche native di sblocco: angolo, durata, intensita del bagliore rarita, suono e ", false),
+                    ("PROVA NOTIFICA", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::AchPopupElements => action_rich_text(
             &[(
                 i18n::t(
                     lang,
-                    "Upcoming overlay: show an unobtrusive notification inside your game the moment a Steam achievement unlocks.",
-                    "Funzione in arrivo: mostra una notifica elegante sullo schermo mentre giochi appena sblocchi un obiettivo.",
+                    "Choose which details appear inside each unlock toast (rarity badge, description text, bottom progress bar) and how many achievements can be pinned per game.",
+                    "Scegli quali dettagli mostrare nella notifica di sblocco (rarita, descrizione, barra progresso) e quanti obiettivi puoi fissare per gioco.",
+                ),
+                false,
+            )],
+            15.5,
+            1.5,
+            theme::TEXT_MUTED,
+        ),
+        StudioItem::AchTracking => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Configure live background polling for Steam, RetroAchievements, GOG & Xbox while playing, or ", false),
+                    ("SUPPRESS OTHER STORE POP-UPS", true),
+                    (" to prevent overlaps.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Imposta la frequenza di aggiornamento live durante il gioco per Steam, RetroAchievements, GOG e Xbox, oppure attiva ", false),
+                    ("DISATTIVA POP-UP ALTRI STORE", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::AchAccounts => action_rich_text(
+            &[(
+                i18n::t(
+                    lang,
+                    "Link your RetroAchievements and Xbox OpenXBL credentials so emulator and Xbox games display live trophy lists and unlock pop-ups.",
+                    "Collega RetroAchievements e Xbox OpenXBL per leggere obiettivi reali e ricevere notifiche in gioco anche su emulatori e titoli Xbox.",
                 ),
                 false,
             )],
@@ -3686,12 +4057,12 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             1.5,
             theme::TEXT_MUTED,
         ),
-        StudioItem::PerformanceImpactPlanned => action_rich_text(
+        StudioItem::PerformanceImpact => action_rich_text(
             &[(
                 i18n::t(
                     lang,
-                    "Planned system toggle: add a compact Low / Medium / High performance impact badge on every setting option so you can tell what costs GPU, CPU, or RAM.",
-                    "Funzione in arrivo: aggiungi un'etichetta chiara (Basso / Medio / Alto) su ogni opzione per capire subito quanto incide su GPU, CPU e RAM.",
+                    "Display a compact Low / Medium / High GPU, CPU, and RAM impact badge next to every Settings option.",
+                    "Mostra su ogni opzione delle Impostazioni un'etichetta chiara sull'impatto GPU, CPU e RAM (Basso / Medio / Alto).",
                 ),
                 false,
             )],
@@ -3699,13 +4070,37 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             1.5,
             theme::TEXT_MUTED,
         ),
+        StudioItem::FeedbackManager => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Browse, filter, and manage user feedback submitted to ", false),
+                    ("Fuocopi/Gameshelf", true),
+                    (" on GitHub directly inside the app. Add an optional GitHub Token to close or reopen issues.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Visualizza, filtra e gestisci direttamente dall'app tutte le segnalazioni inviate su ", false),
+                    ("Fuocopi/Gameshelf", true),
+                    (" su GitHub. Aggiungi un Token GitHub opzionale per chiudere o riaprire i ticket.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
         StudioItem::SetupAndBackup => match lang {
             Lang::En => action_rich_text(
                 &[
                     ("Re-open the initial language & store guide with ", false),
                     ("RUN SETUP WIZARD", true),
-                    (", or jump straight to your saved config, covers, and wallpapers using ", false),
+                    (", browse saved covers and configs with ", false),
                     ("OPEN FOLDER", true),
+                    (", or install GitHub releases directly using ", false),
+                    ("CHECK FOR UPDATES", true),
                     (".", false),
                 ],
                 15.5,
@@ -3714,10 +4109,12 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             ),
             Lang::It => action_rich_text(
                 &[
-                    ("Riapri la guida iniziale per lingua e launcher con ", false),
+                    ("Riapri la guida iniziale con ", false),
                     ("AVVIA GUIDA", true),
-                    (", oppure apri subito la cartella locale con configurazione, copertine e sfondi premendo ", false),
+                    (", apri copertine e config con ", false),
                     ("APRI CARTELLA", true),
+                    (", oppure aggiorna direttamente da GitHub con ", false),
+                    ("CERCA AGGIORNAMENTI", true),
                     (".", false),
                 ],
                 15.5,
@@ -4210,7 +4607,7 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
         StudioItem::ClockDateAndStyle => stage_box(
             app,
             column![
-                stage_row(
+                stage_row_stacked(
                     app,
                     0,
                     i18n::t(lang, "Show Date Beside Time", "Mostra data"),
@@ -4295,7 +4692,7 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
         StudioItem::ClockSizeAndPosition => stage_box(
             app,
             column![
-                stage_row(
+                stage_row_stacked(
                     app,
                     0,
                     i18n::t(lang, "Clock Size", "Grandezza orologio"),
@@ -4321,7 +4718,7 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                         preset,
                     ),
                 ),
-                stage_row(
+                stage_row_stacked(
                     app,
                     1,
                     i18n::t(lang, "Screen Position", "Angolo sullo schermo"),
@@ -4435,7 +4832,7 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                         Message::SetShelfSort(prev_next_sort(cur_sort, true)),
                     ),
                 ),
-                stage_row(
+                stage_row_stacked(
                     app,
                     2,
                     i18n::t(lang, "Filter Games", "Filtra giochi"),
@@ -4681,18 +5078,66 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
 
             stage_box(app, grid_rows.into())
         }
-        StudioItem::StartupShelfPlanned => stage_box(
-            app,
-            planned_feature_card(
-                i18n::t(lang, "Default Startup Shelf", "Scaffale predefinito all'avvio"),
-                i18n::t(
-                    lang,
-                    "Choose which shelf opens automatically when launching Gameshelf (Home, Switch, PC, or a custom shelf).",
-                    "Scegli su quale scheda aprire automaticamente Gameshelf all'avvio.",
+        StudioItem::StartupShelf => {
+            let mut choices: Vec<(String, String)> = vec![
+                (
+                    "last".to_string(),
+                    i18n::t(lang, "Last Opened Shelf", "Ultimo Scaffale Aperto").to_string(),
                 ),
-                lang,
-            ),
-        ),
+                (
+                    "all".to_string(),
+                    i18n::t(lang, "All Games", "Tutti i giochi").to_string(),
+                ),
+                (
+                    "favorites".to_string(),
+                    i18n::t(lang, "Favorites", "Preferiti").to_string(),
+                ),
+                (
+                    "uncategorized".to_string(),
+                    i18n::t(lang, "Uncategorized", "Senza categoria").to_string(),
+                ),
+            ];
+            for sh in &app.shelves {
+                if !choices.iter().any(|(id, _)| id == &sh.id) {
+                    let nm = match lang {
+                        Lang::En => sh.name_en.clone(),
+                        Lang::It => sh.name_it.clone(),
+                    };
+                    choices.push((sh.id.clone(), nm));
+                }
+            }
+            let cur_key = if app.config.ui.startup_shelf.is_empty() {
+                "last"
+            } else {
+                app.config.ui.startup_shelf.as_str()
+            };
+            let idx = choices.iter().position(|(id, _)| id == cur_key).unwrap_or(0);
+            let prev_id = choices[(idx + choices.len() - 1) % choices.len()].0.clone();
+            let next_id = choices[(idx + 1) % choices.len()].0.clone();
+            let cur_label = choices[idx].1.clone();
+            stage_box(
+                app,
+                stage_row_stacked(
+                    app,
+                    0,
+                    i18n::t(lang, "Default Startup Shelf", "Scaffale predefinito all'avvio"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Restores the shelf you last visited or jumps directly to a fixed category each time Gameshelf opens.",
+                            "Ripristina l'ultimo scaffale visitato oppure apre subito una categoria fissa a ogni avvio.",
+                        )
+                        .to_string(),
+                    ),
+                    stepper_pill(
+                        cur_label,
+                        preset,
+                        Message::SetStartupShelf(prev_id),
+                        Message::SetStartupShelf(next_id),
+                    ),
+                ),
+            )
+        }
         StudioItem::SteamSetup => {
             let path_sub = scanners::steam::resolve_steam_path(&app.config.steam)
                 .map(|p| p.display().to_string())
@@ -4841,11 +5286,29 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                     stage_row(
                         app,
                         4,
-                        "Xbox App / PC Game Pass (Installed)",
+                        "Xbox App / PC Game Pass (Installed + Owned Cache)",
                         None,
                         toggle_switch(
                             app.config.stores.xbox,
                             Message::ToggleXbox(!app.config.stores.xbox),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        5,
+                        i18n::t(lang, "Xbox OpenXBL API Key (Optional)", "Chiave OpenXBL Xbox (Opzionale)"),
+                        Some(if app.config.stores.xbox_openxbl_key.trim().is_empty() {
+                            i18n::t(lang, "Needed to load live Xbox Live achievements", "Serve per leggere gli obiettivi Xbox Live")
+                                .to_string()
+                        } else {
+                            i18n::t(lang, "Configured (hidden)", "Configurata (nascosta)").to_string()
+                        }),
+                        tactile_button(
+                            None,
+                            i18n::t(lang, "EDIT KEY", "INSERISCI CHIAVE"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::OpenKeyboard(KeyboardTarget::XboxOpenXblKey)),
                         ),
                     ),
                 ]
@@ -4912,6 +5375,40 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                         Some(Message::OpenPcScanModal),
                     ),
                 ),
+                stage_row(
+                    app,
+                    2,
+                    "RetroAchievements Username",
+                    Some(if app.config.emulators.retroachievements_user.trim().is_empty() {
+                        i18n::t(lang, "Not configured — required for emulator trophies", "Non impostato — necessario per gli obiettivi retro").to_string()
+                    } else {
+                        app.config.emulators.retroachievements_user.clone()
+                    }),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "EDIT USER", "NOME UTENTE"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::OpenKeyboard(KeyboardTarget::RetroAchUser)),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    3,
+                    "RetroAchievements Web API Key",
+                    Some(if app.config.emulators.retroachievements_api_key.trim().is_empty() {
+                        i18n::t(lang, "Optional — unlocks achievements & rarity in Details", "Opzionale — carica gli obiettivi nei Dettagli").to_string()
+                    } else {
+                        i18n::t(lang, "Configured (hidden)", "Configurata (nascosta)").to_string()
+                    }),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "EDIT KEY", "API KEY"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::OpenKeyboard(KeyboardTarget::RetroAchApiKey)),
+                    ),
+                ),
             ]
             .spacing(10);
 
@@ -4929,7 +5426,7 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 };
                 list = list.push(stage_row(
                     app,
-                    2 + i,
+                    4 + i,
                     format!("{} ({rom_cnt} ROM)", ce.name),
                     Some(dirs_txt),
                     row![
@@ -4954,17 +5451,58 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             }
             stage_box(app, list.into())
         }
-        StudioItem::AutoScanSchedulePlanned => stage_box(
+        StudioItem::AutoScanSchedule => stage_box(
             app,
-            planned_feature_card(
-                i18n::t(lang, "Automatic Background Scan Schedule", "Frequenza Scansione Automatica"),
-                i18n::t(
-                    lang,
-                    "Choose whether Gameshelf refreshes launchers on startup, on a background schedule, or manually only.",
-                    "Scegli se aggiornare giochi e store a ogni avvio, a intervalli in background oppure solo manualmente.",
+            column![
+                stage_row_stacked(
+                    app,
+                    0,
+                    i18n::t(lang, "Background Refresh Interval", "Intervallo Scansione Automatica"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Automatically checks stores and emulator ROM folders while idle (never interrupts active gameplay).",
+                            "Controlla automaticamente store e cartelle ROM mentre non giochi (sospesa durante le partite).",
+                        )
+                        .to_string(),
+                    ),
+                    segmented_bar(
+                        ScanSchedule::ALL
+                            .into_iter()
+                            .map(|sc| {
+                                (
+                                    sc.label(lang).to_string(),
+                                    app.config.ui.auto_scan_schedule == sc,
+                                    Message::SetAutoScanSchedule(sc),
+                                )
+                            })
+                            .collect(),
+                        preset,
+                    ),
                 ),
-                lang,
-            ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Run Library Refresh Immediately", "Aggiorna Subito la Libreria"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Detects newly installed or uninstalled games across all enabled launchers.",
+                            "Rileva subito giochi installati o rimossi su tutti i launcher attivi.",
+                        )
+                        .to_string(),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "RESCAN NOW", "SCANSIONA ORA"),
+                        BtnVariant::Primary,
+                        preset,
+                        Some(Message::RescanLibrary),
+                    ),
+                ),
+            ]
+            .spacing(12)
+            .into(),
         ),
         StudioItem::ScanAndManualExe => {
             let target_shelf_label = if app.new_custom_shelf == "sw" {
@@ -5564,17 +6102,51 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 .into(),
             )
         }
-        StudioItem::SoundPacksPlanned => stage_box(
+        StudioItem::SoundPacks => stage_box(
             app,
-            planned_feature_card(
-                i18n::t(lang, "UI Sound Packs & Mixer", "Pacchetti Suoni e Mixer"),
-                i18n::t(
-                    lang,
-                    "Switch between Minimal, Console, and Retro sound packs and adjust click vs. game-launch sound levels separately.",
-                    "Scegli tra temi sonori Minimal, Console o Retro e regola separatamente clic e avvio giochi.",
+            column![
+                stage_row_stacked(
+                    app,
+                    0,
+                    i18n::t(lang, "Synthesized UI Sound Pack", "Pacchetto Suoni Interfaccia"),
+                    Some(app.config.audio.sound_pack.desc(lang).to_string()),
+                    segmented_bar(
+                        SoundPack::ALL
+                            .into_iter()
+                            .map(|pk| {
+                                (
+                                    pk.label(lang).to_string(),
+                                    app.config.audio.sound_pack == pk,
+                                    Message::SetSoundPack(pk),
+                                )
+                            })
+                            .collect(),
+                        preset,
+                    ),
                 ),
-                lang,
-            ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Audition Active Pack", "Ascolta il Pacchetto Scelto"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Plays a sample navigation and unlock chime using the current sound pack.",
+                            "Riproduce un esempio di conferma e obiettivo con il profilo sonoro selezionato.",
+                        )
+                        .to_string(),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "PREVIEW SOUND", "PROVA SUONO"),
+                        BtnVariant::Primary,
+                        preset,
+                        Some(Message::PreviewSoundPack(app.config.audio.sound_pack)),
+                    ),
+                ),
+            ]
+            .spacing(12)
+            .into(),
         ),
         StudioItem::PauseWhilePlaying => {
             let lcfg = &app.config.launch;
@@ -5602,27 +6174,34 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                             Message::ToggleTrueSleep(!lcfg.true_sleep_mode),
                         ),
                     ),
-                    stage_row(
+                    stage_row_stacked(
                         app,
                         1,
                         i18n::t(lang, "Startup Splash Speed", "Velocità schermata iniziale"),
-                        None,
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Switch Library opaque curtain shields cover warming; 1100 ms matches Boxshelf timing.",
+                                "Schermata opaca in stile Switch Library che copre il caricamento delle copertine.",
+                            )
+                            .to_string(),
+                        ),
                         segmented_bar(
                             vec![
                                 (
-                                    i18n::t(lang, "Instant", "Istantanea").to_string(),
+                                    i18n::t(lang, "INSTANT (0 MS)", "ISTANTANEA (0 MS)").to_string(),
                                     lcfg.intro_ms == 0,
                                     Message::SetIntroMs(0),
                                 ),
                                 (
-                                    i18n::t(lang, "Fast (180 ms)", "Rapida (180 ms)").to_string(),
-                                    lcfg.intro_ms == 180,
-                                    Message::SetIntroMs(180),
+                                    i18n::t(lang, "FAST (650 MS)", "RAPIDA (650 MS)").to_string(),
+                                    lcfg.intro_ms > 0 && lcfg.intro_ms <= 750,
+                                    Message::SetIntroMs(650),
                                 ),
                                 (
-                                    i18n::t(lang, "Smooth (350 ms)", "Fluida (350 ms)").to_string(),
-                                    lcfg.intro_ms >= 300,
-                                    Message::SetIntroMs(350),
+                                    i18n::t(lang, "SWITCH DEFAULT (1100 MS)", "SWITCH DEFAULT (1100 MS)").to_string(),
+                                    lcfg.intro_ms > 750,
+                                    Message::SetIntroMs(1100),
                                 ),
                             ],
                             preset,
@@ -5711,6 +6290,34 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                             preset,
                         ),
                     ),
+                    stage_row(
+                        app,
+                        5,
+                        i18n::t(lang, "In-Game Screen Mode", "Schermata mentre giochi"),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Now Playing Hub shows live session timer, info & achievements (~0% idle GPU); Deep Sleep minimizes completely",
+                                "Hub In Gioco mostra timer, info e obiettivi (~0% GPU); Sospensione Profonda riduce subito a icona",
+                            )
+                            .to_string(),
+                        ),
+                        segmented_bar(
+                            vec![
+                                (
+                                    i18n::t(lang, "Now Playing Hub", "Hub In Gioco").to_string(),
+                                    lcfg.in_game_mode == InGameMode::NowPlayingHub,
+                                    Message::SetInGameMode(InGameMode::NowPlayingHub),
+                                ),
+                                (
+                                    i18n::t(lang, "Deep Sleep", "Sospensione").to_string(),
+                                    lcfg.in_game_mode == InGameMode::DeepSleep,
+                                    Message::SetInGameMode(InGameMode::DeepSleep),
+                                ),
+                            ],
+                            preset,
+                        ),
+                    ),
                 ]
                 .spacing(10)
                 .into(),
@@ -5750,37 +6357,488 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 ),
             ),
         ),
-        StudioItem::ControllerOverridesPlanned => stage_box(
+        StudioItem::ControllerPrompts => {
+            let brand_lbl = match app.detected_controller_brand {
+                ControllerBrand::PlayStation => "PlayStation",
+                ControllerBrand::Nintendo => "Nintendo",
+                ControllerBrand::Xbox => "Xbox",
+                ControllerBrand::Generic => i18n::t(lang, "Generic", "Generico"),
+                ControllerBrand::KeyboardMouse => i18n::t(lang, "Keyboard / Mouse", "Tastiera / Mouse"),
+            };
+            let detected_sub = if app.controller_connected {
+                let dev = app
+                    .detected_controller_name
+                    .as_deref()
+                    .unwrap_or("Controller");
+                match lang {
+                    Lang::En => format!("Detected: {dev} ({brand_lbl})"),
+                    Lang::It => format!("Rilevato: {dev} ({brand_lbl})"),
+                }
+            } else {
+                format!("{brand_lbl}")
+            };
+            stage_box(
+                app,
+                column![
+                    stage_row_stacked(
+                        app,
+                        0,
+                        i18n::t(lang, "Button Prompt Style", "Stile Icone Tasti"),
+                        Some(detected_sub),
+                        segmented_bar(
+                            vec![
+                                (
+                                    i18n::t(lang, "Auto", "Auto").to_string(),
+                                    app.config.launch.prompt_override == PromptStyleOverride::Auto,
+                                    Message::SetPromptOverride(PromptStyleOverride::Auto),
+                                ),
+                                (
+                                    "Xbox".to_string(),
+                                    app.config.launch.prompt_override == PromptStyleOverride::Xbox,
+                                    Message::SetPromptOverride(PromptStyleOverride::Xbox),
+                                ),
+                                (
+                                    "PS".to_string(),
+                                    app.config.launch.prompt_override == PromptStyleOverride::PlayStation,
+                                    Message::SetPromptOverride(PromptStyleOverride::PlayStation),
+                                ),
+                                (
+                                    "Nintendo".to_string(),
+                                    app.config.launch.prompt_override == PromptStyleOverride::Nintendo,
+                                    Message::SetPromptOverride(PromptStyleOverride::Nintendo),
+                                ),
+                                (
+                                    i18n::t(lang, "KB", "Tast.").to_string(),
+                                    app.config.launch.prompt_override == PromptStyleOverride::KeyboardMouse,
+                                    Message::SetPromptOverride(PromptStyleOverride::KeyboardMouse),
+                                ),
+                            ],
+                            preset,
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        1,
+                        i18n::t(lang, "Nintendo A/B Swap (East = Confirm)", "Scambio A/B Nintendo (Destra = Conferma)"),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Use classic Nintendo East (A) confirm / South (B) back when using Nintendo controllers",
+                                "Usa il layout classico Nintendo (A a destra per confermare, B in basso per tornare indietro)",
+                            )
+                            .to_string(),
+                        ),
+                        toggle_switch(
+                            app.config.launch.nintendo_swap_ab,
+                            Message::ToggleNintendoSwapAb(!app.config.launch.nintendo_swap_ab),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        2,
+                        i18n::t(lang, "Analog Stick Deadzone", "Zona Morta Levetta Analogica"),
+                        Some(match lang {
+                            Lang::En => format!("{}% threshold before stick moves selection", app.config.launch.stick_deadzone_pct),
+                            Lang::It => format!("Soglia al {}% prima di spostare la selezione", app.config.launch.stick_deadzone_pct),
+                        }),
+                        row![
+                            tactile_button(None, "-5%", BtnVariant::Normal, preset, Some(Message::AdjustStickDeadzone(-5))),
+                            container(
+                                text(format!("{}%", app.config.launch.stick_deadzone_pct))
+                                    .size(13)
+                                    .font(theme::font_bold())
+                                    .color(Color::WHITE),
+                            )
+                            .padding([6, 12]),
+                            tactile_button(None, "+5%", BtnVariant::Normal, preset, Some(Message::AdjustStickDeadzone(5))),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    ),
+                    stage_row(
+                        app,
+                        3,
+                        i18n::t(lang, "Controller Vibration (Rumble)", "Vibrazione Controller"),
+                        None,
+                        row![
+                            tactile_button(
+                                None,
+                                i18n::t(lang, "TEST RUMBLE", "PROVA VIBRAZIONE"),
+                                BtnVariant::Normal,
+                                preset,
+                                Some(Message::TestRumble),
+                            ),
+                            toggle_switch(
+                                app.config.launch.rumble_enabled,
+                                Message::ToggleRumble(!app.config.launch.rumble_enabled),
+                            ),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    ),
+                    stage_row_stacked(
+                        app,
+                        4,
+                        i18n::t(lang, "Quick Remap Preset", "Rimappatura Rapida Tasti"),
+                        None,
+                        segmented_bar(
+                            ControllerRemapPreset::ALL
+                                .into_iter()
+                                .map(|rp| {
+                                    (
+                                        rp.label(lang).to_string(),
+                                        app.config.launch.controller_remap == rp,
+                                        Message::SetControllerRemap(rp),
+                                    )
+                                })
+                                .collect(),
+                            preset,
+                        ),
+                    ),
+                ]
+                .spacing(12)
+                .into(),
+            )
+        }
+        StudioItem::AchPopupStyle => stage_box(
             app,
-            planned_feature_card(
-                i18n::t(
-                    lang,
-                    "Controller Prompt Override, Deadzone & Rumble",
-                    "Stile Tasti Controller, Zona Morta e Vibrazione",
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "ENABLE IN-GAME POP-UPS", "ATTIVA NOTIFICHE IN GIOCO"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Show a native transparent overlay whenever a game unlocks an achievement.",
+                            "Mostra una notifica trasparente in gioco appena sblocchi un obiettivo.",
+                        )
+                        .to_string(),
+                    ),
+                    toggle_switch(
+                        app.config.launch.ach_popups_enabled,
+                        Message::ToggleAchPopups,
+                    ),
                 ),
-                i18n::t(
-                    lang,
-                    "Manually choose Xbox/PlayStation/Nintendo button prompts, calibrate stick deadzones, and toggle haptic rumble.",
-                    "Scegli manualmente lo stile dei tasti (Xbox/PS/Nintendo), regola la zona morta e attiva la vibrazione.",
+                stage_row_stacked(
+                    app,
+                    1,
+                    i18n::t(lang, "Screen Corner", "Angolo dello Schermo"),
+                    None,
+                    segmented_bar(
+                        PopupCorner::ALL
+                            .into_iter()
+                            .map(|c| {
+                                (
+                                    c.label(lang).to_string(),
+                                    app.config.launch.ach_popup_corner == c,
+                                    Message::SetAchPopupCorner(c),
+                                )
+                            })
+                            .collect(),
+                        preset,
+                    ),
                 ),
-                lang,
-            ),
+                stage_row(
+                    app,
+                    2,
+                    i18n::t(lang, "Display Duration", "Durata sullo Schermo"),
+                    Some(match lang {
+                        Lang::En => format!(
+                            "{:.1}s visible on screen",
+                            app.config.launch.ach_popup_duration_ms as f32 / 1000.0
+                        ),
+                        Lang::It => format!(
+                            "{:.1}s visibile sullo schermo",
+                            app.config.launch.ach_popup_duration_ms as f32 / 1000.0
+                        ),
+                    }),
+                    row![
+                        tactile_button(None, "-0.5s", BtnVariant::Normal, preset, Some(Message::AdjustAchPopupDuration(-500))),
+                        container(
+                            text(format!("{:.1}s", app.config.launch.ach_popup_duration_ms as f32 / 1000.0))
+                                .size(13.5)
+                                .font(theme::font_bold())
+                                .color(Color::WHITE),
+                        )
+                        .padding([6, 12]),
+                        tactile_button(None, "+0.5s", BtnVariant::Normal, preset, Some(Message::AdjustAchPopupDuration(500))),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into(),
+                ),
+                stage_row_stacked(
+                    app,
+                    3,
+                    i18n::t(lang, "Rarity Glow Halo", "Intensità Bagliore Rarità"),
+                    None,
+                    segmented_bar(
+                        PopupGlowLevel::ALL
+                            .into_iter()
+                            .map(|gl| {
+                                (
+                                    gl.label(lang).to_string(),
+                                    app.config.launch.ach_popup_glow == gl,
+                                    Message::SetAchPopupGlow(gl),
+                                )
+                            })
+                            .collect(),
+                        preset,
+                    ),
+                ),
+                stage_row(
+                    app,
+                    4,
+                    i18n::t(lang, "Play Unlock Chime", "Suono allo Sblocco"),
+                    None,
+                    toggle_switch(
+                        app.config.launch.ach_popup_sound,
+                        Message::ToggleAchPopupSound,
+                    ),
+                ),
+                stage_row(
+                    app,
+                    5,
+                    i18n::t(lang, "Preview Live Overlay", "Anteprima Notifica Reale"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Spawns the actual A1-2 + M3 overlay toast cleanly in your selected corner.",
+                            "Mostra dal vivo la vera notifica A1-2 con animazione M3 nell'angolo scelto.",
+                        )
+                        .to_string(),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "TEST POP-UP", "PROVA NOTIFICA"),
+                        BtnVariant::Primary,
+                        preset,
+                        Some(Message::TestAchPopup),
+                    ),
+                ),
+            ]
+            .spacing(12)
+            .into(),
         ),
-        StudioItem::AchievementPopupsPlanned => stage_box(
+        StudioItem::AchPopupElements => stage_box(
             app,
-            planned_feature_card(
-                i18n::t(
-                    lang,
-                    "In-Game Achievement Pop-Ups",
-                    "Notifiche Obiettivi In-Gioco",
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Show Rarity Pill & %", "Mostra Badge Rarità e %"),
+                    None,
+                    toggle_switch(
+                        app.config.launch.ach_popup_show_rarity,
+                        Message::ToggleAchPopupRarity,
+                    ),
                 ),
-                i18n::t(
-                    lang,
-                    "Show a clean achievement toast overlay inside your game whenever you unlock an achievement.",
-                    "Mostra una notifica elegante sullo schermo mentre giochi appena sblocchi un obiettivo.",
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Show Unlock Description", "Mostra Descrizione Obiettivo"),
+                    None,
+                    toggle_switch(
+                        app.config.launch.ach_popup_show_desc,
+                        Message::ToggleAchPopupDesc,
+                    ),
                 ),
-                lang,
-            ),
+                stage_row(
+                    app,
+                    2,
+                    i18n::t(lang, "Show Bottom Progress Bar", "Mostra Barra Progresso"),
+                    None,
+                    toggle_switch(
+                        app.config.launch.ach_popup_show_bar,
+                        Message::ToggleAchPopupBar,
+                    ),
+                ),
+                stage_row(
+                    app,
+                    3,
+                    i18n::t(lang, "Pinned Achievements Limit", "Massimo Obiettivi Fissati"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "How many achievements can be pinned on each game's card (1 to 5).",
+                            "Quanti obiettivi possono essere fissati per ciascun gioco (da 1 a 5).",
+                        )
+                        .to_string(),
+                    ),
+                    row![
+                        tactile_button(None, "-", BtnVariant::Normal, preset, Some(Message::AdjustMaxPinnedAchievements(-1))),
+                        container(
+                            text(format!("{}", app.config.launch.max_pinned_achievements.clamp(1, 5)))
+                                .size(13.5)
+                                .font(theme::font_bold())
+                                .color(Color::WHITE),
+                        )
+                        .padding([6, 12]),
+                        tactile_button(None, "+", BtnVariant::Normal, preset, Some(Message::AdjustMaxPinnedAchievements(1))),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .into(),
+                ),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::AchTracking => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "SUPPRESS OTHER STORE POP-UPS", "DISATTIVA POP-UP ALTRI STORE"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Mutes Steam (localconfig.vdf backed up) and Xbox Game Bar achievement notifications to avoid overlaps.",
+                            "Disattiva le notifiche obiettivi di Steam (con backup automatico) e Xbox Game Bar per evitare sovrapposizioni.",
+                        )
+                        .to_string(),
+                    ),
+                    toggle_switch(
+                        app.config.launch.ach_suppress_other_popups,
+                        Message::ToggleSuppressOtherPopups,
+                    ),
+                ),
+                stage_row_stacked(
+                    app,
+                    1,
+                    i18n::t(lang, "Live Unlock Poll Rate", "Frequenza Controllo Sblocchi"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Polls Steam locally and RetroAchievements / GOG / Xbox while playing.",
+                            "Aggiorna dal vivo obiettivi Steam, RetroAchievements, GOG e Xbox mentre giochi.",
+                        )
+                        .to_string(),
+                    ),
+                    segmented_bar(
+                        vec![
+                            (
+                                i18n::t(lang, "Off", "Spento").to_string(),
+                                app.config.launch.ach_poll_secs == 0,
+                                Message::SetAchPollSecs(0),
+                            ),
+                            (
+                                i18n::t(lang, "Every 3s", "Ogni 3s").to_string(),
+                                app.config.launch.ach_poll_secs == 3,
+                                Message::SetAchPollSecs(3),
+                            ),
+                            (
+                                i18n::t(lang, "Every 10s", "Ogni 10s").to_string(),
+                                app.config.launch.ach_poll_secs >= 10,
+                                Message::SetAchPollSecs(10),
+                            ),
+                        ],
+                        preset,
+                    ),
+                ),
+                stage_row_stacked(
+                    app,
+                    2,
+                    i18n::t(lang, "Default Details Sort Order", "Ordine Predefinito nei Dettagli"),
+                    None,
+                    segmented_bar(
+                        AchSortMode::ALL
+                            .into_iter()
+                            .map(|sm| {
+                                (
+                                    sm.label(lang).to_string(),
+                                    app.config.ui.default_ach_sort == sm,
+                                    Message::SetDefaultAchSort(sm),
+                                )
+                            })
+                            .collect(),
+                        preset,
+                    ),
+                ),
+                stage_row_stacked(
+                    app,
+                    3,
+                    i18n::t(lang, "Default Details Filter", "Filtro Predefinito nei Dettagli"),
+                    None,
+                    segmented_bar(
+                        AchFilterMode::ALL
+                            .into_iter()
+                            .map(|fm| {
+                                (
+                                    fm.label(lang).to_string(),
+                                    app.config.ui.default_ach_filter == fm,
+                                    Message::SetDefaultAchFilter(fm),
+                                )
+                            })
+                            .collect(),
+                        preset,
+                    ),
+                ),
+            ]
+            .spacing(12)
+            .into(),
+        ),
+        StudioItem::AchAccounts => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Xbox OpenXBL API Key", "Chiave OpenXBL Xbox"),
+                    Some(if app.config.stores.xbox_openxbl_key.trim().is_empty() {
+                        i18n::t(lang, "Optional — unlocks live Xbox achievements", "Opzionale — abilita gli obiettivi Xbox Live").to_string()
+                    } else {
+                        i18n::t(lang, "Configured (hidden)", "Configurata (nascosta)").to_string()
+                    }),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "EDIT KEY", "INSERISCI CHIAVE"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::OpenKeyboard(KeyboardTarget::XboxOpenXblKey)),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    "RetroAchievements Username",
+                    Some(if app.config.emulators.retroachievements_user.trim().is_empty() {
+                        i18n::t(lang, "Not set — required for emulator trophies", "Non impostato — necessario per trofei retro").to_string()
+                    } else {
+                        app.config.emulators.retroachievements_user.clone()
+                    }),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "EDIT USER", "NOME UTENTE"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::OpenKeyboard(KeyboardTarget::RetroAchUser)),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    2,
+                    "RetroAchievements Web API Key",
+                    Some(if app.config.emulators.retroachievements_api_key.trim().is_empty() {
+                        i18n::t(lang, "Optional — loads emulator achievements & rarity", "Opzionale — carica trofei emulatori e rarità").to_string()
+                    } else {
+                        i18n::t(lang, "Configured (hidden)", "Configurata (nascosta)").to_string()
+                    }),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "EDIT KEY", "API KEY"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::OpenKeyboard(KeyboardTarget::RetroAchApiKey)),
+                    ),
+                ),
+            ]
+            .spacing(12)
+            .into(),
         ),
         StudioItem::SteamLaunchBehavior => stage_box(
             app,
@@ -5890,10 +6948,274 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                         Some(Message::OpenDataFolder),
                     ),
                 ),
+                stage_row(
+                    app,
+                    2,
+                    i18n::t(lang, "GitHub Auto-Update", "Aggiornamento GitHub"),
+                    Some(if let Some(pct) = app.update_download_pct {
+                        match lang {
+                            Lang::En => format!("Downloading update… {pct}%"),
+                            Lang::It => format!("Download aggiornamento… {pct}%"),
+                        }
+                    } else if let Some(upd) = &app.available_update {
+                        match lang {
+                            Lang::En => format!("v{} ready to install (current v{})", upd.version, updater::APP_VERSION),
+                            Lang::It => format!("v{} pronto da installare (attuale v{})", upd.version, updater::APP_VERSION),
+                        }
+                    } else {
+                        match lang {
+                            Lang::En => format!("Installed version v{} · Automatic GitHub Releases check", updater::APP_VERSION),
+                            Lang::It => format!("Versione installata v{} · Controllo automatico su GitHub", updater::APP_VERSION),
+                        }
+                    }),
+                    if let Some(pct) = app.update_download_pct {
+                        tactile_button(
+                            Some(icons::update_icon("#ffffff")),
+                            &format!("{pct}%"),
+                            BtnVariant::Primary,
+                            preset,
+                            None,
+                        )
+                    } else if let Some(upd) = &app.available_update {
+                        tactile_button(
+                            Some(icons::update_icon("#ffffff")),
+                            &match lang {
+                                Lang::En => format!("Update to {}", upd.tag),
+                                Lang::It => format!("Aggiorna a {}", upd.tag),
+                            },
+                            BtnVariant::Primary,
+                            preset,
+                            Some(Message::OpenUpdateDialog),
+                        )
+                    } else {
+                        action_tactile_button(
+                            app,
+                            crate::state::SettingsActionId::CheckUpdates,
+                            Some(icons::update_icon("#ffffff")),
+                            i18n::t(lang, "Check for Updates", "Cerca aggiornamenti"),
+                            i18n::t(lang, "Checking…", "Controllo…"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::CheckForUpdates),
+                        )
+                    },
+                ),
+                stage_row(
+                    app,
+                    3,
+                    i18n::t(lang, "Release History & Changelog", "Cronologia Aggiornamenti"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Review what changed in each build using the structured timeline.",
+                            "Consulta le novità introdotte in ogni aggiornamento in formato chiaro.",
+                        )
+                        .to_string(),
+                    ),
+                    tactile_button(
+                        Some(icons::info_icon("#ffffff")),
+                        i18n::t(lang, "PATCH NOTES", "NOTE DI RILASCIO"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::OpenPatchNotes),
+                    ),
+                ),
             ]
             .spacing(12)
             .into(),
         ),
+        StudioItem::FeedbackManager => {
+            let filter_bar = segmented_bar(
+                FeedbackFilter::ALL
+                    .into_iter()
+                    .map(|f| {
+                        (
+                            f.label(lang).to_string(),
+                            app.feedback_filter == f,
+                            Message::SetFeedbackFilter(f),
+                        )
+                    })
+                    .collect(),
+                preset,
+            );
+            let tok_set = !app.config.ui.github_token.trim().is_empty();
+            let filtered_issues: Vec<&updater::GithubIssue> = app
+                .feedback_issues
+                .iter()
+                .filter(|iss| match app.feedback_filter {
+                    FeedbackFilter::All => true,
+                    FeedbackFilter::Open => iss.state.eq_ignore_ascii_case("open"),
+                    FeedbackFilter::Closed => iss.state.eq_ignore_ascii_case("closed"),
+                    FeedbackFilter::Bugs => iss
+                        .labels
+                        .iter()
+                        .any(|l| l.to_ascii_lowercase().contains("bug")),
+                    FeedbackFilter::Ideas => iss
+                        .labels
+                        .iter()
+                        .any(|l| l.to_ascii_lowercase().contains("enhancement") || l.to_ascii_lowercase().contains("idea") || l.to_ascii_lowercase().contains("feature")),
+                })
+                .collect();
+
+            let mut issue_col = column![].spacing(8);
+            if app.feedback_loading {
+                issue_col = issue_col.push(
+                    container(
+                        text(i18n::t(lang, "Loading GitHub issues…", "Caricamento segnalazioni GitHub…"))
+                            .size(13.5)
+                            .color(pal.accent_bright),
+                    )
+                    .padding([16, 12]),
+                );
+            } else if let Some(err) = &app.feedback_error {
+                issue_col = issue_col.push(
+                    container(
+                        text(err)
+                            .size(13)
+                            .color(Color::from_rgb(0.98, 0.56, 0.62)),
+                    )
+                    .padding([12, 12]),
+                );
+            } else if filtered_issues.is_empty() {
+                issue_col = issue_col.push(
+                    container(
+                        text(i18n::t(lang, "No issues match this filter yet.", "Nessuna segnalazione trovata con questo filtro."))
+                            .size(13.5)
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .padding([16, 12]),
+                );
+            } else {
+                for (i, iss) in filtered_issues.iter().take(24).enumerate() {
+                    let is_open = iss.state.eq_ignore_ascii_case("open");
+                    let badge_col = if is_open {
+                        Color::from_rgb(0.204, 0.827, 0.600)
+                    } else {
+                        Color::from_rgb(0.655, 0.545, 0.980)
+                    };
+                    let state_btn = if tok_set {
+                        tactile_button(
+                            None,
+                            if is_open {
+                                i18n::t(lang, "CLOSE", "CHIUDI")
+                            } else {
+                                i18n::t(lang, "REOPEN", "RIAPRI")
+                            },
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::ToggleFeedbackIssueState(iss.number, is_open)),
+                        )
+                    } else {
+                        Space::with_width(0).into()
+                    };
+                    let card_row = stage_row(
+                        app,
+                        4 + i,
+                        format!("#{}  {}", iss.number, iss.title),
+                        Some(format!(
+                            "{} · @{} · {} {}",
+                            if is_open { "OPEN" } else { "CLOSED" },
+                            iss.author,
+                            iss.comments,
+                            i18n::t(lang, "comments", "commenti")
+                        )),
+                        row![
+                            container(
+                                text(if is_open { "OPEN" } else { "CLOSED" })
+                                    .size(10.5)
+                                    .font(theme::font_bold())
+                                    .color(badge_col),
+                            )
+                            .padding([4, 9])
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(Color::from_rgba(
+                                    badge_col.r,
+                                    badge_col.g,
+                                    badge_col.b,
+                                    0.15,
+                                ))),
+                                border: Border {
+                                    radius: 999.0.into(),
+                                    width: 1.0,
+                                    color: Color::from_rgba(badge_col.r, badge_col.g, badge_col.b, 0.5),
+                                },
+                                ..Default::default()
+                            }),
+                            state_btn,
+                            tactile_button(
+                                None,
+                                i18n::t(lang, "OPEN", "APRI"),
+                                BtnVariant::Normal,
+                                preset,
+                                Some(Message::OpenFeedbackUrl(iss.html_url.clone())),
+                            ),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    );
+                    issue_col = issue_col.push(card_row);
+                }
+            }
+
+            let list_scroll = hidden_vscroll(issue_col).height(Length::Fixed(310.0));
+
+            stage_box(
+                app,
+                column![
+                    stage_row_stacked(
+                        app,
+                        0,
+                        i18n::t(lang, "Filter Issues", "Filtra Segnalazioni"),
+                        None,
+                        filter_bar,
+                    ),
+                    stage_row_stacked(
+                        app,
+                        1,
+                        i18n::t(lang, "Sync & Auth", "Sincronizzazione e Token"),
+                        Some(if tok_set {
+                            i18n::t(lang, "GitHub Token active — close/reopen enabled", "Token GitHub attivo — puoi chiudere/riaprire i ticket").to_string()
+                        } else {
+                            i18n::t(lang, "Public read-only · Add optional token to close issues", "Lettura pubblica · Token opzionale per chiudere i ticket").to_string()
+                        }),
+                        row![
+                            tactile_button(
+                                None,
+                                if app.feedback_loading {
+                                    i18n::t(lang, "REFRESHING…", "AGGIORNAMENTO…")
+                                } else {
+                                    i18n::t(lang, "REFRESH", "AGGIORNA")
+                                },
+                                BtnVariant::Primary,
+                                preset,
+                                Some(Message::RefreshFeedbackIssues),
+                            ),
+                            tactile_button(
+                                None,
+                                i18n::t(lang, "GITHUB TOKEN", "TOKEN GITHUB"),
+                                BtnVariant::Normal,
+                                preset,
+                                Some(Message::OpenKeyboard(KeyboardTarget::GithubToken)),
+                            ),
+                            tactile_button(
+                                None,
+                                i18n::t(lang, "NEW FEEDBACK", "NUOVO FEEDBACK"),
+                                BtnVariant::Normal,
+                                preset,
+                                Some(Message::OpenFeedbackDialog),
+                            ),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    ),
+                    list_scroll,
+                ]
+                .spacing(12)
+                .into(),
+            )
+        }
         StudioItem::LibraryBackupPlanned => stage_box(
             app,
             planned_feature_card(
@@ -5906,16 +7228,24 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 lang,
             ),
         ),
-        StudioItem::PerformanceImpactPlanned => stage_box(
+        StudioItem::PerformanceImpact => stage_box(
             app,
-            planned_feature_card(
-                i18n::t(lang, "Performance Impact Labels", "Impatto Prestazioni Opzioni"),
-                i18n::t(
-                    lang,
-                    "Show a Low / Medium / High GPU, CPU, and RAM impact badge next to every setting option across the app.",
-                    "Mostra su ogni opzione un indicatore dell'impatto su GPU, CPU e RAM (Basso / Medio / Alto).",
+            stage_row(
+                app,
+                0,
+                i18n::t(lang, "Show Performance Impact Badges", "Mostra Etichette Impatto Prestazioni"),
+                Some(
+                    i18n::t(
+                        lang,
+                        "Displays LOW / MED / HIGH GPU & RAM cost tags on every Settings option.",
+                        "Mostra il consumo stimato di GPU e RAM accanto a ogni opzione delle Impostazioni.",
+                    )
+                    .to_string(),
                 ),
-                lang,
+                toggle_switch(
+                    app.config.launch.show_perf_impact,
+                    Message::ToggleShowPerfImpact,
+                ),
             ),
         ),
     };
@@ -5934,6 +7264,143 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
         StudioItem::ClockTimeFormat
         | StudioItem::ClockDateAndStyle
         | StudioItem::ClockSizeAndPosition => Some(m1_clock_hero_preview(app)),
+        StudioItem::AchPopupStyle | StudioItem::AchPopupElements => {
+            let lcfg = &app.config.launch;
+            let tier = rarity_tier(Some(1.8));
+            let (rr, rg, rb) = rarity_rgb(tier);
+            let rar_col = Color::from_rgb(rr as f32 / 255.0, rg as f32 / 255.0, rb as f32 / 255.0);
+            let icon_box = container(
+                svg(icons::trophy_icon(match tier {
+                    RarityTier::UltraRare => "#fbbf24",
+                    _ => "#a78bfa",
+                }))
+                .width(22)
+                .height(22),
+            )
+            .width(46)
+            .height(46)
+            .center_x(46)
+            .center_y(46)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.11, 0.08, 0.17))),
+                border: Border {
+                    radius: 10.0.into(),
+                    width: 2.0,
+                    color: rar_col,
+                },
+                ..Default::default()
+            });
+            let rarity_pill = container(
+                text(format!("{} · 1.8%", rarity_label(tier, lang)))
+                    .size(10)
+                    .font(theme::font_bold())
+                    .color(rar_col),
+            )
+            .padding([3, 8])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    rar_col.r, rar_col.g, rar_col.b, 0.16,
+                ))),
+                border: Border {
+                    radius: 999.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(rar_col.r, rar_col.g, rar_col.b, 0.65),
+                },
+                ..Default::default()
+            });
+            let progress_bar = container(
+                container(Space::with_width(142).height(3.5)).style(move |_| container::Style {
+                    background: Some(Background::Color(pal.accent_bright)),
+                    border: Border {
+                        radius: 999.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            )
+            .width(Length::Fill)
+            .height(3.5)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.145, 0.118, 0.22))),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
+            let mut head_row = row![
+                text(i18n::t(lang, "UNLOCKED · STEAM", "SBLOCCATO · STEAM"))
+                    .size(10.5)
+                    .font(theme::font_bold())
+                    .color(rar_col)
+                    .width(Length::Fill),
+            ]
+            .align_y(Alignment::Center);
+            if lcfg.ach_popup_show_rarity {
+                head_row = head_row.push(rarity_pill);
+            }
+            let mut text_col = column![
+                head_row,
+                text("Master of the Realm")
+                    .size(14.5)
+                    .font(theme::font_semibold())
+                    .color(Color::from_rgb(0.957, 0.945, 0.984)),
+            ]
+            .spacing(3)
+            .width(Length::Fill);
+            if lcfg.ach_popup_show_desc {
+                text_col = text_col.push(
+                    text(i18n::t(
+                        lang,
+                        "Defeat the ancient guardian without taking damage",
+                        "Sconfiggi il guardiano antico senza subire danni",
+                    ))
+                    .size(11.5)
+                    .color(Color::from_rgb(0.608, 0.573, 0.702)),
+                );
+            }
+            let mut card_col = column![
+                row![icon_box, text_col]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+            ]
+            .spacing(9);
+            if lcfg.ach_popup_show_bar {
+                card_col = card_col.push(progress_bar);
+            }
+            let glow_alpha = match lcfg.ach_popup_glow {
+                PopupGlowLevel::Off => 0.0,
+                PopupGlowLevel::Standard => 0.32,
+                PopupGlowLevel::Bright => 0.58,
+            };
+            let glow_blur = match lcfg.ach_popup_glow {
+                PopupGlowLevel::Off => 0.0,
+                PopupGlowLevel::Standard => 18.0,
+                PopupGlowLevel::Bright => 28.0,
+            };
+            let preview_card = container(card_col)
+            .width(Length::Fixed(388.0))
+            .padding([13, 14])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.078, 0.059, 0.118))),
+                border: Border {
+                    radius: 14.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgb(0.18, 0.15, 0.267),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(rar_col.r, rar_col.g, rar_col.b, glow_alpha),
+                    offset: Vector::new(0.0, 0.0),
+                    blur_radius: glow_blur,
+                },
+                ..Default::default()
+            });
+            Some(m1_preview_shell(
+                i18n::t(lang, "A1-2 + M3 POP-UP PREVIEW", "ANTEPRIMA NOTIFICA A1-2 + M3"),
+                preview_card.into(),
+            ))
+        }
         StudioItem::WallpaperQuality => {
             let (fw, fh) = match wp.aspect_ratio {
                 WallpaperAspect::Ratio21x9 => (290.0, 124.0),
@@ -6017,8 +7484,14 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
         _ => None,
     };
 
+    let header_badge_row: Element<'_, Message> = if let Some(imp) = perf_impact_badge(item, app.config.launch.show_perf_impact, lang) {
+        row![stage_badge, imp].spacing(10).align_y(Alignment::Center).into()
+    } else {
+        stage_badge.into()
+    };
+
     let mut stage_col = column![
-        stage_badge,
+        header_badge_row,
         text(item_title(item, lang))
             .size(30)
             .font(theme::font_bold())

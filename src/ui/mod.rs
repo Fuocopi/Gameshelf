@@ -3,6 +3,7 @@ pub mod details;
 pub mod intro;
 pub mod keyboard;
 pub mod launch;
+pub mod now_playing;
 pub mod onboarding;
 pub mod prompts;
 pub mod search;
@@ -13,8 +14,10 @@ pub mod topbar;
 use crate::i18n;
 use crate::icons;
 use crate::model::{ActiveModal, BackdropMode, ClockPosition};
+use crate::patch_notes::{self, PatchBadgeKind};
 use crate::state::{DialogAction, DialogKind, GameshelfApp, Message};
 use crate::theme::{self, DefaultThemeBackdrop};
+use crate::updater;
 use iced::widget::{button, canvas, column, container, image, mouse_area, row, stack, svg, text, Space};
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Shadow, Vector};
 use std::time::Duration;
@@ -90,9 +93,15 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         BackdropMode::Pure => default_theme_bg,
     };
 
-    // During Launching, hide main shelf so only the single centered launch cover appears
+    // During Launching or NowPlaying Companion Hub, render focused single-game view
     if matches!(app.active_modal, ActiveModal::Launching) {
         return stack![backdrop_layer, launch::view(app)]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+    if matches!(app.active_modal, ActiveModal::NowPlaying) {
+        return stack![backdrop_layer, now_playing::view(app)]
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
@@ -107,7 +116,10 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
 
     // 3. Active modal overlay (non-keyboard modals sit beneath onboarding if active)
     match &app.active_modal {
-        ActiveModal::None | ActiveModal::Keyboard(_) | ActiveModal::Launching => {}
+        ActiveModal::None
+        | ActiveModal::Keyboard(_)
+        | ActiveModal::Launching
+        | ActiveModal::NowPlaying => {}
         ActiveModal::Details(tab) => {
             layers = layers.push(details::view(app, *tab));
         }
@@ -119,6 +131,12 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         }
         ActiveModal::PcScan => {
             layers = layers.push(onboarding::pc_scan_modal(app));
+        }
+        ActiveModal::PowerMenu => {
+            layers = layers.push(render_power_menu_modal(app));
+        }
+        ActiveModal::PatchNotes => {
+            layers = layers.push(render_patch_notes_modal(app));
         }
     }
 
@@ -132,8 +150,8 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         layers = layers.push(keyboard::view(app, target));
     }
 
-    // 3d. Always-visible subtle bottom-left Feedback corner pill (R3 on controller, F1 on keyboard)
-    if !app.intro_visible {
+    // 3d. Subtle bottom-left Feedback + Version/Update pills ONLY on Home Shelf
+    if !app.intro_visible && matches!(app.active_modal, ActiveModal::None) && !app.onboarding_open {
         let pal = theme::palette(preset);
         let fb_pill = button(
             row![
@@ -176,9 +194,115 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         })
         .on_press(Message::OpenFeedbackDialog);
 
+        let ver_pill: Element<'_, Message> = if let Some(pct) = app.update_download_pct {
+            container(
+                row![
+                    svg(icons::update_icon("#a9dccc")).width(13).height(13),
+                    text(match lang {
+                        crate::model::Lang::En => format!("Updating {pct}%"),
+                        crate::model::Lang::It => format!("Aggiornamento {pct}%"),
+                    })
+                    .size(12)
+                    .font(theme::font_bold())
+                    .color(Color::from_rgb(0.76, 0.98, 0.88)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.09, 0.24, 0.19, 0.88))),
+                border: Border {
+                    radius: 999.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(0.455, 0.890, 0.678, 0.55),
+                },
+                ..Default::default()
+            })
+            .into()
+        } else if let Some(upd) = &app.available_update {
+            button(
+                row![
+                    svg(icons::update_icon("#7ee2a8")).width(13).height(13),
+                    text(match lang {
+                        crate::model::Lang::En => format!("Update {}", upd.tag),
+                        crate::model::Lang::It => format!("Aggiorna {}", upd.tag),
+                    })
+                    .size(12)
+                    .font(theme::font_bold())
+                    .color(Color::from_rgb(0.76, 0.98, 0.88)),
+                    prompts::btn_text(
+                        app.controller_brand,
+                        prompts::PromptBtn::L3,
+                        pal.accent_bright,
+                        11.5,
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(|_, status| {
+                let hov = matches!(status, iced::widget::button::Status::Hovered);
+                button::Style {
+                    background: Some(Background::Color(if hov {
+                        Color::from_rgba(0.12, 0.34, 0.25, 0.96)
+                    } else {
+                        Color::from_rgba(0.09, 0.24, 0.19, 0.86)
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: 1.2,
+                        color: Color::from_rgba(0.455, 0.890, 0.678, 0.65),
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(Message::OpenUpdateDialog)
+            .into()
+        } else {
+            button(
+                row![
+                    text(format!("v{}", updater::APP_VERSION))
+                        .size(11.5)
+                        .font(theme::font_semibold())
+                        .color(Color::from_rgba(0.78, 0.74, 0.86, 0.78)),
+                    prompts::btn_text(
+                        app.controller_brand,
+                        prompts::PromptBtn::L3,
+                        pal.accent_bright,
+                        11.0,
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 11])
+            .style(|_, status| {
+                let hov = matches!(status, iced::widget::button::Status::Hovered);
+                button::Style {
+                    background: Some(Background::Color(if hov {
+                        Color::from_rgba(0.20, 0.16, 0.27, 0.90)
+                    } else {
+                        Color::from_rgba(0.09, 0.07, 0.12, 0.72)
+                    })),
+                    text_color: Color::WHITE,
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: 1.0,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, if hov { 0.35 } else { 0.12 }),
+                    },
+                    ..Default::default()
+                }
+            })
+            .on_press(Message::CheckForUpdates)
+            .into()
+        };
+
         let fb_wrap = column![
             Space::with_height(Length::Fill),
-            container(fb_pill)
+            container(row![fb_pill, ver_pill].spacing(8).align_y(Alignment::Center))
                 .width(Length::Fill)
                 .align_x(Alignment::Start)
                 .padding(iced::Padding {
@@ -354,16 +478,21 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
 
         let cancel_focused = app.dialog_focus_idx == 0;
         let cancel_btn = button(
-            text(&dlg.cancel_label)
-                .size(12.5)
-                .font(theme::font_bold())
-                .color(if cancel_focused {
-                    Color::WHITE
-                } else {
-                    Color::from_rgb(0.84, 0.80, 0.90)
-                }),
+            container(
+                text(&dlg.cancel_label)
+                    .size(12.5)
+                    .font(theme::font_bold())
+                    .color(if cancel_focused {
+                        Color::WHITE
+                    } else {
+                        Color::from_rgb(0.84, 0.80, 0.90)
+                    }),
+            )
+            .height(Length::Fixed(38.0))
+            .center_y(38.0),
         )
-        .padding([8, 16])
+        .height(Length::Fixed(38.0))
+        .padding([0, 18])
         .style(move |_, status| {
             let hov = matches!(status, iced::widget::button::Status::Hovered);
             button::Style {
@@ -456,8 +585,13 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
                     );
                 }
             }
-            let prim_btn = button(prim_row)
-                .padding([8, 17])
+            let prim_btn = button(
+                container(prim_row)
+                    .height(Length::Fixed(38.0))
+                    .center_y(38.0),
+            )
+            .height(Length::Fixed(38.0))
+            .padding([0, 18])
                 .style(move |_, status| {
                     let hov = matches!(status, iced::widget::button::Status::Hovered);
                     if is_danger {
@@ -626,12 +760,170 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         }
     }
 
-    // 6. Sleek 150-200 ms Gameshelf intro overlay (shown on startup, never skipped)
+    // 6. Sleek Gameshelf intro overlay (shown on startup for configured duration)
     if app.intro_visible {
         layers = layers.push(intro::view(app));
     }
 
     layers.width(Length::Fill).height(Length::Fill).into()
+}
+
+fn render_power_menu_modal(app: &GameshelfApp) -> Element<'_, Message> {
+    let lang = app.config.language;
+    let pal = theme::palette(app.config.appearance.accent);
+    let focus = app.power_menu_focus;
+
+    let row_item = |idx: usize,
+                    label: String,
+                    desc: &'static str,
+                    danger: bool,
+                    msg: Message|
+     -> Element<'_, Message> {
+        let is_focused = focus == idx;
+        let bg = if is_focused {
+            if danger {
+                Color::from_rgba(0.863, 0.149, 0.267, 0.24)
+            } else {
+                Color::from_rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.22)
+            }
+        } else {
+            Color::from_rgba(0.11, 0.09, 0.16, 0.72)
+        };
+        let border_col = if is_focused {
+            if danger {
+                Color::from_rgb(0.984, 0.443, 0.522)
+            } else {
+                pal.accent_bright
+            }
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+        };
+        let title_col = if danger && is_focused {
+            Color::from_rgb(1.0, 0.74, 0.78)
+        } else {
+            theme::TEXT_PRIMARY
+        };
+
+        button(
+            column![
+                text(label).size(14.5).font(theme::font_bold()).color(title_col),
+                text(desc)
+                    .size(11.5)
+                    .color(Color::from_rgba(0.76, 0.72, 0.86, 0.82)),
+            ]
+            .spacing(3),
+        )
+        .width(Length::Fill)
+        .padding([12, 16])
+        .style(move |_, status| {
+            let hov = matches!(status, iced::widget::button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if hov {
+                    Color::from_rgba(border_col.r, border_col.g, border_col.b, 0.24)
+                } else {
+                    bg
+                })),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 12.0.into(),
+                    width: if is_focused { 1.6 } else { 1.0 },
+                    color: border_col,
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(msg)
+        .into()
+    };
+
+    let cancel_row = row_item(
+        0,
+        i18n::t(lang, "CANCEL / BACK TO SHELF", "ANNULLA / TORNA ALLA LIBRERIA").to_string(),
+        i18n::t(
+            lang,
+            "Close this menu and return to your games",
+            "Chiude questo menu e torna ai tuoi giochi",
+        ),
+        false,
+        Message::ClosePowerMenu,
+    );
+    let minimize_row = row_item(
+        1,
+        i18n::t(lang, "MINIMIZE TO TASKBAR", "RIDUCI A ICONA").to_string(),
+        i18n::t(
+            lang,
+            "Keep Gameshelf running quietly in the taskbar",
+            "Lascia Gameshelf aperto nella barra delle applicazioni",
+        ),
+        false,
+        Message::MinimizeApp,
+    );
+    let exit_row = row_item(
+        2,
+        i18n::t(lang, "EXIT GAMESHELF", "ESCI DA GAMESHELF").to_string(),
+        i18n::t(
+            lang,
+            "Close Gameshelf completely",
+            "Chiude completamente Gameshelf",
+        ),
+        true,
+        Message::ExitApp,
+    );
+
+    let blade = container(
+        column![
+            row![
+                svg(icons::power_icon("#f4b8c4")).width(18).height(18),
+                text("GAMESHELF")
+                    .size(11.5)
+                    .font(theme::font_bold())
+                    .color(pal.accent_bright),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(i18n::t(lang, "Power & Session", "Chiusura e Sessione"))
+                .size(21)
+                .font(theme::font_bold())
+                .color(theme::TEXT_PRIMARY),
+            column![cancel_row, minimize_row, exit_row].spacing(9),
+            row![
+                prompts::btn_text(app.controller_brand, prompts::PromptBtn::Confirm, pal.accent_bright, 12.0),
+                text(i18n::t(lang, "Select", "Seleziona"))
+                    .size(12)
+                    .color(Color::from_rgba(0.82, 0.78, 0.90, 0.85)),
+                Space::with_width(14),
+                prompts::btn_text(app.controller_brand, prompts::PromptBtn::Back, pal.accent_bright, 12.0),
+                text(i18n::t(lang, "Back to Shelf", "Torna alla Libreria"))
+                    .size(12)
+                    .color(Color::from_rgba(0.82, 0.78, 0.90, 0.85)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12),
+    )
+    .width(Length::Fixed(430.0))
+    .padding([20, 22])
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.078, 0.059, 0.118, 0.97))),
+        border: Border {
+            radius: 18.0.into(),
+            width: 1.2,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+            offset: Vector::new(0.0, 18.0),
+            blur_radius: 42.0,
+        },
+        ..Default::default()
+    });
+
+    modal_backdrop(
+        blade.into(),
+        Color::from_rgba(0.03, 0.02, 0.05, 0.72),
+        Message::ClosePowerMenu,
+    )
 }
 
 pub fn modal_backdrop<'a>(
@@ -653,4 +945,254 @@ pub fn modal_backdrop<'a>(
     )
     .on_press(on_outside)
     .into()
+}
+
+fn render_patch_notes_modal(app: &GameshelfApp) -> Element<'_, Message> {
+    let lang = app.config.language;
+    let pal = theme::palette(app.config.appearance.accent);
+
+    let header = row![
+        column![
+            row![
+                container(
+                    text(i18n::t(lang, "WHAT'S NEW · PATCH NOTES", "NOVITÀ · NOTE DI RILASCIO"))
+                        .size(11)
+                        .font(theme::font_bold())
+                        .color(pal.accent_bright),
+                )
+                .padding([4, 10])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        pal.accent.r,
+                        pal.accent.g,
+                        pal.accent.b,
+                        0.18,
+                    ))),
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: 1.0,
+                        color: pal.accent_bright,
+                    },
+                    ..Default::default()
+                }),
+                container(
+                    text(format!("v{}", updater::APP_VERSION))
+                        .size(11.5)
+                        .font(theme::font_bold())
+                        .color(Color::WHITE),
+                )
+                .padding([4, 10])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))),
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: 1.0,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+                    },
+                    ..Default::default()
+                }),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(i18n::t(
+                lang,
+                "Release Timeline & Updates",
+                "Cronologia Aggiornamenti",
+            ))
+            .size(22)
+            .font(theme::font_bold())
+            .color(Color::WHITE),
+        ]
+        .spacing(6)
+        .width(Length::Fill),
+        button(
+            container(
+                row![
+                    prompts::btn_text(
+                        app.controller_brand,
+                        prompts::PromptBtn::Back,
+                        pal.accent_bright,
+                        12.0,
+                    ),
+                    text(i18n::t(lang, "CLOSE", "CHIUDI"))
+                        .size(12.5)
+                        .font(theme::font_bold())
+                        .color(Color::WHITE),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fixed(38.0))
+            .center_y(38.0),
+        )
+        .height(Length::Fixed(38.0))
+        .padding([0, 18])
+        .style(move |_, status| {
+            let hov = matches!(status, iced::widget::button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if hov {
+                    Color::from_rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.30)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+                })),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 999.0.into(),
+                    width: 1.2,
+                    color: if hov {
+                        Color::WHITE
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+                    },
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(Message::ClosePatchNotes),
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center);
+
+    let mut feed = column![].spacing(18);
+    for (r_idx, rel) in patch_notes::PATCH_RELEASES.iter().enumerate() {
+        let is_latest = r_idx == 0;
+        let headline = match lang {
+            crate::model::Lang::En => rel.headline_en,
+            crate::model::Lang::It => rel.headline_it,
+        };
+        let mut cards = column![].spacing(9);
+        for entry in rel.entries {
+            let (tag_rgb, tag_bg_a) = match entry.kind {
+                PatchBadgeKind::New => ((0.55, 0.72, 1.0), 0.18),
+                PatchBadgeKind::Improved => ((0.31, 0.89, 0.58), 0.16),
+                PatchBadgeKind::Fix => ((0.96, 0.73, 0.26), 0.17),
+                PatchBadgeKind::Wip => ((0.99, 0.84, 0.32), 0.16),
+            };
+            let tag_col = Color::from_rgb(tag_rgb.0, tag_rgb.1, tag_rgb.2);
+            let title = match lang {
+                crate::model::Lang::En => entry.title_en,
+                crate::model::Lang::It => entry.title_it,
+            };
+            let detail = match lang {
+                crate::model::Lang::En => entry.detail_en,
+                crate::model::Lang::It => entry.detail_it,
+            };
+            let card = container(
+                column![
+                    row![
+                        container(
+                            text(entry.kind.label(lang))
+                                .size(10)
+                                .font(theme::font_bold())
+                                .color(tag_col),
+                        )
+                        .padding([3, 8])
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(Color::from_rgba(
+                                tag_rgb.0, tag_rgb.1, tag_rgb.2, tag_bg_a,
+                            ))),
+                            border: Border {
+                                radius: 6.0.into(),
+                                width: 1.0,
+                                color: Color::from_rgba(tag_rgb.0, tag_rgb.1, tag_rgb.2, 0.50),
+                            },
+                            ..Default::default()
+                        }),
+                        text(title)
+                            .size(14)
+                            .font(theme::font_bold())
+                            .color(Color::WHITE),
+                    ]
+                    .spacing(9)
+                    .align_y(Alignment::Center),
+                    text(detail)
+                        .size(12.5)
+                        .line_height(1.42)
+                        .color(Color::from_rgb(0.80, 0.77, 0.89)),
+                ]
+                .spacing(5),
+            )
+            .width(Length::Fill)
+            .padding([11, 14])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if is_latest {
+                    Color::from_rgba(0.145, 0.118, 0.215, 0.88)
+                } else {
+                    Color::from_rgba(0.110, 0.092, 0.165, 0.72)
+                })),
+                border: Border {
+                    radius: 11.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, if is_latest { 0.12 } else { 0.07 }),
+                },
+                ..Default::default()
+            });
+            cards = cards.push(card);
+        }
+
+        let release_block = column![
+            row![
+                container(
+                    text(format!("v{}", rel.version))
+                        .size(12.5)
+                        .font(theme::font_bold())
+                        .color(if is_latest { Color::WHITE } else { pal.accent_bright }),
+                )
+                .padding([4, 11])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if is_latest {
+                        Color::from_rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.34)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                    })),
+                    border: Border {
+                        radius: 999.0.into(),
+                        width: 1.0,
+                        color: if is_latest {
+                            pal.accent_bright
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                        },
+                    },
+                    ..Default::default()
+                }),
+                text(rel.date)
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+                text("—")
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+                text(headline)
+                    .size(14.5)
+                    .font(theme::font_semibold())
+                    .color(Color::from_rgb(0.92, 0.89, 0.98)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            cards,
+        ]
+        .spacing(10);
+        feed = feed.push(release_block);
+    }
+
+    let modal_h = (app.window_size.height * 0.78).clamp(380.0, 620.0);
+    let modal_w = (app.window_size.width * 0.88).clamp(480.0, 780.0);
+
+    let panel = container(
+        column![
+            header,
+            studio::hidden_vscroll(feed).height(Length::Fill),
+        ]
+        .spacing(14),
+    )
+    .width(Length::Fixed(modal_w))
+    .height(Length::Fixed(modal_h))
+    .padding([22, 24])
+    .style(move |_| theme::modal_shell_style(app.config.appearance.accent));
+
+    modal_backdrop(
+        panel.into(),
+        Color::from_rgba(0.03, 0.02, 0.05, 0.78),
+        Message::ClosePatchNotes,
+    )
 }

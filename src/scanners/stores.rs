@@ -720,3 +720,230 @@ pub async fn connect_epic_legendary() -> Result<usize, String> {
     .map_err(|e| e.to_string())?;
     Ok(count)
 }
+
+#[derive(Debug, Deserialize)]
+struct SimpleOwnedEntry {
+    id: String,
+    title: String,
+    cover: Option<String>,
+}
+
+fn push_uninstalled_owned(
+    out: &mut Vec<Game>,
+    seen_titles: &mut HashSet<String>,
+    prefix: &str,
+    id: String,
+    title: String,
+    source: GameSource,
+    cover_url: Option<String>,
+) {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || id.trim().is_empty() {
+        return;
+    }
+    let key = trimmed.to_ascii_lowercase();
+    if !seen_titles.insert(key) {
+        return;
+    }
+    out.push(Game {
+        id: format!("{prefix}-{id}"),
+        appid: Some(id),
+        title: trimmed.to_string(),
+        source,
+        shelf_id: "new".to_string(),
+        installed: false,
+        exe_path: None,
+        launch_args: None,
+        install_dir: None,
+        size_bytes: 0,
+        steam_minutes: 0,
+        last_played: 0,
+        cover_path: None,
+        cover_url,
+        hero_path: None,
+        hero_url: None,
+        info: GameInfo::default(),
+    });
+}
+
+fn scan_json_owned_snapshot(path: &PathBuf) -> Vec<SimpleOwnedEntry> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<SimpleOwnedEntry>>(&raw) {
+        return list;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(arr) = val.get("rows").or_else(|| val.get("games")).and_then(|v| v.as_array()) {
+            let mut out = Vec::new();
+            for item in arr {
+                let id = item
+                    .get("id")
+                    .or_else(|| item.get("productId"))
+                    .or_else(|| item.get("titleId"))
+                    .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_u64().map(|n| n.to_string())))
+                    .unwrap_or_default();
+                let title = item
+                    .get("title")
+                    .or_else(|| item.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let cover = item
+                    .get("cover")
+                    .or_else(|| item.get("displayImage"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                if !id.is_empty() && !title.is_empty() {
+                    out.push(SimpleOwnedEntry { id, title, cover });
+                }
+            }
+            return out;
+        }
+    }
+    Vec::new()
+}
+
+/// Scans GOG Galaxy local webcache/manifest JSON caches and custom snapshot for owned uninstalled games.
+pub fn scan_owned_uninstalled_gog(
+    stores: &StoresConfig,
+    installed_titles: &HashSet<String>,
+) -> Vec<Game> {
+    if !stores.gog {
+        return Vec::new();
+    }
+    let mut seen = installed_titles.clone();
+    let mut out = Vec::new();
+
+    for e in scan_json_owned_snapshot(&storage::data_dir().join("gog-owned.json")) {
+        push_uninstalled_owned(&mut out, &mut seen, "gog", e.id, e.title, GameSource::Gog, e.cover);
+    }
+
+    let mut dirs = Vec::new();
+    if let Ok(pd) = std::env::var("ProgramData") {
+        dirs.push(PathBuf::from(&pd).join("GOG.com").join("Galaxy").join("webcache"));
+        dirs.push(PathBuf::from(pd).join("GOG.com").join("Galaxy").join("storage"));
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(la).join("GOG.com").join("Galaxy").join("Configuration"));
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(80) {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                for item in scan_json_owned_snapshot(&p) {
+                    push_uninstalled_owned(&mut out, &mut seen, "gog", item.id, item.title, GameSource::Gog, item.cover);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Scans local Xbox / GamingApp LocalState caches for owned uninstalled Xbox PC titles.
+pub fn scan_owned_uninstalled_xbox(
+    stores: &StoresConfig,
+    installed_titles: &HashSet<String>,
+) -> Vec<Game> {
+    if !stores.xbox {
+        return Vec::new();
+    }
+    let mut seen = installed_titles.clone();
+    let mut out = Vec::new();
+    for e in scan_json_owned_snapshot(&storage::data_dir().join("xbox-owned.json")) {
+        push_uninstalled_owned(&mut out, &mut seen, "xbox", e.id, e.title, GameSource::Xbox, e.cover);
+    }
+
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        let state_dir = PathBuf::from(la)
+            .join("Packages")
+            .join("Microsoft.GamingApp_8wekyb3d8bbwe")
+            .join("LocalState");
+        if let Ok(entries) = fs::read_dir(state_dir) {
+            for entry in entries.flatten().take(40) {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    for item in scan_json_owned_snapshot(&p) {
+                        push_uninstalled_owned(&mut out, &mut seen, "xbox", item.id, item.title, GameSource::Xbox, item.cover);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Scans Ubisoft Connect local cache/configurations for owned uninstalled titles.
+pub fn scan_owned_uninstalled_ubisoft(
+    stores: &StoresConfig,
+    installed_titles: &HashSet<String>,
+) -> Vec<Game> {
+    if !stores.ubisoft {
+        return Vec::new();
+    }
+    let mut seen = installed_titles.clone();
+    let mut out = Vec::new();
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        let cfg_dir = PathBuf::from(la)
+            .join("Ubisoft Game Launcher")
+            .join("cache")
+            .join("configuration");
+        if let Ok(entries) = fs::read_dir(cfg_dir) {
+            for entry in entries.flatten().take(120) {
+                let p = entry.path();
+                let Ok(raw) = fs::read(&p) else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&raw);
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix("name:") {
+                        let clean = rest.trim().trim_matches('"').trim_matches('\'');
+                        if clean.len() >= 3 && clean.is_ascii() && !clean.contains('{') {
+                            let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or(clean).to_string();
+                            push_uninstalled_owned(&mut out, &mut seen, "uplay", id, clean.to_string(), GameSource::Ubisoft, None);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Scans EA Desktop local cache manifests for owned uninstalled titles.
+pub fn scan_owned_uninstalled_ea(
+    stores: &StoresConfig,
+    installed_titles: &HashSet<String>,
+) -> Vec<Game> {
+    if !stores.ea {
+        return Vec::new();
+    }
+    let mut seen = installed_titles.clone();
+    let mut out = Vec::new();
+    let mut dirs = Vec::new();
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(la).join("Electronic Arts").join("EA Desktop").join("cache"));
+    }
+    if let Ok(pd) = std::env::var("ProgramData") {
+        dirs.push(PathBuf::from(pd).join("EA Desktop"));
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten().take(60) {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                for item in scan_json_owned_snapshot(&p) {
+                    push_uninstalled_owned(&mut out, &mut seen, "ea", item.id, item.title, GameSource::Ea, item.cover);
+                }
+            }
+        }
+    }
+    out
+}

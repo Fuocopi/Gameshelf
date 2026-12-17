@@ -7,7 +7,7 @@ use crate::model::{
 use crate::state::{GameshelfApp, Message};
 use crate::theme;
 use crate::ui::prompts::{self, PromptBtn};
-use iced::widget::{button, column, container, row, svg, text, Space};
+use iced::widget::{button, column, container, row, stack, svg, text, Space};
 use iced::{Alignment, Background, Border, Color, Element, Length};
 
 pub fn format_clock_display<Tz: chrono::TimeZone>(
@@ -464,34 +464,124 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         } else {
             Space::with_width(0).into()
         };
-    let right_badge: Element<'_, Message> =
-        if app.config.appearance.show_clock && app.config.appearance.clock_position == ClockPosition::TopRight {
-            clock_el()
-        } else {
-            Space::with_width(0).into()
-        };
+
+    // Unified T2 top-right glass capsule ([ Clock | ⏻ BackKey ] or [ ⏻ BackKey ], height 40px)
+    let power_trigger = button(
+        container(
+            row![
+                svg(icons::power_icon("#f4b8c4")).width(15).height(15),
+                prompts::btn_text(
+                    app.controller_brand,
+                    PromptBtn::Back,
+                    Color::from_rgb(0.976, 0.565, 0.635),
+                    11.5,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(38.0))
+        .center_y(38.0),
+    )
+    .padding([0, 12])
+    .height(Length::Fixed(38.0))
+    .style(|_, status| {
+        let hov = matches!(status, iced::widget::button::Status::Hovered);
+        button::Style {
+            background: Some(Background::Color(if hov {
+                Color::from_rgba(0.863, 0.149, 0.267, 0.34)
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    })
+    .on_press(Message::OpenPowerMenu);
+
+    let show_top_right_clock =
+        app.config.appearance.show_clock && app.config.appearance.clock_position == ClockPosition::TopRight;
+
+    let right_capsule_inner: Element<'_, Message> = if show_top_right_clock {
+        let now_local = chrono::Local::now();
+        let clk_str = format_clock_display(&app.config.appearance, lang, &now_local);
+        let single_line = clk_str.replace('\n', " · ");
+        let divider = container(Space::with_width(1.0).height(18.0)).style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14))),
+            ..Default::default()
+        });
+        row![
+            container(
+                text(single_line)
+                    .size(13.5)
+                    .font(theme::font_semibold())
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .height(Length::Fixed(38.0))
+            .center_y(38.0)
+            .padding([0, 12]),
+            divider,
+            power_trigger,
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        power_trigger.into()
+    };
+
+    let right_badge: Element<'_, Message> = container(right_capsule_inner)
+        .height(Length::Fixed(40.0))
+        .center_y(40.0)
+        .padding([0, 3])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.086, 0.071, 0.129, 0.86))),
+            border: Border {
+                radius: 999.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            },
+            ..Default::default()
+        })
+        .into();
 
     let center_cluster = row![search_pill, lib_pill, settings_pill]
         .spacing(12)
         .align_y(Alignment::Center);
 
-    let bar = row![
-        left_badge,
-        Space::with_width(Length::Fill),
-        center_cluster,
-        Space::with_width(Length::Fill),
-        right_badge,
+    let bar = stack![
+        container(center_cluster)
+            .width(Length::Fill)
+            .height(Length::Fixed(48.0))
+            .center_x(Length::Fill)
+            .center_y(48.0),
+        container(
+            row![
+                left_badge,
+                Space::with_width(Length::Fill),
+                right_badge,
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(48.0))
+        .center_y(48.0),
     ]
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
+    .width(Length::Fill)
+    .height(Length::Fixed(48.0));
 
     container(bar)
         .width(Length::Fill)
         .padding(iced::Padding {
             top: (app.window_size.height * 0.0264).clamp(16.0, 38.0),
-            right: 28.0,
+            right: 26.0,
             bottom: 8.0,
-            left: 28.0,
+            left: 26.0,
         })
         .into()
 }

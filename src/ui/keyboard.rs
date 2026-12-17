@@ -30,6 +30,10 @@ pub fn view<'a>(app: &'a GameshelfApp, target: &'a KeyboardTarget) -> Element<'a
         KeyboardTarget::CustomGameArgs => i18n::t(lang, "Launch arguments", "Argomenti di avvio"),
         KeyboardTarget::NewCategory => i18n::t(lang, "New category", "Nuova categoria"),
         KeyboardTarget::RenameCategory(_) => i18n::t(lang, "Rename category", "Rinomina categoria"),
+        KeyboardTarget::GithubToken => i18n::t(lang, "GitHub Personal Access Token", "Token GitHub personale"),
+        KeyboardTarget::RetroAchUser => i18n::t(lang, "RetroAchievements Username", "Nome utente RetroAchievements"),
+        KeyboardTarget::RetroAchApiKey => i18n::t(lang, "RetroAchievements Web API Key", "Chiave API RetroAchievements"),
+        KeyboardTarget::XboxOpenXblKey => i18n::t(lang, "Xbox OpenXBL API Key", "Chiave API Xbox OpenXBL"),
     };
 
     let display_val = if app.kb_buffer.is_empty() {

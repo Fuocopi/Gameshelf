@@ -3081,20 +3081,68 @@ fn view_manage_m2<'a>(
                     ..Default::default()
                 });
 
-                container(
-                    row![
-                        rename_tile,
-                        folder_tile,
-                        Space::with_width(Length::Fill),
-                        hide_tile,
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_y(Length::Fill)
-                .into()
+                let mut root_row = row![
+                    rename_tile,
+                    folder_tile,
+                    Space::with_width(Length::Fill),
+                    hide_tile,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center);
+
+                if !game.installed {
+                    let remove_focused = app.manage_focus_idx == 3;
+                    let rm_game_id = game.id.clone();
+                    let rm_btn = button(
+                        text(i18n::t(lang, "REMOVE FROM LIBRARY", "RIMUOVI DALLA LIBRERIA"))
+                            .size(12.0)
+                            .font(theme::font_bold())
+                            .color(Color::from_rgb(0.996, 0.72, 0.76)),
+                    )
+                    .padding([9, 15])
+                    .style(move |_, status| {
+                        let hov = matches!(status, iced::widget::button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if remove_focused || hov {
+                                Color::from_rgba(0.863, 0.149, 0.267, 0.24)
+                            } else {
+                                Color::from_rgba(0.863, 0.149, 0.267, 0.11)
+                            })),
+                            text_color: Color::from_rgb(0.996, 0.72, 0.76),
+                            border: Border {
+                                radius: 999.0.into(),
+                                width: 1.0,
+                                color: Color::from_rgba(
+                                    0.984,
+                                    0.443,
+                                    0.522,
+                                    if remove_focused || hov { 0.75 } else { 0.38 },
+                                ),
+                            },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(Message::RemoveKnownGame(rm_game_id));
+                    let rm_tile = container(rm_btn).padding(3).style(move |_| container::Style {
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 2.0,
+                            color: if remove_focused {
+                                Color::WHITE
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        },
+                        ..Default::default()
+                    });
+                    root_row = root_row.push(rm_tile);
+                }
+
+                container(root_row)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into()
             }
         };
 

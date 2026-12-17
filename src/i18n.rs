@@ -12,11 +12,16 @@ pub struct Prompts {
     pub menu: &'static str,
     pub x_btn: &'static str,
     pub y_btn: &'static str,
+    pub l3: &'static str,
     pub r3: &'static str,
     pub l3_r3: &'static str,
 }
 
 pub fn prompts(brand: ControllerBrand) -> Prompts {
+    prompts_for(brand, false)
+}
+
+pub fn prompts_for(brand: ControllerBrand, nintendo_swap_ab: bool) -> Prompts {
     match brand {
         ControllerBrand::PlayStation => Prompts {
             confirm: "✕",
@@ -27,20 +32,35 @@ pub fn prompts(brand: ControllerBrand) -> Prompts {
             menu: "Options",
             x_btn: "□",
             y_btn: "△",
+            l3: "L3",
             r3: "R3",
             l3_r3: "L3+R3",
         },
         ControllerBrand::Nintendo => Prompts {
-            confirm: "B",
-            back: "A",
+            confirm: if nintendo_swap_ab { "A" } else { "B" },
+            back: if nintendo_swap_ab { "B" } else { "A" },
             prev_tab: "L",
             next_tab: "R",
             view: "−",
             menu: "+",
             x_btn: "Y",
             y_btn: "X",
+            l3: "LS",
             r3: "RS",
             l3_r3: "LS+RS",
+        },
+        ControllerBrand::KeyboardMouse => Prompts {
+            confirm: "Enter",
+            back: "Esc",
+            prev_tab: "Q",
+            next_tab: "E",
+            view: "Ctrl+F",
+            menu: "Tab",
+            x_btn: "X",
+            y_btn: "Space",
+            l3: "F2",
+            r3: "F1",
+            l3_r3: "L3+R3",
         },
         ControllerBrand::Xbox | ControllerBrand::Generic => Prompts {
             confirm: "A",
@@ -51,6 +71,7 @@ pub fn prompts(brand: ControllerBrand) -> Prompts {
             menu: "Menu",
             x_btn: "X",
             y_btn: "Y",
+            l3: "L3",
             r3: "R3",
             l3_r3: "L3+R3",
         },

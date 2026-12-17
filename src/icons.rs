@@ -324,3 +324,24 @@ pub fn layers_icon(hex: &str) -> svg::Handle {
     );
     svg::Handle::from_memory(xml.into_bytes())
 }
+
+pub fn power_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn update_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><path d="M5 17v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn pin_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6z"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}

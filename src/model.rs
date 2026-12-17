@@ -149,6 +149,33 @@ pub enum ControllerBrand {
     PlayStation,
     Nintendo,
     Generic,
+    KeyboardMouse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PromptStyleOverride {
+    #[default]
+    Auto,
+    Xbox,
+    PlayStation,
+    Nintendo,
+    KeyboardMouse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum InGameMode {
+    #[default]
+    NowPlayingHub,
+    DeepSleep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NowPlayingTab {
+    #[default]
+    Achievements,
+    Info,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -339,6 +366,8 @@ pub struct StoresConfig {
     pub ubisoft: bool,
     pub ea: bool,
     pub xbox: bool,
+    #[serde(default)]
+    pub xbox_openxbl_key: String,
 }
 
 impl Default for StoresConfig {
@@ -349,6 +378,7 @@ impl Default for StoresConfig {
             ubisoft: true,
             ea: false,
             xbox: false,
+            xbox_openxbl_key: String::new(),
         }
     }
 }
@@ -411,6 +441,10 @@ pub struct EmulatorSettings {
     pub extra_dirs: Vec<String>,
     #[serde(default)]
     pub custom_emulators: Vec<CustomEmulatorConfig>,
+    #[serde(default)]
+    pub retroachievements_user: String,
+    #[serde(default)]
+    pub retroachievements_api_key: String,
 }
 
 impl Default for EmulatorSettings {
@@ -419,6 +453,8 @@ impl Default for EmulatorSettings {
             auto_detect: true,
             extra_dirs: Vec::new(),
             custom_emulators: Vec::new(),
+            retroachievements_user: String::new(),
+            retroachievements_api_key: String::new(),
         }
     }
 }
@@ -553,6 +589,280 @@ fn default_ach_poll_secs() -> u64 {
     3
 }
 
+fn default_ach_popup_duration_ms() -> u64 {
+    4200
+}
+
+fn default_max_pinned() -> usize {
+    3
+}
+
+fn default_intro_ms() -> u64 {
+    1100
+}
+
+fn default_startup_shelf() -> String {
+    "last".to_string()
+}
+
+fn default_stick_deadzone_pct() -> u8 {
+    35
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SoundPack {
+    #[default]
+    Aero,
+    Console,
+    Minimal,
+    Retro,
+}
+
+impl SoundPack {
+    pub const ALL: [Self; 4] = [Self::Aero, Self::Console, Self::Minimal, Self::Retro];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Aero, _) => "Aero",
+            (Self::Console, Lang::It) => "Console",
+            (Self::Console, Lang::En) => "Console",
+            (Self::Minimal, Lang::It) => "Minimale",
+            (Self::Minimal, Lang::En) => "Minimal",
+            (Self::Retro, _) => "Retro",
+        }
+    }
+
+    pub fn desc(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Aero, Lang::It) => "Tono vetro morbido e brillante",
+            (Self::Aero, Lang::En) => "Soft bright glass tones",
+            (Self::Console, Lang::It) => "Click deciso da console moderna",
+            (Self::Console, Lang::En) => "Crisp modern console clicks",
+            (Self::Minimal, Lang::It) => "Impulsi brevi e discreti",
+            (Self::Minimal, Lang::En) => "Subtle ultra-short pulses",
+            (Self::Retro, Lang::It) => "Onde chiptune 8-bit",
+            (Self::Retro, Lang::En) => "8-bit chiptune chimes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ScanSchedule {
+    #[default]
+    Manual,
+    Every30m,
+    Every1h,
+    Every6h,
+}
+
+impl ScanSchedule {
+    pub const ALL: [Self; 4] = [Self::Manual, Self::Every30m, Self::Every1h, Self::Every6h];
+
+    pub fn interval_secs(self) -> Option<u64> {
+        match self {
+            Self::Manual => None,
+            Self::Every30m => Some(1800),
+            Self::Every1h => Some(3600),
+            Self::Every6h => Some(21600),
+        }
+    }
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Manual, Lang::It) => "Solo manuale",
+            (Self::Manual, Lang::En) => "Manual only",
+            (Self::Every30m, Lang::It) => "Ogni 30 min",
+            (Self::Every30m, Lang::En) => "Every 30m",
+            (Self::Every1h, Lang::It) => "Ogni ora",
+            (Self::Every1h, Lang::En) => "Every 1h",
+            (Self::Every6h, Lang::It) => "Ogni 6 ore",
+            (Self::Every6h, Lang::En) => "Every 6h",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PopupGlowLevel {
+    Off,
+    #[default]
+    Standard,
+    Bright,
+}
+
+impl PopupGlowLevel {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Standard, Self::Bright];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Off, Lang::It) => "Spento",
+            (Self::Off, Lang::En) => "Off",
+            (Self::Standard, Lang::It) => "Normale",
+            (Self::Standard, Lang::En) => "Standard",
+            (Self::Bright, Lang::It) => "Intenso",
+            (Self::Bright, Lang::En) => "Bright",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AchSortMode {
+    #[default]
+    Default,
+    UnlockedFirst,
+    LockedFirst,
+    RarestFirst,
+}
+
+impl AchSortMode {
+    pub const ALL: [Self; 4] = [
+        Self::Default,
+        Self::UnlockedFirst,
+        Self::LockedFirst,
+        Self::RarestFirst,
+    ];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Default, Lang::It) => "Predefinito",
+            (Self::Default, Lang::En) => "Default",
+            (Self::UnlockedFirst, Lang::It) => "Prima sbloccati",
+            (Self::UnlockedFirst, Lang::En) => "Unlocked first",
+            (Self::LockedFirst, Lang::It) => "Prima bloccati",
+            (Self::LockedFirst, Lang::En) => "Locked first",
+            (Self::RarestFirst, Lang::It) => "Prima i rari",
+            (Self::RarestFirst, Lang::En) => "Rarest first",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AchFilterMode {
+    #[default]
+    All,
+    Unlocked,
+    Locked,
+}
+
+impl AchFilterMode {
+    pub const ALL: [Self; 3] = [Self::All, Self::Unlocked, Self::Locked];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::All, Lang::It) => "Tutti",
+            (Self::All, Lang::En) => "All",
+            (Self::Unlocked, Lang::It) => "Sbloccati",
+            (Self::Unlocked, Lang::En) => "Unlocked",
+            (Self::Locked, Lang::It) => "Bloccati",
+            (Self::Locked, Lang::En) => "Locked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PopupCorner {
+    #[default]
+    BottomRight,
+    TopRight,
+    TopLeft,
+    BottomLeft,
+}
+
+impl PopupCorner {
+    pub const ALL: [Self; 4] = [
+        Self::BottomRight,
+        Self::TopRight,
+        Self::TopLeft,
+        Self::BottomLeft,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::BottomRight => Self::TopRight,
+            Self::TopRight => Self::TopLeft,
+            Self::TopLeft => Self::BottomLeft,
+            Self::BottomLeft => Self::BottomRight,
+        }
+    }
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::BottomRight, Lang::It) => "In basso a destra",
+            (Self::BottomRight, Lang::En) => "Bottom Right",
+            (Self::TopRight, Lang::It) => "In alto a destra",
+            (Self::TopRight, Lang::En) => "Top Right",
+            (Self::TopLeft, Lang::It) => "In alto a sinistra",
+            (Self::TopLeft, Lang::En) => "Top Left",
+            (Self::BottomLeft, Lang::It) => "In basso a sinistra",
+            (Self::BottomLeft, Lang::En) => "Bottom Left",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ControllerRemapPreset {
+    #[default]
+    Standard,
+    SwapXY,
+    SwapLbRb,
+}
+
+impl ControllerRemapPreset {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::SwapXY, Self::SwapLbRb];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Standard, Lang::It) => "Standard",
+            (Self::Standard, Lang::En) => "Standard",
+            (Self::SwapXY, Lang::It) => "Scambia X / Y",
+            (Self::SwapXY, Lang::En) => "Swap X / Y",
+            (Self::SwapLbRb, Lang::It) => "Scambia LB / RB",
+            (Self::SwapLbRb, Lang::En) => "Swap LB / RB",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeedbackFilter {
+    #[default]
+    All,
+    Open,
+    Closed,
+    Bugs,
+    Ideas,
+}
+
+impl FeedbackFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Open,
+        Self::Closed,
+        Self::Bugs,
+        Self::Ideas,
+    ];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::All, Lang::It) => "TUTTE",
+            (Self::All, Lang::En) => "ALL",
+            (Self::Open, Lang::It) => "APERTE",
+            (Self::Open, Lang::En) => "OPEN",
+            (Self::Closed, Lang::It) => "CHIUSE",
+            (Self::Closed, Lang::En) => "CLOSED",
+            (Self::Bugs, Lang::It) => "BUG",
+            (Self::Bugs, Lang::En) => "BUGS",
+            (Self::Ideas, Lang::It) => "IDEE",
+            (Self::Ideas, Lang::En) => "IDEAS",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LaunchConfig {
@@ -561,7 +871,14 @@ pub struct LaunchConfig {
     pub steam_launch_mode: SteamLaunchMode,
     pub steam_prewarm: bool,
     pub true_sleep_mode: bool,
+    #[serde(default)]
+    pub in_game_mode: InGameMode,
+    #[serde(default)]
+    pub prompt_override: PromptStyleOverride,
+    #[serde(default)]
+    pub nintendo_swap_ab: bool,
     pub quit_combo_l3_r3: bool,
+    #[serde(default = "default_intro_ms")]
     pub intro_ms: u64,
     #[serde(default = "default_true_bool")]
     pub ambient_backdrop_waves: bool,
@@ -569,6 +886,34 @@ pub struct LaunchConfig {
     pub cover_preload_depth: CoverPreloadDepth,
     #[serde(default = "default_ach_poll_secs")]
     pub ach_poll_secs: u64,
+    #[serde(default = "default_true_bool")]
+    pub ach_popups_enabled: bool,
+    #[serde(default)]
+    pub ach_popup_corner: PopupCorner,
+    #[serde(default)]
+    pub ach_suppress_other_popups: bool,
+    #[serde(default = "default_ach_popup_duration_ms")]
+    pub ach_popup_duration_ms: u64,
+    #[serde(default)]
+    pub ach_popup_glow: PopupGlowLevel,
+    #[serde(default = "default_true_bool")]
+    pub ach_popup_sound: bool,
+    #[serde(default = "default_true_bool")]
+    pub ach_popup_show_rarity: bool,
+    #[serde(default)]
+    pub ach_popup_show_desc: bool,
+    #[serde(default = "default_true_bool")]
+    pub ach_popup_show_bar: bool,
+    #[serde(default = "default_max_pinned")]
+    pub max_pinned_achievements: usize,
+    #[serde(default)]
+    pub show_perf_impact: bool,
+    #[serde(default = "default_stick_deadzone_pct")]
+    pub stick_deadzone_pct: u8,
+    #[serde(default = "default_true_bool")]
+    pub rumble_enabled: bool,
+    #[serde(default)]
+    pub controller_remap: ControllerRemapPreset,
 }
 
 impl Default for LaunchConfig {
@@ -578,11 +923,28 @@ impl Default for LaunchConfig {
             steam_launch_mode: SteamLaunchMode::FastestQuiet,
             steam_prewarm: false,
             true_sleep_mode: true,
+            in_game_mode: InGameMode::NowPlayingHub,
+            prompt_override: PromptStyleOverride::Auto,
+            nintendo_swap_ab: false,
             quit_combo_l3_r3: true,
-            intro_ms: 180,
+            intro_ms: 1100,
             ambient_backdrop_waves: true,
             cover_preload_depth: CoverPreloadDepth::Balanced,
             ach_poll_secs: 3,
+            ach_popups_enabled: true,
+            ach_popup_corner: PopupCorner::BottomRight,
+            ach_suppress_other_popups: false,
+            ach_popup_duration_ms: 4200,
+            ach_popup_glow: PopupGlowLevel::Standard,
+            ach_popup_sound: true,
+            ach_popup_show_rarity: true,
+            ach_popup_show_desc: false,
+            ach_popup_show_bar: true,
+            max_pinned_achievements: 3,
+            show_perf_impact: false,
+            stick_deadzone_pct: 35,
+            rumble_enabled: true,
+            controller_remap: ControllerRemapPreset::Standard,
         }
     }
 }
@@ -593,6 +955,8 @@ pub struct AudioConfig {
     pub sound_enabled: bool,
     pub volume: f32,
     pub rumble: bool,
+    #[serde(default)]
+    pub sound_pack: SoundPack,
 }
 
 impl Default for AudioConfig {
@@ -601,6 +965,7 @@ impl Default for AudioConfig {
             sound_enabled: true,
             volume: 0.7,
             rumble: true,
+            sound_pack: SoundPack::Aero,
         }
     }
 }
@@ -656,7 +1021,68 @@ pub struct UiConfig {
     #[serde(default)]
     pub muted_wp_help_games: Vec<String>,
     #[serde(default)]
+    pub pinned_achievements: HashMap<String, Vec<String>>,
+    #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub github_token: String,
+    #[serde(default)]
+    pub default_ach_sort: AchSortMode,
+    #[serde(default)]
+    pub default_ach_filter: AchFilterMode,
+    #[serde(default = "default_startup_shelf")]
+    pub startup_shelf: String,
+    #[serde(default)]
+    pub auto_scan_schedule: ScanSchedule,
+    #[serde(default)]
+    pub last_seen_version: String,
+    #[serde(default)]
+    pub pending_launcher_installs: Vec<PendingLauncherInstall>,
+    #[serde(default)]
+    pub removed_known_games: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownOwnedGame {
+    pub id: String,
+    #[serde(default)]
+    pub appid: Option<String>,
+    pub title: String,
+    pub source: GameSource,
+    #[serde(default)]
+    pub install_dir: Option<String>,
+    #[serde(default)]
+    pub exe_path: Option<String>,
+    #[serde(default)]
+    pub launch_args: Option<String>,
+    #[serde(default)]
+    pub console_id: Option<String>,
+    #[serde(default)]
+    pub emulator_id: Option<String>,
+    #[serde(default)]
+    pub cover_path: Option<String>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub hero_path: Option<String>,
+    #[serde(default)]
+    pub hero_url: Option<String>,
+    #[serde(default)]
+    pub first_seen_at: u64,
+    #[serde(default)]
+    pub last_installed_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingLauncherInstall {
+    pub game_id: String,
+    pub game_title: String,
+    pub source: GameSource,
+    #[serde(default)]
+    pub appid: Option<String>,
+    pub requested_at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -807,12 +1233,13 @@ pub enum SettingsSection {
     Audio,
     Language,
     Controller,
+    Achievements,
     Performance,
     SetupData,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 13] = [
+    pub const ALL: [SettingsSection; 14] = [
         Self::Covers,
         Self::Display,
         Self::Clock,
@@ -824,6 +1251,7 @@ impl SettingsSection {
         Self::Audio,
         Self::Language,
         Self::Controller,
+        Self::Achievements,
         Self::Performance,
         Self::SetupData,
     ];
@@ -865,6 +1293,10 @@ pub enum KeyboardTarget {
     CustomGameArgs,
     NewCategory,
     RenameCategory(String),
+    GithubToken,
+    RetroAchUser,
+    RetroAchApiKey,
+    XboxOpenXblKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -912,4 +1344,7 @@ pub enum ActiveModal {
     PcScan,
     Keyboard(KeyboardTarget),
     Launching,
+    NowPlaying,
+    PowerMenu,
+    PatchNotes,
 }

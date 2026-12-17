@@ -16,6 +16,7 @@ pub enum PromptBtn {
     NextTab,
     View,
     Menu,
+    L3,
     R3,
 }
 
@@ -30,9 +31,33 @@ pub fn btn_color(brand: ControllerBrand, btn: PromptBtn, accent_bright: Color) -
             | PromptBtn::NextTab
             | PromptBtn::View
             | PromptBtn::Menu
+            | PromptBtn::L3
             | PromptBtn::R3 => accent_bright,
         },
-        ControllerBrand::Xbox | ControllerBrand::Nintendo | ControllerBrand::Generic => match btn {
+        ControllerBrand::Nintendo => match btn {
+            PromptBtn::Confirm => Color::from_rgb(0.984, 0.522, 0.600),
+            PromptBtn::Back => Color::from_rgb(0.494, 0.886, 0.659),
+            PromptBtn::X => Color::from_rgb(0.541, 0.722, 0.984),
+            PromptBtn::Y => Color::from_rgb(0.984, 0.827, 0.424),
+            PromptBtn::PrevTab
+            | PromptBtn::NextTab
+            | PromptBtn::View
+            | PromptBtn::Menu
+            | PromptBtn::L3
+            | PromptBtn::R3 => accent_bright,
+        },
+        ControllerBrand::KeyboardMouse => match btn {
+            PromptBtn::Confirm => Color::from_rgb(0.58, 0.89, 0.75),
+            PromptBtn::Back => Color::from_rgb(0.984, 0.58, 0.65),
+            PromptBtn::X | PromptBtn::Y => Color::from_rgb(0.75, 0.84, 1.0),
+            PromptBtn::PrevTab
+            | PromptBtn::NextTab
+            | PromptBtn::View
+            | PromptBtn::Menu
+            | PromptBtn::L3
+            | PromptBtn::R3 => accent_bright,
+        },
+        ControllerBrand::Xbox | ControllerBrand::Generic => match btn {
             PromptBtn::Confirm => Color::from_rgb(0.494, 0.886, 0.659), // #7ee2a8
             PromptBtn::Back => Color::from_rgb(0.984, 0.522, 0.600),    // #fb8599
             PromptBtn::X => Color::from_rgb(0.541, 0.722, 0.984),       // #8ab8fb
@@ -41,13 +66,15 @@ pub fn btn_color(brand: ControllerBrand, btn: PromptBtn, accent_bright: Color) -
             | PromptBtn::NextTab
             | PromptBtn::View
             | PromptBtn::Menu
+            | PromptBtn::L3
             | PromptBtn::R3 => accent_bright,
         },
     }
 }
 
 pub fn btn_label(brand: ControllerBrand, btn: PromptBtn) -> &'static str {
-    let p = i18n::prompts(brand);
+    let swap_ab = crate::gamepad::NINTENDO_SWAP_AB.load(std::sync::atomic::Ordering::Relaxed);
+    let p = i18n::prompts_for(brand, swap_ab);
     match btn {
         PromptBtn::Confirm => p.confirm,
         PromptBtn::Back => p.back,
@@ -57,6 +84,7 @@ pub fn btn_label(brand: ControllerBrand, btn: PromptBtn) -> &'static str {
         PromptBtn::NextTab => p.next_tab,
         PromptBtn::View => p.view,
         PromptBtn::Menu => p.menu,
+        PromptBtn::L3 => p.l3,
         PromptBtn::R3 => p.r3,
     }
 }

@@ -1,4 +1,4 @@
-use crate::model::{AppConfig, CachedGameMeta, Game, HistoryEntry, Lang};
+use crate::model::{AppConfig, CachedGameMeta, Game, GameInfo, HistoryEntry, KnownOwnedGame, Lang};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -291,4 +291,132 @@ pub fn save_game_meta_cache(cache: &HashMap<String, CachedGameMeta>) {
             let _ = atomic_write_bytes(&path, &json);
         }
     }
+}
+
+pub fn load_known_owned() -> HashMap<String, KnownOwnedGame> {
+    let path = data_dir().join("known-owned.json");
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, KnownOwnedGame>>(&raw) {
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+pub fn save_known_owned(map: &HashMap<String, KnownOwnedGame>) {
+    #[cfg(test)]
+    {
+        let _ = map;
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        let path = data_dir().join("known-owned.json");
+        if let Ok(json) = serde_json::to_vec_pretty(map) {
+            let _ = atomic_write_bytes(&path, &json);
+        }
+    }
+}
+
+/// Persists all currently installed games in `known-owned.json` and re-hydrates any
+/// previously installed games that are no longer present on disk as uninstalled
+/// entries (`installed: false`), keeping covers, wallpapers, categories and history.
+pub fn merge_known_owned_with_scan(scanned: &mut Vec<Game>, removed_known_games: &[String]) {
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut known = load_known_owned();
+
+    // Update known-owned from any currently installed games discovered in this scan.
+    for g in scanned.iter() {
+        if !g.installed {
+            continue;
+        }
+        let prev = known.get(&g.id);
+        let first_seen = prev.map(|p| p.first_seen_at).filter(|&t| t > 0).unwrap_or(now_ts);
+        let cover_path = g
+            .cover_path
+            .clone()
+            .or_else(|| prev.and_then(|p| p.cover_path.clone()));
+        let cover_url = g
+            .cover_url
+            .clone()
+            .or_else(|| prev.and_then(|p| p.cover_url.clone()));
+        let hero_path = g
+            .hero_path
+            .clone()
+            .or_else(|| prev.and_then(|p| p.hero_path.clone()));
+        let hero_url = g
+            .hero_url
+            .clone()
+            .or_else(|| prev.and_then(|p| p.hero_url.clone()));
+        known.insert(
+            g.id.clone(),
+            KnownOwnedGame {
+                id: g.id.clone(),
+                appid: g.appid.clone(),
+                title: g.title.clone(),
+                source: g.source,
+                install_dir: g.install_dir.clone(),
+                exe_path: g.exe_path.clone(),
+                launch_args: g.launch_args.clone(),
+                console_id: prev.and_then(|p| p.console_id.clone()),
+                emulator_id: prev.and_then(|p| p.emulator_id.clone()),
+                cover_path,
+                cover_url,
+                hero_path,
+                hero_url,
+                first_seen_at: first_seen,
+                last_installed_at: now_ts,
+            },
+        );
+    }
+
+    // Purge explicitly forgotten uninstalled entries unless currently installed.
+    known.retain(|id, _| {
+        let is_installed_now = scanned.iter().any(|g| &g.id == id && g.installed);
+        is_installed_now || !removed_known_games.iter().any(|r| r == id)
+    });
+
+    // Re-add any remembered owned game absent from the live scan as uninstalled.
+    let existing_ids: std::collections::HashSet<String> =
+        scanned.iter().map(|g| g.id.clone()).collect();
+    for entry in known.values() {
+        if let Some(pos) = scanned.iter().position(|g| g.id == entry.id) {
+            if !scanned[pos].installed {
+                if scanned[pos].cover_path.is_none() {
+                    scanned[pos].cover_path = entry.cover_path.clone();
+                }
+                if scanned[pos].hero_path.is_none() {
+                    scanned[pos].hero_path = entry.hero_path.clone();
+                }
+            }
+            continue;
+        }
+        if existing_ids.contains(&entry.id) {
+            continue;
+        }
+        scanned.push(Game {
+            id: entry.id.clone(),
+            appid: entry.appid.clone(),
+            title: entry.title.clone(),
+            source: entry.source,
+            shelf_id: "new".to_string(),
+            installed: false,
+            exe_path: entry.exe_path.clone(),
+            launch_args: entry.launch_args.clone(),
+            install_dir: entry.install_dir.clone(),
+            size_bytes: 0,
+            steam_minutes: 0,
+            last_played: entry.last_installed_at,
+            cover_path: entry.cover_path.clone(),
+            cover_url: entry.cover_url.clone(),
+            hero_path: entry.hero_path.clone(),
+            hero_url: entry.hero_url.clone(),
+            info: GameInfo::default(),
+        });
+    }
+
+    save_known_owned(&known);
 }

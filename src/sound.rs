@@ -1,3 +1,4 @@
+use crate::model::SoundPack;
 use std::f32::consts::TAU;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ pub enum UiSound {
     Confirm,
     Back,
     Launch,
+    Achievement,
 }
 
 const SAMPLE_RATE: usize = 44_100;
@@ -228,6 +230,7 @@ struct SharedState {
     voices: Vec<Voice>,
     airs: Vec<AirBurst>,
     master_vol: f32,
+    pack: SoundPack,
     last_tick: Instant,
     tick_run: i32,
     tick_seed: u32,
@@ -300,6 +303,7 @@ fn spawn_audio_worker() -> AudioController {
             voices: Vec::with_capacity(16),
             airs: Vec::with_capacity(8),
             master_vol: 0.7,
+            pack: SoundPack::Aero,
             last_tick: Instant::now() - Duration::from_secs(2),
             tick_run: 0,
             tick_seed: 1,
@@ -438,7 +442,18 @@ fn spawn_audio_worker() -> AudioController {
     AudioController { state: pair }
 }
 
+pub fn set_sound_pack(pack: SoundPack) {
+    let ctrl = CONTROLLER.get_or_init(spawn_audio_worker);
+    if let Ok(mut st) = ctrl.state.0.lock() {
+        st.pack = pack;
+    }
+}
+
 pub fn play(sound: UiSound, enabled: bool, volume: f32) {
+    play_pack(sound, None, enabled, volume);
+}
+
+pub fn play_pack(sound: UiSound, pack_override: Option<SoundPack>, enabled: bool, volume: f32) {
     if !enabled || volume <= 0.01 {
         return;
     }
@@ -447,6 +462,10 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
     let Ok(mut st) = lock.lock() else {
         return;
     };
+    if let Some(p) = pack_override {
+        st.pack = p;
+    }
+    let pack = st.pack;
     st.master_vol = volume.clamp(0.0, 1.0);
     st.tick_seed = st.tick_seed.wrapping_add(1);
     let seed = st.tick_seed;
@@ -455,6 +474,47 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
     if st.voices.len() > 20 {
         st.voices.drain(0..6);
     }
+
+    let (pitch_mul, dur_mul, verb_mul, air_mul, gain_mul) = match pack {
+        SoundPack::Aero => (1.0, 1.0, 1.0, 1.0, 1.0),
+        SoundPack::Console => (0.76, 0.72, 0.52, 0.35, 1.08),
+        SoundPack::Minimal => (0.90, 0.42, 0.18, 0.15, 0.78),
+        SoundPack::Retro => (1.26, 0.55, 0.10, 0.0, 0.92),
+    };
+
+    let push_pack_voice = |st: &mut SharedState,
+                           freq: f32,
+                           dur_s: f32,
+                           delay_s: f32,
+                           gain: f32,
+                           pan: f32,
+                           attack_s: f32,
+                           bright_hz: f32,
+                           verb: f32,
+                           sub_gain: f32| {
+        let mut v = Voice::new(
+            freq * pitch_mul,
+            (dur_s * dur_mul).max(0.045),
+            delay_s,
+            gain * gain_mul,
+            pan,
+            attack_s,
+            match pack {
+                SoundPack::Retro => bright_hz.max(11500.0),
+                SoundPack::Minimal => bright_hz.min(3600.0),
+                _ => bright_hz,
+            },
+            (verb * verb_mul).clamp(0.0, 0.95),
+            sub_gain,
+        );
+        if pack == SoundPack::Retro {
+            v.partials = [(1.0, 1.0, 1.0), (3.0, 0.36, 0.2), (5.0, 0.20, 0.15)];
+            v.thump = 1.0;
+        } else if pack == SoundPack::Console {
+            v.thump = 1.045;
+        }
+        st.voices.push(v);
+    };
 
     match sound {
         UiSound::Move => {
@@ -470,7 +530,8 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
             st.last_tick = now;
             let deg = (st.tick_run / 4).min(3);
             let pan = ((seed % 5) as f32 - 2.0) * 0.08;
-            st.voices.push(Voice::new(
+            push_pack_voice(
+                &mut st,
                 deg_freq(deg, 0),
                 0.28,
                 0.0,
@@ -480,16 +541,37 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
                 9000.0,
                 0.70,
                 0.0,
-            ));
-            st.airs.push(AirBurst::new(
-                0.18, 0.0, 2200.0, 1200.0, 0.07, pan, 0.014, 0.55, seed,
-            ));
+            );
+            if air_mul > 0.01 {
+                st.airs.push(AirBurst::new(
+                    0.18 * dur_mul,
+                    0.0,
+                    2200.0,
+                    1200.0,
+                    0.07 * air_mul,
+                    pan,
+                    0.014,
+                    0.55 * verb_mul,
+                    seed,
+                ));
+            }
         }
         UiSound::Shelf => {
-            st.airs.push(AirBurst::new(
-                0.48, 0.0, 900.0, 4200.0, 0.16, 0.0, 0.10, 0.70, seed,
-            ));
-            st.voices.push(Voice::new(
+            if air_mul > 0.01 {
+                st.airs.push(AirBurst::new(
+                    0.48 * dur_mul,
+                    0.0,
+                    900.0,
+                    4200.0,
+                    0.16 * air_mul,
+                    0.0,
+                    0.10,
+                    0.70 * verb_mul,
+                    seed,
+                ));
+            }
+            push_pack_voice(
+                &mut st,
                 deg_freq(0, 0),
                 0.48,
                 0.04,
@@ -499,8 +581,9 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
                 8000.0,
                 0.72,
                 0.0,
-            ));
-            st.voices.push(Voice::new(
+            );
+            push_pack_voice(
+                &mut st,
                 deg_freq(4, 0),
                 0.56,
                 0.14,
@@ -510,10 +593,11 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
                 8200.0,
                 0.75,
                 0.0,
-            ));
+            );
         }
         UiSound::Confirm => {
-            st.voices.push(Voice::new(
+            push_pack_voice(
+                &mut st,
                 deg_freq(2, 0),
                 0.26,
                 0.0,
@@ -523,8 +607,9 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
                 9000.0,
                 0.68,
                 0.0,
-            ));
-            st.voices.push(Voice::new(
+            );
+            push_pack_voice(
+                &mut st,
                 deg_freq(4, 0),
                 0.42,
                 0.055,
@@ -534,10 +619,11 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
                 9200.0,
                 0.74,
                 0.0,
-            ));
+            );
         }
         UiSound::Back => {
-            st.voices.push(Voice::new(
+            push_pack_voice(
+                &mut st,
                 deg_freq(2, 0),
                 0.20,
                 0.0,
@@ -547,8 +633,9 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
                 4000.0,
                 0.62,
                 0.0,
-            ));
-            st.voices.push(Voice::new(
+            );
+            push_pack_voice(
+                &mut st,
                 deg_freq(-1, 0),
                 0.36,
                 0.055,
@@ -558,10 +645,11 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
                 2600.0,
                 0.66,
                 0.0,
-            ));
+            );
         }
         UiSound::Launch => {
-            st.voices.push(Voice::new(
+            push_pack_voice(
+                &mut st,
                 deg_freq(0, 0),
                 0.85,
                 0.0,
@@ -571,8 +659,9 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
                 8500.0,
                 0.80,
                 0.25,
-            ));
-            st.voices.push(Voice::new(
+            );
+            push_pack_voice(
+                &mut st,
                 deg_freq(4, 0),
                 1.05,
                 0.18,
@@ -582,10 +671,58 @@ pub fn play(sound: UiSound, enabled: bool, volume: f32) {
                 8800.0,
                 0.85,
                 0.20,
-            ));
-            st.airs.push(AirBurst::new(
-                0.95, 0.04, 1400.0, 6200.0, 0.16, 0.0, 0.35, 0.80, seed,
-            ));
+            );
+            if air_mul > 0.01 {
+                st.airs.push(AirBurst::new(
+                    0.95 * dur_mul,
+                    0.04,
+                    1400.0,
+                    6200.0,
+                    0.16 * air_mul,
+                    0.0,
+                    0.35,
+                    0.80 * verb_mul,
+                    seed,
+                ));
+            }
+        }
+        UiSound::Achievement => {
+            push_pack_voice(
+                &mut st,
+                deg_freq(0, 0),
+                0.45,
+                0.0,
+                0.38,
+                -0.18,
+                0.012,
+                9200.0,
+                0.76,
+                0.12,
+            );
+            push_pack_voice(
+                &mut st,
+                deg_freq(2, 0),
+                0.52,
+                0.09,
+                0.36,
+                0.04,
+                0.014,
+                9600.0,
+                0.78,
+                0.08,
+            );
+            push_pack_voice(
+                &mut st,
+                deg_freq(5, 0),
+                0.82,
+                0.18,
+                0.40,
+                0.20,
+                0.018,
+                10200.0,
+                0.84,
+                0.10,
+            );
         }
     }
 
