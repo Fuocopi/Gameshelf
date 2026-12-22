@@ -312,7 +312,7 @@ fn push_candidate(
     }
 
     let exe_key = normalize_exe_key(exe_path);
-    if existing_exes.contains(&exe_key) || !seen_exes.insert(exe_key) {
+    if existing_exes.contains(&exe_key) || !seen_exes.insert(exe_key.clone()) {
         return;
     }
 
@@ -323,7 +323,7 @@ fn push_candidate(
                 .len();
         let slug = normalize_title_key(&rec.emulator_name);
         out.push(PcScanCandidate {
-            id: format!("scan-emu-{}-{slug}", rec.console_id),
+            id: format!("scan-emu-{}-{slug}-{}", rec.console_id,super::path_tag(&exe_key)),
             title: rec.emulator_name,
             exe_path: exe_path.to_string_lossy().to_string(),
             args: rec.args_template,
@@ -344,9 +344,7 @@ fn push_candidate(
         return;
     }
     let title_key = normalize_title_key(title);
-    if existing_titles.contains(&title_key) {
-        return;
-    }
+    let same_title=existing_titles.contains(&title_key);
 
     let dir_signal = exe_path
         .parent()
@@ -356,7 +354,7 @@ fn push_candidate(
     }
 
     out.push(PcScanCandidate {
-        id: format!("scan-pc-{title_key}"),
+        id: format!("scan-pc-{title_key}-{}",super::path_tag(&exe_key)),
         title: title.to_string(),
         exe_path: exe_path.to_string_lossy().to_string(),
         args: args.to_string(),
@@ -364,7 +362,7 @@ fn push_candidate(
         source_label: source_label.to_string(),
         rom_dirs: Vec::new(),
         rom_count: 0,
-        selected: high_confidence || dir_signal,
+        selected: !same_title && (high_confidence || dir_signal),
     });
 }
 
@@ -822,5 +820,15 @@ pub fn scan_pc_for_games_and_emulators(
             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
 
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_candidate(path:&Path, args:&str)->Vec<PcScanCandidate>{
+    let mut out=Vec::new();
+    let mut seen=HashSet::new();
+    for _ in 0..2 {
+        push_candidate("Orbit Fixture",path,args,"Start Menu",true,&HashSet::new(),&HashSet::new(),&mut seen,&mut out);
+    }
     out
 }

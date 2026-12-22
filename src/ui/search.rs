@@ -210,11 +210,7 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
             };
 
             let status_badge = container(
-                text(if g.installed {
-                    i18n::t(lang, "Installed", "Installato")
-                } else {
-                    i18n::t(lang, "Not installed", "Non installato")
-                })
+                text(crate::providers::status_text(g,lang))
                 .size(12.5)
                 .font(theme::font_bold())
                 .color(if g.installed {

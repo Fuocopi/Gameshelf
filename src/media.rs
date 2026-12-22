@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use crate::model::{
-    CoverCrop, CoverFraming, Game, GameInfo, GamePalette, Lang, WallpaperAspect, WallpaperItem,
-    WallpaperMinRes, WallpaperSearchConfig,
+    CatalogSearchResult, CoverCrop, CoverFraming, Game, GameInfo, GamePalette, Lang,
+    WallpaperAspect, WallpaperItem, WallpaperMinRes, WallpaperSearchConfig,
 };
 use crate::storage;
 use iced::widget::image as iced_img;
@@ -217,7 +218,7 @@ pub fn delete_single_wallpaper(game_id: &str, key: &str) -> Result<(), String> {
 
 pub fn import_wallpaper_file(game_id: &str, src_path: &Path) -> Result<SavedWallpaper, String> {
     let bytes = fs::read(src_path).map_err(|e| e.to_string())?;
-    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+    let img = crate::media::decode_bounded(&bytes).map_err(|e| e.to_string())?;
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
         return Err("Invalid image dimensions.".to_string());
@@ -306,18 +307,101 @@ pub fn normalize_title_for_match(s: &str) -> String {
     out.trim().to_string()
 }
 
+pub fn strip_edition_suffix(norm: &str) -> String {
+    const SUFFIXES: &[&str] = &[
+        "game of the year edition",
+        "digital deluxe edition",
+        "anniversary edition",
+        "definitive edition",
+        "collector s edition",
+        "collectors edition",
+        "ultimate edition",
+        "complete edition",
+        "enhanced edition",
+        "standard edition",
+        "expanded edition",
+        "special edition",
+        "deluxe edition",
+        "windows edition",
+        "gold edition",
+        "directors cut",
+        "director s cut",
+        "game of the year",
+        "goty edition",
+        "hd remaster",
+        "pc edition",
+        "remastered",
+        "enhanced",
+        "goty",
+        "hd",
+    ];
+    let mut s = norm.trim().to_string();
+    loop {
+        let mut trimmed = false;
+        for suf in SUFFIXES {
+            if s == *suf {
+                break;
+            }
+            if let Some(prefix) = s.strip_suffix(suf) {
+                let p = prefix.trim_end();
+                if !p.is_empty() && p.len() < s.len() {
+                    s = p.to_string();
+                    trimmed = true;
+                    break;
+                }
+            }
+        }
+        if !trimmed {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_parenthetical_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn title_match_score(query: &str, candidate: &str) -> u32 {
+    let q_raw = normalize_title_for_match(query);
+    let c_raw = normalize_title_for_match(&strip_parenthetical_tags(candidate));
+    if q_raw.is_empty() || c_raw.is_empty() {
+        return 0;
+    }
+    if q_raw == c_raw {
+        return 100;
+    }
+    let q_base = strip_edition_suffix(&q_raw);
+    let c_base = strip_edition_suffix(&c_raw);
+    if !q_base.is_empty() && q_base == c_base {
+        return 90;
+    }
+    let (shorter, longer) = if q_base.len() <= c_base.len() {
+        (&q_base, &c_base)
+    } else {
+        (&c_base, &q_base)
+    };
+    if shorter.contains(' ') && shorter.len() >= 4
+        && longer.starts_with(&format!("{shorter} "))
+        && (shorter.len() as f32 / longer.len() as f32) >= 0.45
+    {
+        return 70;
+    }
+    0
+}
+
 pub fn titles_match_closely(query: &str, candidate: &str) -> bool {
-    let a = normalize_title_for_match(query);
-    let b = normalize_title_for_match(candidate);
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a == b {
-        return true;
-    }
-    let (shorter, longer) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
-    longer.starts_with(shorter.as_str())
-        && (shorter.len() as f32 / longer.len() as f32) >= 0.65
+    title_match_score(query, candidate) >= 70
 }
 
 pub fn format_gog_screenshot_url(raw: &str) -> Option<String> {
@@ -336,7 +420,7 @@ pub fn format_gog_screenshot_url(raw: &str) -> Option<String> {
 }
 
 async fn collect_steam_appid_art(
-    client: &reqwest::Client,
+    client: &crate::net::Client,
     appid: &str,
     want_shots: bool,
     want_heroes: bool,
@@ -369,7 +453,7 @@ async fn collect_steam_appid_art(
     }
 }
 
-async fn collect_steam_title_art(client: &reqwest::Client, title: &str, out: &mut Vec<String>) {
+async fn collect_steam_title_art(client: &crate::net::Client, title: &str, out: &mut Vec<String>) {
     let url = format!(
         "https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US",
         percent_encode(title)
@@ -396,7 +480,7 @@ async fn collect_steam_title_art(client: &reqwest::Client, title: &str, out: &mu
     }
 }
 
-async fn collect_gog_art(client: &reqwest::Client, title: &str, out: &mut Vec<String>) {
+async fn collect_gog_art(client: &crate::net::Client, title: &str, out: &mut Vec<String>) {
     let url = format!(
         "https://catalog.gog.com/v1/catalog?limit=5&query=like%3A{}&productType=in%3Agame",
         percent_encode(title)
@@ -433,7 +517,7 @@ async fn collect_gog_art(client: &reqwest::Client, title: &str, out: &mut Vec<St
     }
 }
 
-async fn collect_nintendo_art(client: &reqwest::Client, title: &str, out: &mut Vec<String>) {
+async fn collect_nintendo_art(client: &crate::net::Client, title: &str, out: &mut Vec<String>) {
     let url = format!(
         "https://searching.nintendo-europe.com/en/select?q={}&rows=4&wt=json",
         percent_encode(title)
@@ -511,7 +595,7 @@ pub fn wallhaven_query_url(
     url
 }
 
-async fn fetch_wallhaven_urls(client: &reqwest::Client, url: &str, out: &mut Vec<String>) {
+async fn fetch_wallhaven_urls(client: &crate::net::Client, url: &str, out: &mut Vec<String>) {
     let Ok(resp) = client.get(url).send().await else {
         return;
     };
@@ -533,7 +617,7 @@ async fn fetch_wallhaven_urls(client: &reqwest::Client, url: &str, out: &mut Vec
 }
 
 async fn collect_wallhaven_art(
-    client: &reqwest::Client,
+    client: &crate::net::Client,
     title: &str,
     opts: &WallpaperSearchConfig,
     out: &mut Vec<String>,
@@ -555,7 +639,7 @@ async fn collect_wallhaven_art(
 }
 
 async fn collect_steamgriddb_art(
-    client: &reqwest::Client,
+    client: &crate::net::Client,
     title: &str,
     api_key: &str,
     out: &mut Vec<String>,
@@ -625,7 +709,7 @@ pub async fn discover_official_wallpaper(
     const MIN_FALLBACK_WIDTH: u32 = 1000;
     const MIN_FALLBACK_HEIGHT: u32 = 560;
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::Client::builder("art-and-catalog")
         .user_agent("Gameshelf/1.0")
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -795,7 +879,7 @@ pub async fn discover_official_wallpaper(
             let Ok(bytes) = resp.bytes().await else {
                 continue;
             };
-            let Ok(img) = image::load_from_memory(&bytes) else {
+            let Ok(img) = crate::media::decode_bounded(&bytes) else {
                 continue;
             };
             let (w, h) = img.dimensions();
@@ -847,7 +931,7 @@ pub async fn discover_official_wallpaper(
 
 pub fn import_custom_cover(game_id: &str, src_path: &Path) -> Result<String, String> {
     let bytes = fs::read(src_path).map_err(|e| e.to_string())?;
-    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+    let img = crate::media::decode_bounded(&bytes).map_err(|e| e.to_string())?;
     let dir = storage::data_dir().join("pc-covers");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dest = dir.join(format!("{game_id}.jpg"));
@@ -957,7 +1041,7 @@ pub fn decode_cover_bytes_cropped(
     desaturated: bool,
     fast_filter: bool,
 ) -> Option<iced_img::Handle> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = crate::media::decode_bounded(bytes).ok()?;
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 {
         return None;
@@ -1005,7 +1089,7 @@ pub fn decode_cover_bytes_cropped(
     }
 
     // Scale UI pixel radius cleanly to bitmap pixels so card borders align with 0 clipping artifacts
-    let bmp_radius = (radius_px * (target_w as f32 / 260.0)).clamp(0.0, target_w as f32 * 0.42);
+    let bmp_radius = (radius_px * (target_w as f32 / 280.0)).clamp(0.0, target_w as f32 * 0.42);
     apply_rounded_corners(&mut rgba, bmp_radius);
     Some(iced_img::Handle::from_rgba(
         target_w,
@@ -1039,10 +1123,11 @@ fn apply_rounded_corners(buf: &mut ImageBuffer<Rgba<u8>, Vec<u8>>, radius: f32) 
             let dx = x as f32 + 0.5 - cx;
             let dy = y as f32 + 0.5 - cy;
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist > r + 0.7 {
-                buf.get_pixel_mut(x, y)[3] = 0;
-            } else if dist > r - 0.7 {
-                let cov = ((r + 0.7 - dist) / 1.4).clamp(0.0, 1.0);
+            if dist > r + 0.65 {
+                // Zero out RGB as well so GPU bilinear sampling never bleeds dark/color fringes at corners
+                *buf.get_pixel_mut(x, y) = Rgba([0, 0, 0, 0]);
+            } else if dist > r - 0.65 {
+                let cov = ((r + 0.65 - dist) / 1.3).clamp(0.0, 1.0);
                 let p = buf.get_pixel_mut(x, y);
                 p[3] = (p[3] as f32 * cov) as u8;
             }
@@ -1052,7 +1137,7 @@ fn apply_rounded_corners(buf: &mut ImageBuffer<Rgba<u8>, Vec<u8>>, radius: f32) 
 
 pub fn load_backdrop_handle(path: &Path) -> Option<iced_img::Handle> {
     let bytes = fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
+    let img = crate::media::decode_bounded(&bytes).ok()?;
     let (w, h) = img.dimensions();
     let resized = if w > 2560 || h > 1440 {
         img.resize(2560, 1440, FilterType::Triangle)
@@ -1077,7 +1162,7 @@ pub fn load_backdrop_handle(path: &Path) -> Option<iced_img::Handle> {
 
 pub fn load_hero_banner_handle(path: &Path) -> Option<iced_img::Handle> {
     let bytes = fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
+    let img = crate::media::decode_bounded(&bytes).ok()?;
     let w = 1440u32;
     let h = 275u32;
     let resized = img.resize_to_fill(w, h, FilterType::Lanczos3);
@@ -1115,10 +1200,11 @@ pub fn load_hero_banner_handle(path: &Path) -> Option<iced_img::Handle> {
             let dx = x as f32 + 0.5 - cx;
             let dy = y as f32 + 0.5 - cy;
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist > r + 0.7 {
-                buf.get_pixel_mut(x, y)[3] = 0;
-            } else if dist > r - 0.7 {
-                let cov = ((r + 0.7 - dist) / 1.4).clamp(0.0, 1.0);
+            if dist > r + 0.65 {
+                // Zero out RGB as well so GPU bilinear sampling never bleeds dark/color fringes at corners
+                *buf.get_pixel_mut(x, y) = Rgba([0, 0, 0, 0]);
+            } else if dist > r - 0.65 {
+                let cov = ((r + 0.65 - dist) / 1.3).clamp(0.0, 1.0);
                 let p = buf.get_pixel_mut(x, y);
                 p[3] = (p[3] as f32 * cov) as u8;
             }
@@ -1150,7 +1236,7 @@ pub async fn fetch_and_cache_remote_cover(
         }
     }
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::Client::builder("art-and-catalog")
         .user_agent("Gameshelf/1.0")
         .timeout(std::time::Duration::from_secs(7))
         .build()
@@ -1181,7 +1267,7 @@ pub async fn upgrade_steam_cover_2x(
         }
     }
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::Client::builder("art-and-catalog")
         .user_agent("Gameshelf/1.0")
         .timeout(std::time::Duration::from_secs(7))
         .build()
@@ -1202,7 +1288,7 @@ pub async fn upgrade_steam_cover_2x(
         let Ok(bytes) = resp.bytes().await else {
             continue;
         };
-        let Ok(img) = image::load_from_memory(&bytes) else {
+        let Ok(img) = crate::media::decode_bounded(&bytes) else {
             continue;
         };
         if img.width() >= 450 {
@@ -1247,7 +1333,7 @@ pub async fn fetch_and_cache_emulator_cover(
         }
     }
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::Client::builder("art-and-catalog")
         .user_agent("Gameshelf/1.0")
         .timeout(std::time::Duration::from_secs(7))
         .build()
@@ -1333,7 +1419,7 @@ pub async fn fetch_and_cache_emulator_cover(
         let Ok(bytes) = resp.bytes().await else {
             continue;
         };
-        let Ok(img) = image::load_from_memory(&bytes) else {
+        let Ok(img) = crate::media::decode_bounded(&bytes) else {
             continue;
         };
         if img.width() < 250 || img.height() < 250 {
@@ -1361,7 +1447,6 @@ pub async fn fetch_and_cache_any_game_cover(
     desaturated: bool,
 ) -> Option<(PathBuf, iced_img::Handle)> {
     let art_dir = storage::data_dir().join("pc-covers");
-    let _ = fs::create_dir_all(&art_dir);
     let safe_name: String = game_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
@@ -1373,14 +1458,84 @@ pub async fn fetch_and_cache_any_game_cover(
         }
     }
 
-    let client = reqwest::Client::builder()
+    find_next_cover_for_game(
+        game_id,
+        title,
+        None,
+        shelf_id,
+        steamgriddb_key,
+        false,
+        aspect_pct,
+        radius_px,
+        framing,
+        desaturated,
+    )
+    .await
+    .map(|(p, h, _)| (p, h))
+}
+
+pub async fn find_next_cover_for_game(
+    game_id: &str,
+    title: &str,
+    appid: Option<&str>,
+    shelf_id: &str,
+    steamgriddb_key: &str,
+    skip_seen: bool,
+    aspect_pct: u16,
+    radius_px: f32,
+    framing: CoverFraming,
+    desaturated: bool,
+) -> Option<(PathBuf, iced_img::Handle, String)> {
+    let art_dir = storage::data_dir().join("pc-covers");
+    let _ = fs::create_dir_all(&art_dir);
+    let safe_name: String = game_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    let dest = art_dir.join(format!("{safe_name}.jpg"));
+    let seen_path = art_dir.join(format!("{safe_name}.seen.txt"));
+
+    let mut seen_urls: HashSet<String> = if skip_seen {
+        fs::read_to_string(&seen_path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let client = crate::net::Client::builder("art-and-catalog")
         .user_agent("Gameshelf/1.0")
         .timeout(std::time::Duration::from_secs(7))
         .build()
         .ok()?;
 
-    let mut urls: Vec<String> = Vec::new();
+    // Candidates: (priority_tier ASC, match_score DESC, url, source_label)
+    let mut candidates: Vec<(u8, u32, String, &'static str)> = Vec::new();
     let q = percent_encode(title);
+
+    // 0. Exact known Steam appid
+    if let Some(aid) = appid.filter(|s| !s.trim().is_empty()) {
+        candidates.push((
+            0,
+            110,
+            format!(
+                "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/library_600x900_2x.jpg"
+            ),
+            "Steam HD",
+        ));
+        candidates.push((
+            1,
+            105,
+            format!(
+                "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/library_600x900.jpg"
+            ),
+            "Steam",
+        ));
+    }
 
     // 1. SteamGridDB vertical grids (600x900) if API key configured
     if !steamgriddb_key.trim().is_empty() {
@@ -1393,19 +1548,21 @@ pub async fn fetch_and_cache_any_game_cover(
             .await
         {
             if let Ok(json) = resp.json::<serde_json::Value>().await {
-                if let Some(gid) = json["data"]
+                if let Some((best_score, gid)) = json["data"]
                     .as_array()
                     .and_then(|arr| {
-                        arr.iter().find(|g| {
-                            g["name"]
-                                .as_str()
-                                .is_some_and(|n| titles_match_closely(title, n))
-                        })
+                        arr.iter()
+                            .filter_map(|g| {
+                                let name = g["name"].as_str()?;
+                                let score = title_match_score(title, name);
+                                let id = g["id"].as_u64()?;
+                                (score >= 70).then_some((score, id))
+                            })
+                            .max_by_key(|(s, _)| *s)
                     })
-                    .and_then(|g| g["id"].as_u64())
                 {
                     let grids_url = format!(
-                        "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900,660x930&limit=5"
+                        "https://www.steamgriddb.com/api/v2/grids/game/{gid}?dimensions=600x900,660x930&limit=8"
                     );
                     if let Ok(gr) = client
                         .get(&grids_url)
@@ -1417,7 +1574,7 @@ pub async fn fetch_and_cache_any_game_cover(
                             if let Some(items) = gjson["data"].as_array() {
                                 for it in items {
                                     if let Some(u) = it["url"].as_str() {
-                                        urls.push(u.to_string());
+                                        candidates.push((0, best_score, u.to_string(), "SteamGridDB"));
                                     }
                                 }
                             }
@@ -1428,27 +1585,43 @@ pub async fn fetch_and_cache_any_game_cover(
         }
     }
 
-    // 2. Steam Store search -> library_600x900_2x / 600x900
+    // 2. Steam Store search -> library_600x900_2x / 600x900 (header.jpg only as tier 4 fallback)
     let steam_search =
         format!("https://store.steampowered.com/api/storesearch/?term={q}&l=english&cc=US");
     if let Ok(resp) = client.get(&steam_search).send().await {
         if let Ok(json) = resp.json::<serde_json::Value>().await {
             if let Some(items) = json["items"].as_array() {
-                for it in items.iter().take(4) {
+                for it in items.iter().take(10) {
                     let name = it["name"].as_str().unwrap_or("");
-                    if !titles_match_closely(title, name) {
+                    let score = title_match_score(title, name);
+                    if score < 70 {
                         continue;
                     }
                     if let Some(id_num) = it["id"].as_u64() {
                         let aid = id_num.to_string();
-                        urls.push(format!(
-                            "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/library_600x900_2x.jpg"
+                        candidates.push((
+                            0,
+                            score,
+                            format!(
+                                "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/library_600x900_2x.jpg"
+                            ),
+                            "Steam Store",
                         ));
-                        urls.push(format!(
-                            "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/library_600x900.jpg"
+                        candidates.push((
+                            1,
+                            score,
+                            format!(
+                                "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/library_600x900.jpg"
+                            ),
+                            "Steam Store",
                         ));
-                        urls.push(format!(
-                            "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/header.jpg"
+                        candidates.push((
+                            4,
+                            score,
+                            format!(
+                                "https://shared.steamstatic.com/store_item_assets/steam/apps/{aid}/header.jpg"
+                            ),
+                            "Steam Banner",
                         ));
                     }
                 }
@@ -1458,52 +1631,87 @@ pub async fn fetch_and_cache_any_game_cover(
 
     // 3. GOG Catalog vertical cover
     let gog_url = format!(
-        "https://catalog.gog.com/v1/catalog?limit=4&locale=en-US&order=desc:score&productType=in:game,pack&query=like:{q}"
+        "https://catalog.gog.com/v1/catalog?limit=8&locale=en-US&order=desc:score&productType=in:game,pack&query=like:{q}"
     );
     if let Ok(resp) = client.get(&gog_url).send().await {
         if let Ok(json) = resp.json::<serde_json::Value>().await {
             if let Some(prods) = json["products"].as_array() {
                 for p in prods {
                     let p_title = p["title"].as_str().unwrap_or("");
-                    if !titles_match_closely(title, p_title) {
+                    let score = title_match_score(title, p_title);
+                    if score < 70 {
                         continue;
                     }
                     if let Some(u) = p["coverVertical"].as_str() {
-                        urls.push(u.to_string());
+                        candidates.push((1, score, u.to_string(), "GOG"));
                     }
                 }
             }
         }
     }
 
-    // 4. Wikipedia page image (only >= 260px wide so low-res icons are rejected cleanly)
-    if let Some(wiki_thumb) = fetch_wikipedia_image_url(&client, title, shelf_id).await {
-        urls.push(wiki_thumb);
+    // 4. Wikipedia exact-match cover fallback
+    if let Some((wiki_score, wiki_thumb)) = fetch_wikipedia_image_url(&client, title, shelf_id).await {
+        candidates.push((3, wiki_score, wiki_thumb, "Wikipedia"));
     }
 
-    for url in urls {
-        let Ok(resp) = client.get(&url).send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut unique: Vec<(u8, String, &'static str)> = Vec::new();
+    let mut dedup_urls = HashSet::new();
+    for (tier, _, u, src) in candidates {
+        if dedup_urls.insert(u.clone()) {
+            unique.push((tier, u, src));
         }
-        let Ok(bytes) = resp.bytes().await else {
-            continue;
-        };
-        let Ok(img) = image::load_from_memory(&bytes) else {
-            continue;
-        };
-        if img.width() < 260 || img.height() < 200 {
-            continue;
-        }
-        if img
-            .to_rgb8()
-            .save_with_format(&dest, image::ImageFormat::Jpeg)
-            .is_ok()
-        {
-            if let Some(h) = load_cover_handle(&dest, aspect_pct, radius_px, framing, desaturated) {
-                return Some((dest, h));
+    }
+
+    if skip_seen && !seen_urls.is_empty() && unique.iter().all(|(_, u, _)| seen_urls.contains(u)) {
+        seen_urls.clear();
+        let _ = fs::remove_file(&seen_path);
+    }
+
+    for pass in 0..2u8 {
+        for (_, url, src) in &unique {
+            if skip_seen && seen_urls.contains(url) {
+                continue;
+            }
+            let Ok(resp) = client.get(url).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(bytes) = resp.bytes().await else {
+                continue;
+            };
+            let Ok(img) = crate::media::decode_bounded(&bytes) else {
+                continue;
+            };
+            let ok_dims = if pass == 0 {
+                img.width() >= 300 && img.height() >= img.width()
+            } else {
+                img.width() >= 260 && img.height() >= 200
+            };
+            if !ok_dims {
+                continue;
+            }
+            if img
+                .to_rgb8()
+                .save_with_format(&dest, image::ImageFormat::Jpeg)
+                .is_ok()
+            {
+                if let Some(h) = load_cover_handle(&dest, aspect_pct, radius_px, framing, desaturated) {
+                    if let Ok(mut existing) = fs::read_to_string(&seen_path) {
+                        if !existing.ends_with('\n') && !existing.is_empty() {
+                            existing.push('\n');
+                        }
+                        existing.push_str(url);
+                        existing.push('\n');
+                        let _ = fs::write(&seen_path, existing);
+                    } else {
+                        let _ = fs::write(&seen_path, format!("{url}\n"));
+                    }
+                    return Some((dest, h, (*src).to_string()));
+                }
             }
         }
     }
@@ -1511,34 +1719,60 @@ pub async fn fetch_and_cache_any_game_cover(
     None
 }
 
+pub fn clear_auto_cover_cache(custom_covers: &std::collections::HashMap<String, String>) -> usize {
+    let art_dir = storage::data_dir().join("pc-covers");
+    let Ok(rd) = fs::read_dir(&art_dir) else {
+        return 0;
+    };
+    let protected: HashSet<String> = custom_covers
+        .values()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let low = p.to_string_lossy().to_ascii_lowercase();
+        if protected.contains(&low) {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "jpg" | "png" | "jpeg" | "webp" | "txt") && fs::remove_file(&p).is_ok() {
+            if ext != "txt" {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 async fn fetch_wikipedia_image_url(
-    client: &reqwest::Client,
+    client: &crate::net::Client,
     title: &str,
     shelf_id: &str,
-) -> Option<String> {
+) -> Option<(u32, String)> {
     let hint = match shelf_id {
-        "pc" => "video game",
         "sw" => "Switch video game",
-        other => other,
+        "ps2" | "ps3" | "psp" | "gc" | "wii" | "wiiu" | "gba" | "nds" | "3ds" | "n64" => shelf_id,
+        _ => "video game",
     };
     let search_q = percent_encode(&format!("{title} {hint}"));
     let url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={search_q}&srlimit=3&format=json"
+        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={search_q}&srlimit=5&format=json"
     );
     let json: serde_json::Value = client.get(&url).send().await.ok()?.json().await.ok()?;
     let results = json["query"]["search"].as_array()?;
-    let page_title = results
+    let (score, page_title) = results
         .iter()
-        .find_map(|r| {
+        .filter_map(|r| {
             let t = r["title"].as_str()?;
-            titles_match_closely(title, t).then(|| t.to_string())
+            let s = title_match_score(title, t);
+            (s >= 70).then(|| (s, t.to_string()))
         })
-        .or_else(|| {
-            results
-                .first()
-                .and_then(|r| r["title"].as_str())
-                .map(|s| s.to_string())
-        })?;
+        .max_by_key(|(s, _)| *s)?;
 
     let summary_url = format!(
         "https://en.wikipedia.org/api/rest_v1/page/summary/{}",
@@ -1552,10 +1786,11 @@ async fn fetch_wikipedia_image_url(
         .json()
         .await
         .ok()?;
-    sum["originalimage"]["source"]
+    let img_url = sum["originalimage"]["source"]
         .as_str()
         .or_else(|| sum["thumbnail"]["source"].as_str())
-        .map(|s| s.to_string())
+        .map(|s| s.to_string())?;
+    Some((score, img_url))
 }
 
 /// Fetch online game metadata (synopsis, studio/developer, release year, genres, source URL)
@@ -1568,7 +1803,7 @@ pub async fn fetch_online_game_info(
     let mut info = GameInfo::default();
     let mut palette: Option<GamePalette> = None;
 
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::net::Client::builder("art-and-catalog")
         .user_agent("Gameshelf/1.0")
         .timeout(std::time::Duration::from_secs(7))
         .build()
@@ -1780,7 +2015,7 @@ fn extract_year_from_text(s: &str) -> Option<String> {
 }
 
 async fn sample_remote_image_palette(
-    client: &reqwest::Client,
+    client: &crate::net::Client,
     url: &str,
     title: &str,
 ) -> Option<GamePalette> {
@@ -1789,7 +2024,7 @@ async fn sample_remote_image_palette(
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
+    let img = crate::media::decode_bounded(&bytes).ok()?;
     dominant_palette_from_dynamic_image(&img, title)
 }
 
@@ -1804,7 +2039,7 @@ pub fn extract_palette_from_exe_or_image(
     if let Some(path_str) = img_path {
         let p = Path::new(path_str);
         if p.is_file() {
-            if let Ok(img) = image::open(p) {
+            if let Some(img) = std::fs::read(p).ok().and_then(|b| decode_bounded(&b).ok()) {
                 if let Some(pal) = dominant_palette_from_dynamic_image(&img, title) {
                     return pal;
                 }
@@ -2037,35 +2272,7 @@ fn extract_palette_from_windows_exe_icon(exe_path: &Path, title: &str) -> Option
     out_pal
 }
 
-pub async fn fetch_and_cache_ach_icon(
-    game_id: &str,
-    ach_id: &str,
-    url: &str,
-    locked: bool,
-) -> Option<iced_img::Handle> {
-    let cache_dir = storage::data_dir().join("ach-cache").join(game_id);
-    let _ = fs::create_dir_all(&cache_dir);
-    let safe: String = ach_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    let path = cache_dir.join(format!("{safe}.jpg"));
-    let bytes = if path.exists() {
-        fs::read(&path).ok()?
-    } else {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .ok()?;
-        let resp = client.get(url).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let b = resp.bytes().await.ok()?.to_vec();
-        let _ = storage::atomic_write_bytes(&path, &b);
-        b
-    };
-    let img = image::load_from_memory(&bytes).ok()?;
+pub fn achievement_handle(img: image::DynamicImage, locked: bool) -> iced_img::Handle {
     let resized = img.resize_exact(64, 64, FilterType::Triangle);
     let mut rgba = resized.to_rgba8();
     if locked {
@@ -2077,5 +2284,214 @@ pub async fn fetch_and_cache_ach_icon(
             px[2] = (dimmed as u16 + 8).min(255) as u8;
         }
     }
-    Some(iced_img::Handle::from_rgba(64, 64, rgba.into_raw()))
+    iced_img::Handle::from_rgba(64, 64, rgba.into_raw())
+}
+
+fn catalog_norm_key(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+pub fn deduplicate_catalog_results(
+    items: Vec<CatalogSearchResult>,
+    limit: usize,
+) -> Vec<CatalogSearchResult> {
+    let mut out: Vec<CatalogSearchResult> = Vec::new();
+    for item in items {
+        let key = catalog_norm_key(&item.title);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(existing) = out.iter_mut().find(|e| catalog_norm_key(&e.title) == key) {
+            if existing.year.is_none() {
+                existing.year = item.year;
+            }
+            if existing.steam_appid.is_none() {
+                existing.steam_appid = item.steam_appid;
+            }
+            if existing.gog_id.is_none() {
+                existing.gog_id = item.gog_id;
+            }
+            if existing.cover_url.is_none() {
+                existing.cover_url = item.cover_url;
+            }
+        } else {
+            out.push(item);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Searches public game catalogs (SteamGridDB -> Steam Store -> GOG -> Wikipedia)
+/// so users can accurately pick and add owned/uninstalled titles without a store login.
+pub async fn search_online_catalog(
+    query: &str,
+    steamgriddb_key: &str,
+) -> Vec<CatalogSearchResult> {
+    let trimmed = query.trim();
+    if trimmed.len() < 2 {
+        return Vec::new();
+    }
+    let Ok(client) = crate::net::Client::builder("art-and-catalog")
+        .user_agent("Gameshelf/1.0")
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+    else {
+        return Vec::new();
+    };
+
+    let q = percent_encode(trimmed);
+    let mut collected: Vec<CatalogSearchResult> = Vec::new();
+
+    // 1. SteamGridDB autocomplete (if API key configured)
+    if !steamgriddb_key.trim().is_empty() {
+        let auth = format!("Bearer {}", steamgriddb_key.trim());
+        let sgdb_url = format!("https://www.steamgriddb.com/api/v2/search/autocomplete/{q}");
+        if let Ok(resp) = client.get(&sgdb_url).header("Authorization", &auth).send().await {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = json["data"].as_array() {
+                    for item in arr.iter().take(5) {
+                        if let Some(name) = item["name"].as_str() {
+                            let year = item["release_date"].as_i64().and_then(|ts| {
+                                chrono::DateTime::from_timestamp(ts, 0)
+                                    .map(|dt| dt.format("%Y").to_string())
+                            });
+                            collected.push(CatalogSearchResult {
+                                title: name.trim().to_string(),
+                                year,
+                                catalog: "SteamGridDB".to_string(),
+                                steam_appid: None,
+                                gog_id: None,
+                                cover_url: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Steam public storesearch
+    let steam_url =
+        format!("https://store.steampowered.com/api/storesearch/?term={q}&l=english&cc=US");
+    if let Ok(resp) = client.get(&steam_url).send().await {
+        if let Ok(json) = resp.json::<serde_json::Value>().await {
+            if let Some(items) = json["items"].as_array() {
+                for it in items.iter().take(5) {
+                    let Some(name) = it["name"].as_str() else {
+                        continue;
+                    };
+                    let appid = it["id"].as_u64().map(|n| n.to_string());
+                    let cover = it["tiny_image"].as_str().map(|s| s.to_string());
+                    collected.push(CatalogSearchResult {
+                        title: name.trim().to_string(),
+                        year: None,
+                        catalog: "Steam".to_string(),
+                        steam_appid: appid,
+                        gog_id: None,
+                        cover_url: cover,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. GOG public catalog
+    let gog_url = format!(
+        "https://catalog.gog.com/v1/catalog?limit=5&locale=en-US&order=desc:score&productType=in:game&query=like%3A{q}"
+    );
+    if let Ok(resp) = client.get(&gog_url).send().await {
+        if let Ok(json) = resp.json::<serde_json::Value>().await {
+            if let Some(prods) = json["products"].as_array() {
+                for p in prods.iter().take(5) {
+                    let Some(name) = p["title"].as_str() else {
+                        continue;
+                    };
+                    let gog_id = p["id"].as_str().map(|s| s.to_string()).or_else(|| {
+                        p["id"].as_u64().map(|n| n.to_string())
+                    });
+                    let year = p["releaseDate"]
+                        .as_str()
+                        .and_then(|s| s.get(0..4))
+                        .map(|y| y.to_string());
+                    let cover = p["coverVertical"].as_str().map(|s| s.to_string());
+                    collected.push(CatalogSearchResult {
+                        title: name.trim().to_string(),
+                        year,
+                        catalog: "GOG".to_string(),
+                        steam_appid: None,
+                        gog_id,
+                        cover_url: cover,
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Wikipedia fallback for exclusives / console / un-listed PC games
+    if deduplicate_catalog_results(collected.clone(), 8).len() < 5 {
+        let wiki_url = format!(
+            "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={q}%20video%20game&srlimit=4&format=json"
+        );
+        if let Ok(resp) = client.get(&wiki_url).send().await {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = json["query"]["search"].as_array() {
+                    for hit in arr.iter().take(4) {
+                        if let Some(raw_title) = hit["title"].as_str() {
+                            let cleaned = raw_title
+                                .trim_end_matches(" (video game)")
+                                .trim_end_matches(" (Video game)")
+                                .trim();
+                            if !cleaned.is_empty() {
+                                collected.push(CatalogSearchResult {
+                                    title: cleaned.to_string(),
+                                    year: None,
+                                    catalog: "Wikipedia".to_string(),
+                                    steam_appid: None,
+                                    gog_id: None,
+                                    cover_url: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    deduplicate_catalog_results(collected, 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_matching_handles_editions_and_rejects_mario_tennis() {
+        assert_eq!(strip_edition_suffix("control ultimate edition"), "control");
+        assert!(title_match_score("Control", "Control Ultimate Edition") >= 90);
+        assert!(title_match_score("Control", "Control (video game)") >= 90);
+        assert_eq!(
+            title_match_score("Control", "New Play Control! Mario Power Tennis"),
+            0
+        );
+        assert!(!titles_match_closely("Control", "Control Shift"));
+    }
+}
+
+/// Apply the same limits to remote images and their cached copies.
+pub fn decode_bounded(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode()
 }

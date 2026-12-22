@@ -1,90 +1,243 @@
 use crate::i18n;
-use crate::model::{KeyboardTarget, Lang, PcScanKind};
+use crate::icons;
+use crate::model::{Lang, PcScanKind, StoreAuthProvider};
 use crate::scanners;
 use crate::state::{GameshelfApp, Message};
 use crate::theme;
-use iced::widget::{button, checkbox, column, container, mouse_area, row, scrollable, text, Space};
+use crate::ui::prompts;
+use iced::widget::text::Wrapping;
+use iced::widget::{
+    button, checkbox, column, container, mouse_area, row, scrollable, svg, text, Space,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
 
-pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
+pub fn view<'a>(app: &'a GameshelfApp) -> Element<'a, Message> {
     let lang = app.config.language;
     let preset = app.config.appearance.accent;
     let pal = theme::palette(preset);
     let step = app.onboarding_step.min(2);
 
-    let step_badge = container(
-        text(match step {
-            0 => i18n::t(lang, "SETUP · STEP 1 OF 3", "CONFIGURAZIONE · PASSO 1 DI 3"),
-            1 => i18n::t(lang, "SETUP · STEP 2 OF 3", "CONFIGURAZIONE · PASSO 2 DI 3"),
-            _ => i18n::t(lang, "SETUP · STEP 3 OF 3", "CONFIGURAZIONE · PASSO 3 DI 3"),
+    let step_chip = |idx: usize, label: String| {
+        let is_done = idx < step;
+        let is_active = idx == step;
+        let fg = if is_done {
+            Color::from_rgb(0.663, 0.863, 0.800)
+        } else if is_active {
+            Color::WHITE
+        } else {
+            theme::TEXT_MUTED
+        };
+        let chip_content: iced::Element<'_, Message> = if is_done {
+            row![
+                svg(icons::check_small_icon("#a9dccc"))
+                    .width(12)
+                    .height(12),
+                text(label)
+                    .size(12.5)
+                    .font(theme::font_bold())
+                    .wrapping(Wrapping::None)
+                    .color(fg),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            text(label)
+                .size(12.5)
+                .font(theme::font_bold())
+                .wrapping(Wrapping::None)
+                .color(fg)
+                .into()
+        };
+        container(chip_content)
+        .padding([6, 14])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(if is_done {
+                Color::from_rgba(0.663, 0.863, 0.800, 0.14)
+            } else if is_active {
+                Color::from_rgb(0.322, 0.251, 0.388)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.04)
+            })),
+            border: Border {
+                radius: 999.0.into(),
+                width: 1.0,
+                color: if is_done {
+                    Color::from_rgba(0.663, 0.863, 0.800, 0.45)
+                } else if is_active {
+                    pal.accent_bright
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+                },
+            },
+            ..Default::default()
         })
-        .size(11.5)
-        .font(theme::font_bold())
-        .color(Color::from_rgb(0.663, 0.863, 0.800)),
-    )
-    .padding([4, 10])
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.663, 0.863, 0.800, 0.14))),
-        border: Border {
-            radius: 999.0.into(),
-            width: 1.0,
-            color: Color::from_rgba(0.663, 0.863, 0.800, 0.36),
-        },
-        ..Default::default()
-    });
+    };
 
-    let title = match step {
-        0 => i18n::t(lang, "Welcome to Gameshelf", "Benvenuto su Gameshelf"),
-        1 => i18n::t(lang, "Link Your Game Launchers", "Collega i tuoi Launcher"),
-        _ => i18n::t(
-            lang,
-            "PC Games & Emulators Found",
-            "Giochi PC ed Emulatori Rilevati",
+    let sep_line = || {
+        container(text("").size(1))
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14))),
+                ..Default::default()
+            })
+    };
+
+    let stepper = row![
+        step_chip(0, i18n::t(lang, "1 · Language", "1 · Lingua").to_string()),
+        sep_line(),
+        step_chip(
+            1,
+            i18n::t(lang, "2 · Connect Accounts", "2 · Collega Account").to_string(),
         ),
+        sep_line(),
+        step_chip(
+            2,
+            i18n::t(
+                lang,
+                "3 · Scan PC & Emulators",
+                "3 · Scansiona PC ed Emulatori",
+            )
+            .to_string(),
+        ),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let wiz_btn = |label: String,
+                   prompt: Option<(prompts::PromptBtn, Color)>,
+                   primary: bool,
+                   mint: bool,
+                   msg: Message|
+     -> Element<'_, Message> {
+        let fg = if primary {
+            Color::WHITE
+        } else if mint {
+            Color::from_rgb(0.663, 0.863, 0.800)
+        } else {
+            Color::WHITE
+        };
+        let mut r = row![].spacing(7).align_y(Alignment::Center);
+        if matches!(prompt, Some((prompts::PromptBtn::Back | prompts::PromptBtn::Y, _))) {
+            if let Some((btn, col)) = prompt {
+                r = r.push(prompts::btn_text(app.controller_brand, btn, col, 12.0));
+            }
+            r = r.push(
+                text(label)
+                    .size(12.5)
+                    .font(theme::font_bold())
+                    .wrapping(Wrapping::None)
+                    .color(fg),
+            );
+        } else {
+            r = r.push(
+                text(label)
+                    .size(12.5)
+                    .font(theme::font_bold())
+                    .wrapping(Wrapping::None)
+                    .color(fg),
+            );
+            if let Some((btn, col)) = prompt {
+                r = r.push(prompts::btn_text(app.controller_brand, btn, col, 12.0));
+            }
+        }
+        button(
+            container(r)
+                .height(Length::Fixed(36.0))
+                .center_y(36.0),
+        )
+        .height(Length::Fixed(36.0))
+        .padding([0, 16])
+        .style(move |_, status| {
+            let hov = matches!(status, iced::widget::button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if mint {
+                    Color::from_rgba(0.663, 0.863, 0.800, if hov { 0.22 } else { 0.14 })
+                } else if primary {
+                    if hov {
+                        Color::from_rgb(0.380, 0.298, 0.459)
+                    } else {
+                        Color::from_rgb(0.322, 0.251, 0.388)
+                    }
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.07 })
+                })),
+                text_color: fg,
+                border: Border {
+                    radius: 10.0.into(),
+                    width: if hov || primary || mint { 1.3 } else { 1.0 },
+                    color: if hov {
+                        Color::WHITE
+                    } else if mint {
+                        Color::from_rgba(0.663, 0.863, 0.800, 0.50)
+                    } else if primary {
+                        pal.accent_bright
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                    },
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(msg)
+        .into()
     };
 
     let body: Element<'_, Message> = if step == 0 {
-        let lead = i18n::t(
-            lang,
-            "Choose the language for menus, game details, and controller prompts. You can change it anytime in Settings.",
-            "Scegli la lingua per menu, dettagli dei giochi e controlli. Puoi cambiarla in qualsiasi momento nelle Impostazioni.",
-        );
+        let head = column![
+            text(i18n::t(lang, "Welcome to Gameshelf", "Benvenuto su Gameshelf"))
+                .size(27)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+            text(i18n::t(
+                lang,
+                "Choose your preferred interface language. You can switch anytime in Settings.",
+                "Scegli la lingua dell'interfaccia. Puoi cambiarla in qualsiasi momento nelle Impostazioni.",
+            ))
+            .size(14.5)
+            .color(theme::TEXT_MUTED),
+        ]
+        .spacing(6);
 
-        let lang_card = |label: &'static str, sub: &'static str, selected: bool, target: Lang| {
+        let lang_card = |code: &'static str, name: &'static str, sub: &'static str, selected: bool, target: Lang| {
             button(
                 column![
-                    text(label)
-                        .size(16)
+                    text(code)
+                        .size(12)
+                        .font(theme::font_bold())
+                        .color(pal.accent_bright),
+                    text(name)
+                        .size(25)
                         .font(theme::font_bold())
                         .color(Color::WHITE),
-                    text(sub).size(12).color(if selected {
-                        Color::from_rgb(0.663, 0.863, 0.800)
-                    } else {
-                        theme::TEXT_MUTED
-                    }),
+                    text(sub).size(13.5).color(theme::TEXT_MUTED),
                 ]
-                .spacing(4)
+                .spacing(6)
                 .align_x(Alignment::Start),
             )
-            .padding([14, 22])
+            .width(Length::FillPortion(1))
+            .padding([26, 24])
             .style(move |_, status| {
                 let hov = matches!(status, iced::widget::button::Status::Hovered);
                 button::Style {
                     background: Some(Background::Color(if selected {
-                        Color::from_rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.28)
+                        Color::from_rgb(0.180, 0.141, 0.255)
                     } else if hov {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                        Color::from_rgb(0.160, 0.125, 0.220)
                     } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+                        Color::from_rgb(0.137, 0.110, 0.188)
                     })),
                     text_color: Color::WHITE,
                     border: Border {
-                        radius: 14.0.into(),
-                        width: if selected { 2.0 } else { 1.0 },
+                        radius: 18.0.into(),
+                        width: if selected { 2.2 } else { 1.4 },
                         color: if selected {
+                            Color::WHITE
+                        } else if hov {
                             pal.accent_bright
                         } else {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
                         },
                     },
                     ..Default::default()
@@ -95,470 +248,456 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
 
         let lang_row = row![
             lang_card(
+                "ENGLISH · EN",
                 "English",
-                i18n::t(lang, "Interface & game metadata", "Interfaccia e testi"),
+                "Keep menus, controller tips, and metadata in English.",
                 lang == Lang::En,
                 Lang::En,
             ),
             lang_card(
+                "ITALIANO · IT",
                 "Italiano",
-                i18n::t(lang, "Interfaccia e testi", "Interfaccia e testi"),
+                "Imposta menu, controlli e descrizioni in italiano.",
                 lang == Lang::It,
                 Lang::It,
             ),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center);
+        .spacing(16);
 
         let footer = row![
-            button(
-                text(i18n::t(lang, "Skip", "Salta"))
-                    .size(12.5)
-                    .font(theme::font_semibold())
-                    .color(theme::TEXT_MUTED),
+            wiz_btn(
+                i18n::t(lang, "SKIP SETUP", "SALTA").to_string(),
+                None,
+                false,
+                false,
+                Message::OnboardingSkip,
+            ),
+            Space::with_width(Length::Fill),
+            wiz_btn(
+                i18n::t(lang, "CONTINUE", "CONTINUA").to_string(),
+                Some((
+                    prompts::PromptBtn::Confirm,
+                    Color::from_rgb(0.494, 0.886, 0.722),
+                )),
+                true,
+                false,
+                Message::OnboardingSetStep(1),
+            ),
+        ]
+        .align_y(Alignment::Center);
+
+        column![stepper, head, lang_row, Space::with_height(4), footer]
+            .spacing(18)
+            .into()
+    } else if step == 1 {
+        let head = column![
+            text(i18n::t(
+                lang,
+                "Link Your Game Launchers",
+                "Collega i tuoi Launcher",
+            ))
+            .size(25)
+            .font(theme::font_bold())
+            .color(Color::WHITE),
+            text(i18n::t(
+                lang,
+                "Installed games are detected automatically. Press CONNECT to sign in cleanly with no JSON or URL copy-paste.",
+                "I giochi installati vengono rilevati da soli. Premi COLLEGA per accedere in un clic, senza copiare codici o file JSON.",
+            ))
+            .size(13.5)
+            .line_height(1.4)
+            .color(theme::TEXT_MUTED),
+        ]
+        .spacing(5);
+
+        let acct_card = |idx: usize,
+                         title: &'static str,
+                         sub: String,
+                         sub_mint: bool,
+                         right: Element<'a, Message>|
+            -> iced::widget::Container<'a, Message> {
+            let focused = app.onboarding_step2_focus == idx;
+            container(
+                row![
+                    column![
+                        text(title)
+                            .size(15)
+                            .font(theme::font_bold())
+                            .color(Color::WHITE),
+                        text(sub).size(12).color(if sub_mint {
+                            Color::from_rgb(0.663, 0.863, 0.800)
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    right,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
             )
-            .padding([8, 14])
-            .style(|_, status| {
-                let hov = matches!(status, iced::widget::button::Status::Hovered);
-                button::Style {
-                    background: if hov {
-                        Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08)))
+            .width(Length::FillPortion(1))
+            .padding([13, 16])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if focused {
+                    Color::from_rgb(0.173, 0.137, 0.235)
+                } else {
+                    Color::from_rgb(0.133, 0.106, 0.184)
+                })),
+                border: Border {
+                    radius: 14.0.into(),
+                    width: if focused { 1.8 } else { 1.0 },
+                    color: if focused {
+                        Color::WHITE
                     } else {
-                        None
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.13)
                     },
-                    text_color: theme::TEXT_MUTED,
+                },
+                ..Default::default()
+            })
+        };
+
+        let small_toggle = |on: bool, msg: Message| -> Element<'_, Message> {
+            let knob_bg = if on {
+                Color::from_rgb(0.663, 0.863, 0.800)
+            } else {
+                Color::from_rgb(0.77, 0.74, 0.83)
+            };
+            let knob = container(text("").size(1))
+                .width(Length::Fixed(19.0))
+                .height(Length::Fixed(19.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(knob_bg)),
                     border: Border {
                         radius: 999.0.into(),
                         ..Default::default()
                     },
                     ..Default::default()
-                }
-            })
-            .on_press(Message::OnboardingSkip),
-            Space::with_width(Length::Fill),
-            button(
-                text(i18n::t(lang, "Next ›", "Avanti ›"))
-                    .size(13)
-                    .font(theme::font_bold())
-                    .color(Color::from_rgb(0.10, 0.08, 0.14)),
-            )
-            .padding([9, 20])
-            .style(move |_, status| {
-                let hov = matches!(status, iced::widget::button::Status::Hovered);
-                button::Style {
-                    background: Some(Background::Color(if hov {
-                        pal.accent_bright
+                });
+            let inner = if on {
+                row![Space::with_width(Length::Fill), knob]
+            } else {
+                row![knob, Space::with_width(Length::Fill)]
+            };
+            button(inner.align_y(Alignment::Center))
+                .width(Length::Fixed(50.0))
+                .height(Length::Fixed(28.0))
+                .padding(3)
+                .style(move |_, _| button::Style {
+                    background: Some(Background::Color(if on {
+                        Color::from_rgb(0.141, 0.275, 0.220)
                     } else {
-                        Color::from_rgba(
-                            pal.accent_bright.r,
-                            pal.accent_bright.g,
-                            pal.accent_bright.b,
-                            0.90,
-                        )
+                        Color::from_rgb(0.165, 0.141, 0.208)
                     })),
-                    text_color: Color::from_rgb(0.10, 0.08, 0.14),
                     border: Border {
                         radius: 999.0.into(),
-                        width: 1.0,
-                        color: Color::WHITE,
+                        width: 1.5,
+                        color: if on {
+                            Color::from_rgb(0.663, 0.863, 0.800)
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+                        },
                     },
                     ..Default::default()
-                }
-            })
-            .on_press(Message::OnboardingSetStep(1)),
-        ]
-        .align_y(Alignment::Center);
-
-        column![
-            text(lead)
-                .size(13.5)
-                .line_height(1.45)
-                .color(Color::from_rgb(0.88, 0.85, 0.94)),
-            Space::with_height(4),
-            lang_row,
-            Space::with_height(6),
-            footer,
-        ]
-        .spacing(12)
-        .into()
-    } else if step == 1 {
-        let detected_steam = scanners::steam::resolve_steam_path(&app.config.steam);
-        let steam_status = match &detected_steam {
-            Some(p) => format!(
-                "{}: {}",
-                i18n::t(lang, "Detected", "Rilevato"),
-                p.display()
-            ),
-            None => i18n::t(
-                lang,
-                "Steam folder not found automatically",
-                "Cartella Steam non trovata automaticamente",
-            )
-            .to_string(),
-        };
-        let steam_status_color = if detected_steam.is_some() {
-            Color::from_rgb(0.663, 0.863, 0.800)
-        } else {
-            theme::TEXT_MUTED
+                })
+                .on_press(msg)
+                .into()
         };
 
-        let mut steam_col = column![
-            row![
-                checkbox("Steam", app.config.steam.enabled).on_toggle(Message::ToggleSteam),
-                Space::with_width(Length::Fill),
-                text(steam_status).size(11.5).color(steam_status_color),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(8);
-
-        if app.config.steam.enabled {
-            let api_status = if app.config.steam.web_api_key.trim().is_empty() {
-                i18n::t(
-                    lang,
-                    "Optional: set Web API key to include uninstalled owned games",
-                    "Opzionale: imposta chiave Web API per includere giochi posseduti non installati",
-                )
-            } else {
-                i18n::t(lang, "Web API key configured", "Chiave Web API configurata")
+        let linked_badge = |count: usize| -> Element<'_, Message> {
+            let lbl = match lang {
+                Lang::En if count > 0 => format!("Linked · {count}"),
+                Lang::En => "Linked".to_string(),
+                Lang::It if count > 0 => format!("Collegato · {count}"),
+                Lang::It => "Collegato".to_string(),
             };
-            steam_col = steam_col.push(
-                row![
-                    button(
-                        text(i18n::t(lang, "Browse folder", "Sfoglia cartella"))
-                            .size(12)
-                            .font(theme::font_semibold()),
-                    )
-                    .padding([6, 12])
-                    .style(move |_, _| theme::card_button_style(false, false, preset))
-                    .on_press(Message::BrowseSteamFolder),
-                    button(
-                        text(i18n::t(lang, "Steam Web API key", "Chiave Web API Steam"))
-                            .size(12)
-                            .font(theme::font_semibold()),
-                    )
-                    .padding([6, 12])
-                    .style(move |_, _| theme::card_button_style(false, false, preset))
-                    .on_press(Message::OpenKeyboard(KeyboardTarget::SteamApiKey)),
-                    text(api_status).size(11.5).color(theme::TEXT_MUTED),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
-        }
-
-        let steam_box = container(steam_col)
-            .width(Length::Fill)
-            .padding([12, 14])
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
+            button(
+                container(
+                    text(lbl)
+                        .size(11.5)
+                        .font(theme::font_bold())
+                        .wrapping(Wrapping::None)
+                        .color(Color::from_rgb(0.663, 0.863, 0.800)),
+                )
+                .height(Length::Fixed(30.0))
+                .center_y(30.0),
+            )
+            .height(Length::Fixed(30.0))
+            .padding([0, 12])
+            .style(|_, _| button::Style {
+                background: Some(Background::Color(Color::from_rgba(0.663, 0.863, 0.800, 0.14))),
                 border: Border {
-                    radius: 12.0.into(),
+                    radius: 999.0.into(),
                     width: 1.0,
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.09),
+                    color: Color::from_rgba(0.663, 0.863, 0.800, 0.45),
                 },
                 ..Default::default()
-            });
-
-        let store_pill = |label: &'static str, active: bool, msg: Message| {
-            button(
-                text(label)
-                    .size(12)
-                    .font(theme::font_bold())
-                    .color(if active {
-                        Color::WHITE
-                    } else {
-                        theme::TEXT_MUTED
-                    }),
-            )
-            .padding([7, 13])
-            .style(move |_, _| theme::card_button_style(active, false, preset))
-            .on_press(msg)
+            })
+            .into()
         };
 
-        let mut stores_col = column![
-            text(i18n::t(
-                lang,
-                "Select any other PC launchers you use:",
-                "Seleziona gli altri launcher PC che usi:",
-            ))
-            .size(12.5)
-            .font(theme::font_semibold())
-            .color(Color::WHITE),
-            row![
-                store_pill(
-                    "Epic Games",
-                    app.config.stores.epic,
-                    Message::ToggleEpic(!app.config.stores.epic),
-                ),
-                store_pill(
-                    "GOG",
-                    app.config.stores.gog,
-                    Message::ToggleGog(!app.config.stores.gog),
-                ),
-                store_pill(
-                    "Ubisoft",
-                    app.config.stores.ubisoft,
-                    Message::ToggleUbisoft(!app.config.stores.ubisoft),
-                ),
-                store_pill(
-                    "EA App",
-                    app.config.stores.ea,
-                    Message::ToggleEa(!app.config.stores.ea),
-                ),
-                store_pill(
-                    "Xbox",
-                    app.config.stores.xbox,
-                    Message::ToggleXbox(!app.config.stores.xbox),
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(8);
-
-        if app.config.stores.epic {
-            let epic_lbl = if app.epic_connected {
-                i18n::t(lang, "Epic linked via Legendary", "Epic collegato via Legendary")
+        let detected_steam = scanners::steam::resolve_steam_path(&app.config.steam);
+        let steam_card = acct_card(
+            0,
+            "Steam",
+            if detected_steam.is_some() {
+                i18n::t(lang, "Detected on this PC", "Rilevato su questo PC").to_string()
             } else {
-                i18n::t(
-                    lang,
-                    "Optional: link Epic via Legendary (experimental)",
-                    "Opzionale: collega Epic via Legendary (sperimentale)",
-                )
-            };
-            stores_col = stores_col.push(
-                row![
-                    button(
-                        text(i18n::t(
-                            lang,
-                            "Connect Epic (Legendary)",
-                            "Collega Epic (Legendary)",
-                        ))
-                        .size(12)
-                        .font(theme::font_semibold()),
-                    )
-                    .padding([6, 12])
-                    .style(move |_, _| theme::card_button_style(false, false, preset))
-                    .on_press(Message::ConnectEpicLegendary),
-                    text(epic_lbl).size(11.5).color(if app.epic_connected {
-                        Color::from_rgb(0.663, 0.863, 0.800)
-                    } else {
-                        theme::TEXT_MUTED
-                    }),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
-        }
-
-        stores_col = stores_col.push(
-            text(i18n::t(
-                lang,
-                "Non-Steam stores currently scan locally installed games only.",
-                "Gli store non-Steam scansionano solo i giochi installati in locale.",
-            ))
-            .size(11.5)
-            .color(theme::TEXT_MUTED),
+                i18n::t(lang, "Browse folder or link account", "Seleziona cartella o account")
+                    .to_string()
+            },
+            detected_steam.is_some(),
+            wiz_btn(
+                i18n::t(lang, "CONNECT", "COLLEGA").to_string(),
+                None,
+                true,
+                false,
+                Message::ConnectSteamBrowser,
+            ),
         );
 
-        let stores_box = container(stores_col)
-            .width(Length::Fill)
-            .padding([12, 14])
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
-                border: Border {
-                    radius: 12.0.into(),
-                    width: 1.0,
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.09),
-                },
-                ..Default::default()
-            });
+        let epic_card = acct_card(
+            1,
+            "Epic Games",
+            if app.epic_connected {
+                match lang {
+                    Lang::En => format!("{} owned games synced", app.epic_owned_count),
+                    Lang::It => format!("{} giochi Epic sincronizzati", app.epic_owned_count),
+                }
+            } else {
+                i18n::t(lang, "Sync owned Epic library", "Sincronizza libreria Epic").to_string()
+            },
+            app.epic_connected,
+            if app.epic_connected {
+                linked_badge(app.epic_owned_count)
+            } else {
+                wiz_btn(
+                    i18n::t(lang, "CONNECT", "COLLEGA").to_string(),
+                    None,
+                    true,
+                    false,
+                    Message::OpenStoreAuth(StoreAuthProvider::Epic),
+                )
+            },
+        );
 
-        let emu_toggle = checkbox(
+        let gog_card = acct_card(
+            2,
+            "GOG Galaxy",
+            if app.gog_connected {
+                match lang {
+                    Lang::En => format!("{} owned GOG games synced", app.gog_owned_count),
+                    Lang::It => format!("{} giochi GOG sincronizzati", app.gog_owned_count),
+                }
+            } else {
+                i18n::t(lang, "Sync owned GOG library", "Sincronizza libreria GOG").to_string()
+            },
+            app.gog_connected,
+            if app.gog_connected {
+                linked_badge(app.gog_owned_count)
+            } else {
+                wiz_btn(
+                    i18n::t(lang, "CONNECT", "COLLEGA").to_string(),
+                    None,
+                    true,
+                    false,
+                    Message::OpenStoreAuth(StoreAuthProvider::Gog),
+                )
+            },
+        );
+
+        let xbox_card = acct_card(
+            3,
+            "Xbox / Game Pass",
+            if app.config.stores.xbox {
+                i18n::t(lang, "Installed PC titles enabled", "Titoli PC installati attivi")
+                    .to_string()
+            } else {
+                i18n::t(lang, "Xbox App scan disabled", "Scansione Xbox disattivata")
+                    .to_string()
+            },
+            false,
+            small_toggle(app.config.stores.xbox, Message::ToggleXbox(!app.config.stores.xbox)),
+        );
+
+        let ubi_ea_card = acct_card(
+            4,
+            "Ubisoft & EA App",
             i18n::t(
                 lang,
-                "Auto-detect installed emulators & ROM folders",
-                "Rileva automaticamente emulatori e cartelle ROM",
+                "Scan installed + Playnite/Galaxy DB",
+                "Cache locali + Playnite o Galaxy DB",
+            )
+            .to_string(),
+            app.ubisoft_owned_count + app.ea_owned_count > 0,
+            wiz_btn(
+                i18n::t(lang, "IMPORT", "IMPORTA").to_string(),
+                None,
+                false,
+                false,
+                Message::OpenImportStores,
             ),
+        );
+
+        let emu_card = acct_card(
+            5,
+            i18n::t(lang, "Console Emulators", "Emulatori Console"),
+            i18n::t(
+                lang,
+                "Auto-detect on next step",
+                "Rilevamento automatico al passo 3",
+            )
+            .to_string(),
             app.config.emulators.auto_detect,
-        )
-        .on_toggle(Message::ToggleAutoEmulators);
+            small_toggle(
+                app.config.emulators.auto_detect,
+                Message::ToggleAutoEmulators(!app.config.emulators.auto_detect),
+            ),
+        );
+
+        let grid = column![
+            row![steam_card, epic_card].spacing(12),
+            row![gog_card, xbox_card].spacing(12),
+            row![ubi_ea_card, emu_card].spacing(12),
+        ]
+        .spacing(12);
 
         let footer = row![
-            button(
-                text(i18n::t(lang, "‹ Back", "‹ Indietro"))
-                    .size(12.5)
-                    .font(theme::font_bold())
-                    .color(Color::from_rgb(0.84, 0.80, 0.90)),
-            )
-            .padding([8, 15])
-            .style(|_, status| {
-                let hov = matches!(status, iced::widget::button::Status::Hovered);
-                button::Style {
-                    background: Some(Background::Color(if hov {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-                    } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.06)
-                    })),
-                    text_color: Color::WHITE,
-                    border: Border {
-                        radius: 999.0.into(),
-                        width: 1.0,
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
-                    },
-                    ..Default::default()
-                }
-            })
-            .on_press(Message::OnboardingSetStep(0)),
+            wiz_btn(
+                i18n::t(lang, "BACK", "INDIETRO").to_string(),
+                Some((
+                    prompts::PromptBtn::Back,
+                    Color::from_rgb(0.992, 0.643, 0.686),
+                )),
+                false,
+                false,
+                Message::OnboardingSetStep(0),
+            ),
             Space::with_width(Length::Fill),
-            button(
-                text(i18n::t(
-                    lang,
-                    "Next: Scan Other Games & Emulators ›",
-                    "Avanti: Cerca Giochi ed Emulatori ›",
-                ))
-                .size(13)
-                .font(theme::font_bold())
-                .color(Color::from_rgb(0.10, 0.08, 0.14)),
-            )
-            .padding([9, 20])
-            .style(move |_, status| {
-                let hov = matches!(status, iced::widget::button::Status::Hovered);
-                button::Style {
-                    background: Some(Background::Color(if hov {
-                        pal.accent_bright
-                    } else {
-                        Color::from_rgba(
-                            pal.accent_bright.r,
-                            pal.accent_bright.g,
-                            pal.accent_bright.b,
-                            0.90,
-                        )
-                    })),
-                    text_color: Color::from_rgb(0.10, 0.08, 0.14),
-                    border: Border {
-                        radius: 999.0.into(),
-                        width: 1.0,
-                        color: Color::WHITE,
-                    },
-                    ..Default::default()
-                }
-            })
-            .on_press(Message::OnboardingSetStep(2)),
+            prompts::pair(
+                app.controller_brand,
+                prompts::PromptBtn::X,
+                i18n::t(lang, "Select / Toggle", "Seleziona"),
+                Color::from_rgb(0.490, 0.827, 0.988),
+                12.5,
+            ),
+            Space::with_width(Length::Fill),
+            wiz_btn(
+                i18n::t(lang, "SCAN MY PC", "CERCA GIOCHI").to_string(),
+                Some((
+                    prompts::PromptBtn::Confirm,
+                    Color::from_rgb(0.494, 0.886, 0.722),
+                )),
+                true,
+                false,
+                Message::OnboardingSetStep(2),
+            ),
         ]
         .align_y(Alignment::Center);
 
-        column![steam_box, stores_box, emu_toggle, Space::with_height(2), footer]
-            .spacing(12)
-            .into()
+        column![stepper, head, grid, footer].spacing(16).into()
     } else {
-        let checklist = render_pc_scan_list(app, 320.0);
+        let header_row = row![
+            column![
+                text(i18n::t(
+                    lang,
+                    "Found Standalone Games & Emulators",
+                    "Giochi Autonomi ed Emulatori Rilevati",
+                ))
+                .size(24)
+                .font(theme::font_bold())
+                .color(Color::WHITE),
+                text(i18n::t(
+                    lang,
+                    "Select what to import into Gameshelf. Covers, wallpapers, and game info download automatically.",
+                    "Scegli cosa importare in Gameshelf. Copertine, sfondi e informazioni verranno scaricati in automatico.",
+                ))
+                .size(13.5)
+                .color(theme::TEXT_MUTED),
+            ]
+            .spacing(5)
+            .width(Length::Fill),
+            wiz_btn(
+                i18n::t(lang, "RESCAN", "RICERCA").to_string(),
+                Some((
+                    prompts::PromptBtn::Y,
+                    Color::from_rgb(0.988, 0.827, 0.302),
+                )),
+                false,
+                false,
+                Message::StartPcScan,
+            ),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+
+        let checklist = render_pc_scan_list(app, 290.0);
         let selected_count = app.pc_scan_results.iter().filter(|c| c.selected).count();
         let finish_label = if selected_count > 0 {
             match lang {
-                Lang::En => format!("Finish & Import ({selected_count})"),
-                Lang::It => format!("Fine e Importa ({selected_count})"),
+                Lang::En => format!("IMPORT {selected_count} SELECTED & FINISH"),
+                Lang::It => format!("IMPORTA ({selected_count}) E FINE"),
             }
         } else {
             i18n::t(
                 lang,
-                "Finish & Scan Library",
-                "Fine e Scansiona Libreria",
+                "FINISH & SCAN LIBRARY",
+                "FINE E SCANSIONA LIBRERIA",
             )
             .to_string()
         };
 
         let footer = row![
-            button(
-                text(i18n::t(lang, "‹ Back", "‹ Indietro"))
-                    .size(12.5)
-                    .font(theme::font_bold())
-                    .color(Color::from_rgb(0.84, 0.80, 0.90)),
-            )
-            .padding([8, 15])
-            .style(move |_, _| theme::card_button_style(false, false, preset))
-            .on_press(Message::OnboardingSetStep(1)),
-            button(
-                text(i18n::t(lang, "RESCAN PC", "RICERCA SUL PC"))
-                    .size(12.5)
-                    .font(theme::font_bold()),
-            )
-            .padding([8, 14])
-            .style(move |_, _| theme::card_button_style(false, false, preset))
-            .on_press(Message::StartPcScan),
+            wiz_btn(
+                i18n::t(lang, "BACK", "INDIETRO").to_string(),
+                Some((
+                    prompts::PromptBtn::Back,
+                    Color::from_rgb(0.992, 0.643, 0.686),
+                )),
+                false,
+                false,
+                Message::OnboardingSetStep(1),
+            ),
             Space::with_width(Length::Fill),
-            button(
-                text(finish_label)
-                    .size(13)
-                    .font(theme::font_bold())
-                    .color(Color::from_rgb(0.10, 0.08, 0.14)),
-            )
-            .padding([9, 20])
-            .style(move |_, status| {
-                let hov = matches!(status, iced::widget::button::Status::Hovered);
-                button::Style {
-                    background: Some(Background::Color(if hov {
-                        pal.accent_bright
-                    } else {
-                        Color::from_rgba(
-                            pal.accent_bright.r,
-                            pal.accent_bright.g,
-                            pal.accent_bright.b,
-                            0.90,
-                        )
-                    })),
-                    text_color: Color::from_rgb(0.10, 0.08, 0.14),
-                    border: Border {
-                        radius: 999.0.into(),
-                        width: 1.0,
-                        color: Color::WHITE,
-                    },
-                    ..Default::default()
-                }
-            })
-            .on_press(Message::OnboardingFinish),
+            wiz_btn(
+                finish_label,
+                Some((
+                    prompts::PromptBtn::Confirm,
+                    Color::from_rgb(0.663, 0.863, 0.800),
+                )),
+                false,
+                true,
+                Message::OnboardingFinish,
+            ),
         ]
-        .spacing(8)
         .align_y(Alignment::Center);
 
-        column![checklist, Space::with_height(2), footer]
-            .spacing(12)
+        column![stepper, header_row, checklist, footer]
+            .spacing(16)
             .into()
     };
 
-    let card_w = if step == 2 {
-        (app.window_size.width * 0.90).min(780.0)
-    } else {
-        (app.window_size.width * 0.88).min(640.0)
-    };
+    let card_w = (app.window_size.width * 0.90).min(900.0);
 
     let card = mouse_area(
-        container(
-            column![
-                step_badge,
-                text(title).size(22).font(theme::font_bold()).color(Color::WHITE),
-                body,
-            ]
-            .spacing(10),
-        )
-        .width(card_w)
-        .padding([24, 26])
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.118, 0.094, 0.161))),
-            border: Border {
-                radius: 20.0.into(),
-                width: 1.4,
-                color: Color::from_rgba(0.663, 0.863, 0.800, 0.42),
-            },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.78),
-                offset: Vector::new(0.0, 16.0),
-                blur_radius: 40.0,
-            },
-            ..Default::default()
-        }),
+        container(body)
+            .width(card_w)
+            .padding([28, 32])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.102, 0.082, 0.141))),
+                border: Border {
+                    radius: 22.0.into(),
+                    width: 1.5,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.78),
+                    offset: Vector::new(0.0, 22.0),
+                    blur_radius: 56.0,
+                },
+                ..Default::default()
+            }),
     )
     .on_press(Message::Noop);
 
@@ -569,7 +708,7 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
             .center_x(Length::Fill)
             .center_y(Length::Fill)
             .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.03, 0.02, 0.05, 0.78))),
+                background: Some(Background::Color(Color::from_rgb(0.071, 0.059, 0.098))),
                 ..Default::default()
             }),
     )

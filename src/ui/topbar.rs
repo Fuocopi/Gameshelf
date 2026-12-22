@@ -1,4 +1,3 @@
-use crate::i18n;
 use crate::icons;
 use crate::model::{
     ActiveModal, AppearanceConfig, ClockDateMode, ClockPosition, ClockSize, ClockStyle, Lang,
@@ -279,12 +278,10 @@ pub fn render_clock_widget<'a>(
     }
 }
 
-fn utility_pill<'a>(
+fn utility_icon_pill<'a>(
     icon: svg::Handle,
-    label: &'a str,
     btn: PromptBtn,
     active: bool,
-    bar_font: f32,
     app: &GameshelfApp,
     msg: Message,
 ) -> Element<'a, Message> {
@@ -292,18 +289,24 @@ fn utility_pill<'a>(
     let shell_style = theme::bar_shell_style(active, app.config.appearance.accent);
 
     button(
-        row![
-            svg(icon).width(18).height(18),
-            text(label)
-                .size(bar_font)
-                .font(theme::font_bold())
-                .wrapping(iced::widget::text::Wrapping::None),
-            prompts::btn_text(app.controller_brand, btn, pal.accent_bright, 13.0),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        container(
+            row![
+                svg(icon).width(17).height(17),
+                prompts::btn_text(
+                    app.controller_brand,
+                    btn,
+                    pal.accent_bright,
+                    12.0,
+                ),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(42.0))
+        .center_y(42.0),
     )
-    .padding([14, 18])
+    .height(Length::Fixed(42.0))
+    .padding([0, 14])
     .style(move |_, status| {
         let hovered = matches!(status, iced::widget::button::Status::Hovered);
         button::Style {
@@ -349,8 +352,9 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
     let preset = app.config.appearance.accent;
     let pal = theme::palette(preset);
 
+    let downloads_active = matches!(app.active_modal, ActiveModal::Downloads);
     let lib_active = app.top_bar_focus == TopBarFocus::Library
-        && !matches!(app.active_modal, ActiveModal::Studio(_));
+        && !matches!(app.active_modal, ActiveModal::Studio(_) | ActiveModal::Downloads);
     let tools_active = app.top_bar_focus == TopBarFocus::Tools
         || matches!(app.active_modal, ActiveModal::Studio(_));
     let search_active =
@@ -372,13 +376,11 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
     let bar_pad = if many_shelves { [9, 13] } else { [10, 20] };
     let reveal = app.bar_reveal_t.clamp(0.0, 1.0);
 
-    // Left Search pill (uses View / left-center button, matching left position)
-    let search_pill = utility_pill(
+    // Top-left T4 compact utility icons: Search (View) + Settings (Menu)
+    let search_pill = utility_icon_pill(
         icons::search_icon(),
-        i18n::t(lang, "Search", "Cerca"),
         PromptBtn::View,
         search_active,
-        bar_font,
         app,
         Message::OpenSearch,
     );
@@ -390,7 +392,7 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
             crate::model::Lang::En => shelf.name_en.as_str(),
             crate::model::Lang::It => shelf.name_it.as_str(),
         };
-        let is_selected = idx == app.active_shelf_idx;
+        let is_selected = idx == app.active_shelf_idx && !downloads_active;
         let tab_btn = button(
             text(label)
                 .size(bar_font)
@@ -414,7 +416,7 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
                 ))
                 .style(|_, _| theme::invisible_scrollable_style()),
         )
-        .max_width((app.window_size.width - 460.0).max(240.0))
+        .max_width((app.window_size.width - 430.0).max(240.0))
         .into()
     } else {
         lib_tabs.into()
@@ -441,18 +443,15 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
             s
         });
 
-    // Right Settings pill (uses Menu / right-center button, matching right position)
     let settings_msg = if matches!(app.active_modal, ActiveModal::Studio(_)) {
         Message::ToggleTopBars
     } else {
         Message::SelectTool(StudioTab::Settings)
     };
-    let settings_pill = utility_pill(
+    let settings_pill = utility_icon_pill(
         icons::settings_icon(),
-        i18n::t(lang, "Settings", "Impostazioni"),
         PromptBtn::Menu,
         tools_active,
-        bar_font,
         app,
         settings_msg,
     );
@@ -460,12 +459,100 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
     let clock_el = || render_clock_widget(&app.config.appearance, lang, app.wave_time);
     let left_badge: Element<'_, Message> =
         if app.config.appearance.show_clock && app.config.appearance.clock_position == ClockPosition::TopLeft {
-            clock_el()
+            row![clock_el(), search_pill, settings_pill]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
         } else {
-            Space::with_width(0).into()
+            row![search_pill, settings_pill]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
         };
 
-    // Unified T2 top-right glass capsule ([ Clock | ⏻ BackKey ] or [ ⏻ BackKey ], height 40px)
+    // Compact T4+T3 Downloads progress chip inside right capsule (no "DL" text)
+    let dl_total =
+        app.active_downloads.len() + app.config.ui.pending_launcher_installs.len();
+    let (sum_done, sum_need) = app.active_downloads.iter().fold((0u64, 0u64), |acc, d| {
+        (acc.0.saturating_add(d.bytes_downloaded), acc.1.saturating_add(d.bytes_to_download))
+    });
+    let overall_pct = if sum_need > 0 {
+        ((sum_done as f64 / sum_need as f64) * 100.0).floor().clamp(0.0, 100.0) as u32
+    } else {
+        0
+    };
+    let dl_chip_row: Element<'_, Message> = if dl_total > 0 {
+        let lbl = if sum_need==0 || app.active_downloads.iter().any(|d|d.bytes_to_download==0) {
+            format!("{dl_total}")
+        } else if dl_total > 1 {
+            format!("{overall_pct}% · {dl_total}")
+        } else {
+            format!("{}%", crate::downloads::percent(sum_done, sum_need))
+        };
+        row![
+            svg(icons::download_icon()).width(14).height(14),
+            text(lbl)
+                .size(12.5)
+                .font(theme::font_bold())
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(if downloads_active {
+                    Color::WHITE
+                } else {
+                    Color::from_rgb(0.663, 0.863, 0.800)
+                }),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        row![
+            svg(icons::download_icon()).width(14).height(14),
+            prompts::btn_text(app.controller_brand, PromptBtn::Downloads, pal.accent_bright, 12.0),
+        ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+    };
+
+    let dl_chip = button(
+        container(dl_chip_row)
+            .height(Length::Fixed(32.0))
+            .center_y(32.0),
+    )
+    .height(Length::Fixed(32.0))
+    .padding([0, if dl_total > 0 { 11 } else { 9 }])
+    .style(move |_, status| {
+        let hov = matches!(status, iced::widget::button::Status::Hovered);
+        button::Style {
+            background: Some(Background::Color(if downloads_active {
+                pal.bar_fill
+            } else if dl_total > 0 {
+                Color::from_rgba(0.663, 0.863, 0.800, if hov { 0.24 } else { 0.14 })
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, if hov { 0.12 } else { 0.05 })
+            })),
+            text_color: Color::WHITE,
+            border: Border {
+                radius: 999.0.into(),
+                width: if downloads_active { 1.8 } else { 1.0 },
+                color: if downloads_active || hov {
+                    Color::WHITE
+                } else if dl_total > 0 {
+                    Color::from_rgba(0.663, 0.863, 0.800, 0.45)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                },
+            },
+            ..Default::default()
+        }
+    })
+    .on_press(if downloads_active {
+        Message::CloseDownloads
+    } else {
+        Message::OpenDownloads
+    });
+
+    // Unified T2 top-right glass capsule ([ DownloadsChip | Clock | ⏻ BackKey ], height 40px)
     let power_trigger = button(
         container(
             row![
@@ -474,7 +561,7 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
                     app.controller_brand,
                     PromptBtn::Back,
                     Color::from_rgb(0.976, 0.565, 0.635),
-                    11.5,
+                    12.0,
                 ),
             ]
             .spacing(6)
@@ -506,15 +593,20 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
     let show_top_right_clock =
         app.config.appearance.show_clock && app.config.appearance.clock_position == ClockPosition::TopRight;
 
+    let divider = || {
+        container(Space::with_width(1.0).height(18.0)).style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14))),
+            ..Default::default()
+        })
+    };
+
     let right_capsule_inner: Element<'_, Message> = if show_top_right_clock {
         let now_local = chrono::Local::now();
         let clk_str = format_clock_display(&app.config.appearance, lang, &now_local);
         let single_line = clk_str.replace('\n', " · ");
-        let divider = container(Space::with_width(1.0).height(18.0)).style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14))),
-            ..Default::default()
-        });
         row![
+            dl_chip,
+            divider(),
             container(
                 text(single_line)
                     .size(13.5)
@@ -523,21 +615,24 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
             )
             .height(Length::Fixed(38.0))
             .center_y(38.0)
-            .padding([0, 12]),
-            divider,
+            .padding([0, 10]),
+            divider(),
             power_trigger,
         ]
-        .spacing(2)
+        .spacing(4)
         .align_y(Alignment::Center)
         .into()
     } else {
-        power_trigger.into()
+        row![dl_chip, divider(), power_trigger]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
     };
 
     let right_badge: Element<'_, Message> = container(right_capsule_inner)
         .height(Length::Fixed(40.0))
         .center_y(40.0)
-        .padding([0, 3])
+        .padding([0, 4])
         .style(move |_| container::Style {
             background: Some(Background::Color(Color::from_rgba(0.086, 0.071, 0.129, 0.86))),
             border: Border {
@@ -549,7 +644,7 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         })
         .into();
 
-    let center_cluster = row![search_pill, lib_pill, settings_pill]
+    let center_cluster = row![lib_pill]
         .spacing(12)
         .align_y(Alignment::Center);
 

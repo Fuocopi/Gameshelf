@@ -278,10 +278,8 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
 
     let ribbon_h = (base_h * focus_mult + 36.0).ceil();
     let max_offset = (((app.window_size.width * 0.5) / stride.max(1.0)).ceil() as isize + 1).clamp(3, 8);
-    let ach_summary = app.active_achievements.as_ref().filter(|_| {
-        app.loading_achievements_for.as_deref() == Some(selected_game.id.as_str())
-            || selected_game.source == crate::model::GameSource::Steam
-    });
+    let ach_summary = app.active_achievements.as_ref()
+        .filter(|_| app.achievements_match(&selected_game.id));
 
     let mut ribbon_items: Vec<RibbonItem<'_, Message>> =
         Vec::with_capacity((max_offset * 2 + 1) as usize);
@@ -412,19 +410,27 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         let total_inner_w = w;
         let x_offset = base_x_offset;
 
+        // Match rendered container corner radius 1:1 with pre-rounded bitmap radius so corners never bleed
+        let inner_radius = (radius * (w / 280.0)).clamp(4.0, w * 0.42);
         let inner_card: Element<'_, Message> = container(cover_el)
             .width(w)
             .height(h)
             .style(move |_| container::Style {
-                background: if has_img {
-                    None
+                background: Some(Background::Color(if has_img {
+                    Color::from_rgb(0.075, 0.059, 0.102)
                 } else {
-                    Some(Background::Color(Color::from_rgb(0.11, 0.09, 0.14)))
-                },
+                    Color::from_rgb(0.11, 0.09, 0.14)
+                })),
                 border: Border {
-                    radius: card_radius.into(),
+                    radius: inner_radius.into(),
                     width: 0.0,
                     color: Color::TRANSPARENT,
+                },
+                // Cast drop shadow from the opaque rounded inner card (never from a transparent outer frame)
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.28 + 0.36 * focus_t),
+                    offset: Vector::new(0.0, 8.0 + 10.0 * focus_t),
+                    blur_radius: 14.0 + 18.0 * focus_t,
                 },
                 ..Default::default()
             })
@@ -435,16 +441,16 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
             .width(total_inner_w + collar * 2.0)
             .height(h + collar * 2.0)
             .style(move |_| match outline_style {
-                // O2 — Apple Liquid Glass Specular Bezel
+                // O2 — Apple Liquid Glass Specular Bezel (outer rim only; opaque inner_card prevents corner bleed)
                 CoverOutlineStyle::LiquidGlassBezel => container::Style {
                     background: Some(Background::Color(Color::from_rgba(
                         0.96,
                         0.93,
                         1.0,
-                        0.04 + focus_t * if center_focused { 0.16 } else { 0.08 },
+                        0.03 + focus_t * if center_focused { 0.14 } else { 0.07 },
                     ))),
                     border: Border {
-                        radius: (card_radius + collar).into(),
+                        radius: (inner_radius + collar).into(),
                         width: 1.0 + focus_t * 0.5,
                         color: Color::from_rgba(
                             0.88 + (pal.accent_bright.r - 0.88) * focus_t,
@@ -453,18 +459,14 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
                             0.14 + focus_t * if center_focused { 0.62 } else { 0.34 },
                         ),
                     },
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.32 + 0.42 * focus_t),
-                        offset: Vector::new(0.0, 10.0 + 12.0 * focus_t),
-                        blur_radius: 16.0 + 22.0 * focus_t,
-                    },
+                    shadow: Shadow::default(),
                     ..Default::default()
                 },
-                // O1 — Boxshelf Floating Offset Rim
+                // O1 — Boxshelf Floating Offset Rim (no shadow on transparent container -> zero dark band artifacts)
                 CoverOutlineStyle::BoxshelfOffsetRim => container::Style {
                     background: None,
                     border: Border {
-                        radius: (card_radius + collar).into(),
+                        radius: (inner_radius + collar).into(),
                         width: if focus_t > 0.25 { 2.2 * focus_t } else { 0.0 },
                         color: if focus_t > 0.25 {
                             Color::from_rgba(
@@ -477,11 +479,7 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
                             Color::TRANSPARENT
                         },
                     },
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.28 + 0.38 * focus_t),
-                        offset: Vector::new(0.0, 8.0 + 12.0 * focus_t),
-                        blur_radius: 14.0 + 20.0 * focus_t,
-                    },
+                    shadow: Shadow::default(),
                     ..Default::default()
                 },
             });
@@ -537,13 +535,13 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
         .unwrap_or_else(|| {
             format!(
                 "{source_upper}  ·  {}",
-                if selected_game.installed {
-                    i18n::t(lang, "INSTALLED", "INSTALLATO")
-                } else {
-                    i18n::t(lang, "OWNED", "POSSEDUTO")
-                }
+                crate::providers::status_text(selected_game,lang).to_uppercase()
             )
         });
+
+    let eyebrow_detail=if crate::providers::evidence(selected_game)==crate::provider_core::Evidence::MissingPath {
+        crate::providers::status_text(selected_game,lang).to_uppercase()
+    }else{eyebrow_detail};
 
     let title_stack = column![
         text(eyebrow_detail)

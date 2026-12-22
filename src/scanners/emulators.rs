@@ -11,7 +11,6 @@ pub struct EmuProfile {
     pub short_code: &'static str,
     pub exe_names: &'static [&'static str],
     pub rom_exts: &'static [&'static str],
-    pub rom_folder_hints: &'static [&'static str],
     pub args_template: &'static str,
 }
 
@@ -30,7 +29,6 @@ pub const PROFILES: &[EmuProfile] = &[
             "sudachi.exe",
         ],
         rom_exts: &["nsp", "xci", "nca", "nro"],
-        rom_folder_hints: &["Switch", "Switch Games", "ROMS\\Switch", "NSW"],
         args_template: "-f -g \"{rom}\"",
     },
     EmuProfile {
@@ -39,7 +37,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "WIIU",
         exe_names: &["cemu.exe"],
         rom_exts: &["wua", "wux", "wud", "rpx"],
-        rom_folder_hints: &["WiiU", "Wii U", "ROMS\\WiiU", "ROMS\\Wii U"],
         args_template: "-f -g \"{rom}\"",
     },
     EmuProfile {
@@ -48,7 +45,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "GC",
         exe_names: &["dolphin.exe"],
         rom_exts: &["iso", "rvz", "gcz", "wbfs", "ciso", "wad"],
-        rom_folder_hints: &["GameCube", "Wii", "ROMS\\GameCube", "ROMS\\Wii", "GC"],
         args_template: "-b -e \"{rom}\"",
     },
     EmuProfile {
@@ -61,8 +57,7 @@ pub const PROFILES: &[EmuProfile] = &[
             "duckstation-nogui-x64-releaseltcg.exe",
             "duckstation.exe",
         ],
-        rom_exts: &["chd", "cue", "m3u", "pbp", "bin", "iso"],
-        rom_folder_hints: &["PS1", "PSX", "ROMS\\PS1", "ROMS\\PSX"],
+        rom_exts: &["chd", "cue", "m3u", "m3u8", "pbp", "bin", "iso"],
         args_template: "-fullscreen -- \"{rom}\"",
     },
     EmuProfile {
@@ -71,7 +66,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "PS2",
         exe_names: &["pcsx2-qt.exe", "pcsx2-qtx64.exe", "pcsx2.exe"],
         rom_exts: &["iso", "chd", "cso", "gz", "bin"],
-        rom_folder_hints: &["PS2", "ROMS\\PS2"],
         args_template: "-fullscreen -nogui -batch -- \"{rom}\"",
     },
     EmuProfile {
@@ -80,7 +74,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "PS3",
         exe_names: &["rpcs3.exe"],
         rom_exts: &["bin", "iso"],
-        rom_folder_hints: &["PS3", "ROMS\\PS3"],
         args_template: "--no-gui \"{rom}\"",
     },
     EmuProfile {
@@ -89,7 +82,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "PSP",
         exe_names: &["ppssppwindows64.exe", "ppssppwindows.exe"],
         rom_exts: &["iso", "cso", "chd", "pbp"],
-        rom_folder_hints: &["PSP", "ROMS\\PSP"],
         args_template: "--fullscreen \"{rom}\"",
     },
     EmuProfile {
@@ -98,7 +90,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "3DS",
         exe_names: &["azahar.exe", "citra-qt.exe", "lime3ds.exe", "mandarine.exe"],
         rom_exts: &["3ds", "cci", "cia", "cxi"],
-        rom_folder_hints: &["3DS", "N3DS", "ROMS\\3DS"],
         args_template: "-f \"{rom}\"",
     },
     EmuProfile {
@@ -107,7 +98,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "NDS",
         exe_names: &["melonds.exe", "desmume.exe", "desmume_x64.exe"],
         rom_exts: &["nds", "dsi", "zip"],
-        rom_folder_hints: &["NDS", "DS", "ROMS\\NDS", "ROMS\\DS"],
         args_template: "\"{rom}\"",
     },
     EmuProfile {
@@ -116,7 +106,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "GBA",
         exe_names: &["mgba.exe", "visualboyadvance-m.exe", "vbam.exe"],
         rom_exts: &["gba", "gbc", "gb", "zip"],
-        rom_folder_hints: &["GBA", "GBC", "GB", "ROMS\\GBA", "ROMS\\GB"],
         args_template: "-f \"{rom}\"",
     },
     EmuProfile {
@@ -125,7 +114,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "N64",
         exe_names: &["rmg.exe", "simple64.exe", "project64.exe"],
         rom_exts: &["z64", "n64", "v64", "zip"],
-        rom_folder_hints: &["N64", "ROMS\\N64"],
         args_template: "\"{rom}\"",
     },
     EmuProfile {
@@ -134,7 +122,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "SNES",
         exe_names: &["snes9x-x64.exe", "snes9x.exe", "bsnes.exe", "ares.exe"],
         rom_exts: &["sfc", "smc", "fig", "zip"],
-        rom_folder_hints: &["SNES", "SFC", "ROMS\\SNES"],
         args_template: "-fullscreen \"{rom}\"",
     },
     EmuProfile {
@@ -143,7 +130,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "NES",
         exe_names: &["mesen.exe", "fceux.exe", "fceux64.exe"],
         rom_exts: &["nes", "unf", "fds", "zip"],
-        rom_folder_hints: &["NES", "ROMS\\NES"],
         args_template: "\"{rom}\"",
     },
     EmuProfile {
@@ -152,7 +138,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "DC",
         exe_names: &["flycast.exe", "redream.exe"],
         rom_exts: &["chd", "cdi", "gdi", "cue"],
-        rom_folder_hints: &["Dreamcast", "DC", "ROMS\\Dreamcast"],
         args_template: "\"{rom}\"",
     },
     EmuProfile {
@@ -161,7 +146,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "VITA",
         exe_names: &["vita3k.exe"],
         rom_exts: &["vpk", "zip"],
-        rom_folder_hints: &["Vita", "PSVita", "ROMS\\Vita"],
         args_template: "--fullscreen \"{rom}\"",
     },
     EmuProfile {
@@ -170,7 +154,6 @@ pub const PROFILES: &[EmuProfile] = &[
         short_code: "X360",
         exe_names: &["xenia.exe", "xenia_canary.exe"],
         rom_exts: &["iso", "xex", "zar"],
-        rom_folder_hints: &["Xbox360", "Xbox 360", "X360", "ROMS\\Xbox360"],
         args_template: "--fullscreen \"{rom}\"",
     },
 ];
@@ -367,21 +350,7 @@ fn collect_config_candidates(exe_path: &Path, sub_names: &[&str]) -> Vec<PathBuf
 pub fn discover_rom_dirs_for_emulator(console_id: &str, exe_path: &Path) -> Vec<String> {
     let mut dirs = Vec::new();
 
-    // 1. Sibling `games`, `roms`, `isos` next to the emulator exe or one parent above
-    if let Some(parent) = exe_path.parent() {
-        for base in [Some(parent), parent.parent()] {
-            if let Some(b) = base {
-                for sub in ["games", "Games", "roms", "ROMs", "isos", "ISOs"] {
-                    let cand = b.join(sub);
-                    if cand.is_dir() {
-                        dirs.push(cand.to_string_lossy().to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Emulator-specific config files
+    // Only consult emulator-configured locations and explicit user paths.
     match console_id {
         "sw" => {
             // Ryujinx Config.json
@@ -486,20 +455,6 @@ pub fn discover_rom_dirs_for_emulator(console_id: &str, exe_path: &Path) -> Vec<
             }
         }
         _ => {}
-    }
-
-    // 3. Common console folder hints in root locations
-    let settings = EmulatorSettings::default();
-    let roots = search_roots(&settings);
-    if let Some(prof) = PROFILES.iter().find(|p| p.id == console_id) {
-        for r in &roots {
-            for hint in prof.rom_folder_hints {
-                let cand = r.join(hint);
-                if cand.is_dir() {
-                    dirs.push(cand.to_string_lossy().to_string());
-                }
-            }
-        }
     }
 
     dedup_existing_dirs(&mut dirs);
@@ -671,12 +626,23 @@ fn search_roots(settings: &EmulatorSettings) -> Vec<PathBuf> {
     roots
 }
 
+fn linked_entry(entry:&fs::DirEntry)->bool{
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        entry.metadata().map_or(true,|m| m.file_attributes() & 0x400 != 0)
+    }
+    #[cfg(not(windows))] {
+        entry.file_type().map_or(true,|t|t.is_symlink())
+    }
+}
+
 fn find_exe_in_dir(dir: &Path, exe_names: &[&str], depth: u8) -> Option<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return None;
     };
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
+        if linked_entry(&entry){continue}
         let p = entry.path();
         if p.is_file() {
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
@@ -696,7 +662,7 @@ fn find_exe_in_dir(dir: &Path, exe_names: &[&str], depth: u8) -> Option<PathBuf>
     None
 }
 
-pub fn should_skip_rom_file(path: &Path, console_id: &str, dir_has_cue_or_m3u: bool) -> bool {
+pub fn should_skip_rom_file(path: &Path, console_id: &str, referenced_track: bool) -> bool {
     let fname_low = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -709,13 +675,13 @@ pub fn should_skip_rom_file(path: &Path, console_id: &str, dir_has_cue_or_m3u: b
         .to_ascii_lowercase();
 
     // Skip cue-paired raw .bin tracks
-    if ext_low == "bin" && dir_has_cue_or_m3u && fname_low != "eboot.bin" {
+    if ext_low == "bin" && referenced_track && fname_low != "eboot.bin" {
         return true;
     }
 
     // Switch updates / DLC shouldn't show up as separate game cards
-    if console_id == "sw" {
-        if fname_low.contains("[upd]")
+    if matches!(console_id,"sw"|"pc") {
+        if fname_low.contains("[upd]") || fname_low.contains("[update]") || fname_low.contains("(update)")
             || fname_low.contains("[dlc]")
             || fname_low.contains("(upd)")
             || fname_low.contains("(dlc)")
@@ -753,15 +719,11 @@ pub fn scan_roms_in_dir_recursive(
     };
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
-    let mut has_cue_or_m3u = false;
+
     for entry in entries.flatten() {
+        if linked_entry(&entry){continue}
         let p = entry.path();
         if p.is_file() {
-            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("cue") || ext.eq_ignore_ascii_case("m3u") {
-                    has_cue_or_m3u = true;
-                }
-            }
             files.push(p);
         } else if p.is_dir() && depth < 3 {
             subdirs.push(p);
@@ -780,7 +742,7 @@ pub fn scan_roms_in_dir_recursive(
         }
         if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
             if exts.iter().any(|x| x.eq_ignore_ascii_case(ext))
-                && !should_skip_rom_file(&p, console_id, has_cue_or_m3u)
+                && !should_skip_rom_file(&p, console_id, false)
             {
                 out.push(p);
             }
@@ -803,9 +765,12 @@ pub fn scan_roms_across_dirs(
         let p = Path::new(d);
         if p.is_dir() {
             scan_roms_in_dir_recursive(p, &ext_refs, console_id, 0, &mut raw);
+        } else if p.is_file() && p.extension().and_then(|e|e.to_str()).is_some_and(|ext| ext_refs.iter().any(|e|e.eq_ignore_ascii_case(ext))) && !should_skip_rom_file(p,console_id,false){
+            raw.push(p.to_owned());
         }
     }
     let mut seen = HashSet::new();
+    raw.sort();
     raw.retain(|p| {
         let key = fs::canonicalize(p)
             .unwrap_or_else(|_| p.clone())
@@ -813,9 +778,12 @@ pub fn scan_roms_across_dirs(
             .to_ascii_lowercase();
         seen.insert(key)
     });
+    discs::group(&mut raw);
     raw
 }
 
+mod discs;
+pub(crate) use discs::missing_rom;
 fn rom_display_title(rom: &Path, console_id: &str) -> String {
     if console_id == "ps3"
         && rom
@@ -855,7 +823,8 @@ fn build_game_from_rom(
         .join("-");
     let game_id = format!("emu-{console_id}-{slug}");
     let cover_path = find_cached_emulator_cover(&game_id);
-    let args = args_template.replace("{rom}", &rom.to_string_lossy());
+    let quoted=format!("\"{}\"",rom.display());
+    let args=args_template.replace("\"{rom}\"","{rom}").replace("{rom}",&quoted);
     Game {
         id: game_id,
         appid: None,
@@ -899,7 +868,7 @@ pub fn custom_emulator_from_recognized(
         .collect::<Vec<_>>()
         .join("-");
     CustomEmulatorConfig {
-        id: format!("custemu-{}-{id_slug}", rec.console_id),
+        id: format!("custemu-{}-{id_slug}-{}", rec.console_id,super::path_tag(&exe_path.to_string_lossy().to_ascii_lowercase())),
         name: rec.emulator_name,
         console_id: rec.console_id,
         exe_path: exe_path.to_string_lossy().to_string(),
@@ -909,16 +878,42 @@ pub fn custom_emulator_from_recognized(
     }
 }
 
+fn profile_key(console:&str,exe:&str,args:&str)->String{
+    format!("{}\0{}\0{}",console,exe.to_ascii_lowercase(),args)
+}
+
+fn emulator_game_key(game:&Game)->String{
+    profile_key(&game.shelf_id,game.exe_path.as_deref().unwrap_or_default(),game.launch_args.as_deref().unwrap_or_default())
+}
+
+// Use path-based IDs for new entries. Keep the saved ID of an existing
+// installation so its artwork, favorites and play history still resolve.
+fn collect_emulated(game:&mut Game,seen:&mut HashSet<String>,known:&HashMap<String,String>)->bool{
+    let key=emulator_game_key(game);
+    if !seen.insert(key.clone()){return false}
+    let id=known.get(&key).cloned().unwrap_or_else(||format!("{}-{}",game.id,super::path_tag(&key)));
+    game.cover_path=find_cached_emulator_cover(&id).or_else(||game.cover_path.take());
+    game.id=id;
+    true
+}
+
 pub fn detect_emulators_and_games(settings: &EmulatorSettings) -> (Vec<DetectedEmulator>, Vec<Game>) {
     let mut detected = Vec::new();
     let mut games = Vec::new();
     let mut seen_game_ids = HashSet::new();
-    let mut seen_console_exes: HashMap<String, PathBuf> = HashMap::new();
+    let mut seen_console_exes=HashSet::new();
+    let mut known=HashMap::new();
+    let saved=crate::storage::load_known_owned();
+    for entry in saved.values().filter(|e|e.source==GameSource::Emulator){
+        if let (Some(console),Some(exe),Some(args))=(entry.console_id.as_deref().or_else(||entry.id.strip_prefix("emu-").and_then(|s|s.split('-').next())),entry.exe_path.as_ref(),entry.launch_args.as_ref()){
+            known.insert(profile_key(console,exe,args),entry.id.clone());
+        }
+    }
 
     // 1. Always scan user-configured custom emulators & ROM folders
     for ce in &settings.custom_emulators {
         let exe = PathBuf::from(&ce.exe_path);
-        if !exe.is_file() {
+        if !exe.is_file() || !ce.args_template.contains("{rom}") || ce.args_template.chars().any(char::is_control) {
             continue;
         }
         let roms = scan_roms_across_dirs(&ce.rom_dirs, &ce.rom_exts, &ce.console_id);
@@ -928,25 +923,23 @@ pub fn detect_emulators_and_games(settings: &EmulatorSettings) -> (Vec<DetectedE
             exe_path: ce.exe_path.clone(),
             rom_count: roms.len(),
         });
-        seen_console_exes.insert(ce.console_id.clone(), exe.clone());
+        seen_console_exes.insert((ce.console_id.clone(),ce.exe_path.to_ascii_lowercase()));
         for rom in roms {
-            let g = build_game_from_rom(&rom, &exe, &ce.console_id, &ce.args_template);
-            if seen_game_ids.insert(g.id.clone()) {
+            let mut g = build_game_from_rom(&rom, &exe, &ce.console_id, &ce.args_template);
+            if collect_emulated(&mut g,&mut seen_game_ids,&known) {
                 games.push(g);
             }
         }
     }
 
     if !settings.auto_detect {
+        discs::relink(&mut games,&saved);
         return (detected, games);
     }
 
     // 2. Auto-detect all built-in console profiles + emulator config ROM folders
     let roots = search_roots(settings);
     for prof in PROFILES {
-        if seen_console_exes.contains_key(prof.id) {
-            continue;
-        }
         let mut found_exe: Option<PathBuf> = None;
         for r in &roots {
             if let Some(exe) = find_exe_in_dir(r, prof.exe_names, 0) {
@@ -958,6 +951,7 @@ pub fn detect_emulators_and_games(settings: &EmulatorSettings) -> (Vec<DetectedE
             continue;
         };
 
+        if seen_console_exes.contains(&(prof.id.to_owned(),exe.to_string_lossy().to_ascii_lowercase())){continue}
         let mut dirs = discover_rom_dirs_for_emulator(prof.id, &exe);
         for extra in &settings.extra_dirs {
             if Path::new(extra).is_dir() && !dirs.contains(extra) {
@@ -985,13 +979,14 @@ pub fn detect_emulators_and_games(settings: &EmulatorSettings) -> (Vec<DetectedE
         });
 
         for rom in roms {
-            let g = build_game_from_rom(&rom, &exe, prof.id, args_tpl);
-            if seen_game_ids.insert(g.id.clone()) {
+            let mut g = build_game_from_rom(&rom, &exe, prof.id, args_tpl);
+            if collect_emulated(&mut g,&mut seen_game_ids,&known) {
                 games.push(g);
             }
         }
     }
 
+    discs::relink(&mut games,&saved);
     (detected, games)
 }
 
@@ -1046,4 +1041,38 @@ fn find_cached_emulator_cover(game_id: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[test]
+fn disc9_separate_rom_variants_profiles_and_rescan(){
+    let root=std::env::temp_dir().join(format!("m3-rom-{}",std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let mut settings=EmulatorSettings{auto_detect:false,..Default::default()};
+    for name in ["orbit (EU).gba","orbit (USA).gba","emu1.exe","emu2.exe","other.txt"]{
+        fs::write(root.join(name),b"fixture").unwrap();
+    }
+    for exe in ["emu1.exe","emu2.exe"]{
+        settings.custom_emulators.push(CustomEmulatorConfig{
+            id:exe.into(),name:exe.into(),console_id:"gba".into(),
+            exe_path:root.join(exe).display().to_string(),
+            rom_dirs:vec![root.display().to_string(),root.join("orbit (USA).gba").display().to_string()],
+            args_template:"-f {rom}".into(),rom_exts:vec!["gba".into()]
+        });
+    }
+    let (_,games)=detect_emulators_and_games(&settings);
+    assert_eq!(games.len(),4);
+    let ids:HashSet<_>=games.iter().map(|g|g.id.clone()).collect();
+    assert_eq!(ids.len(),4);
+    assert!(games.iter().all(|g|g.launch_args.as_deref().unwrap().starts_with("-f \"")));
+    settings.custom_emulators.reverse();
+    fs::remove_file(root.join("orbit (EU).gba")).unwrap();
+    let (_,remaining)=detect_emulators_and_games(&settings);
+    assert_eq!(remaining.len(),2);
+    assert!(remaining.iter().all(|g|ids.contains(&g.id)));
+    fs::remove_file(root.join("emu1.exe")).unwrap();
+    assert_eq!(detect_emulators_and_games(&settings).1.len(),1);
+    assert_eq!(settings.custom_emulators.len(),2);
+    assert!(should_skip_rom_file(Path::new("Orbit [Update].nsp"),"sw",false));
+    for name in ["orbit (USA).gba","emu2.exe","other.txt"]{fs::remove_file(root.join(name)).unwrap();}
+    fs::remove_dir(root).unwrap();
 }

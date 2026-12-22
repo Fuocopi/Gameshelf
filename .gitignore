@@ -3,6 +3,15 @@
 
 # Portable user data (personal config, custom paths, playtime, cached art, logs)
 /data/
+/data.old*/
+/Backup1/
+/*.trace-*
+/downloads-*.tsv
+/network-*.tsv
+/Gameshelf.clients
+/Gameshelf.offline
+/Gameshelf.developer
+/Gameshelf.trace-network
 
 # Release binaries (distributed via GitHub Releases, not git history)
 /*.exe

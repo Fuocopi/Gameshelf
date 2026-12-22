@@ -1,11 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod support;
+#[cfg(feature="developer")]
+mod developer;
+mod download_trace;
+mod downloads;
+mod epic_flow;
+mod provider_core;
+mod providers;
+mod platform;
 mod gamepad;
+mod idle;
 mod i18n;
 mod icons;
 mod launcher;
 mod media;
+mod achievement_icons;
 mod model;
+mod privacy;
+mod net;
 mod overlay;
 mod patch_notes;
 mod scanners;
@@ -28,6 +41,7 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Event as KeyEvent, Key};
 use iced::{window, Subscription, Task, Theme};
 use std::borrow::Cow;
+use std::path::Path;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -96,7 +110,7 @@ pub fn compute_viewport_scale(phys_w: f32, phys_h: f32, os_dpi: f64) -> f64 {
 }
 
 fn sync_window_metrics_task() -> Task<Message> {
-    window::get_latest().and_then(|id| {
+    window::get_oldest().and_then(|id| {
         window::get_size(id).then(move |os_logical| {
             window::get_scale_factor(id).map(move |os_dpi| Message::WindowMetricsSynced {
                 os_logical,
@@ -107,10 +121,32 @@ fn sync_window_metrics_task() -> Task<Message> {
 }
 
 fn main() -> iced::Result {
+    let cli_args: Vec<String> = std::env::args().collect();
+    #[cfg(all(feature="developer",debug_assertions))]
+    if cli_args.iter().any(|a|a=="--verify-tools-window"){return developer::smoke::run()}
+    if let Some(provider) = scanners::store_auth::parse_auth_window_args(&cli_args) {
+        if net::offline() || scanners::store_auth::run_embedded_auth_window(provider).is_err() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    net::start();
     let boot_started = Instant::now();
+    let portable_flag = cli_args.iter().any(|a| a == "--portable");
+    let mut migration_notice = storage::init_data_dir(portable_flag);
+    let protection_failed = privacy::upgrade(&storage::data_dir()).is_err();
     let windowed_flag = std::env::args().any(|a| a == "--windowed");
     let cfg = storage::load_config();
+    if storage::settings_locked() {
+        migration_notice = Some(i18n::t(cfg.language, "Settings are read-only. Reopen this profile with the original Windows account.", "Impostazioni in sola lettura. Riapri il profilo con l'account Windows originale.").into());
+    } else if protection_failed {
+        migration_notice = Some(i18n::t(cfg.language, "Windows could not protect an existing sign-in. Check your store connections.", "Windows non ha potuto proteggere un accesso. Controlla gli account collegati.").into());
+    } else if net::offline() {
+        migration_notice = Some(i18n::t(cfg.language, "Offline mode. Using your local library.", "Modalita offline. Libreria locale in uso.").into());
+    }
     let start_fullscreen = cfg.display.start_fullscreen && !windowed_flag;
+    download_trace::start(&cfg.steam, cli_args.iter().any(|a| a == "--trace-downloads"));
 
     storage::log_line(&format!(
         "Starting Gameshelf (fullscreen={}, lang={:?})",
@@ -118,22 +154,25 @@ fn main() -> iced::Result {
     ));
 
     let icon = load_window_icon();
-    let mut builder = iced::application(GameshelfApp::title, GameshelfApp::update, GameshelfApp::view)
+    let settings = window::Settings {
+        size: iced::Size::new(1440.0, 900.0),
+        min_size: Some(iced::Size::new(800.0, 500.0)),
+        position: window::Position::Centered,
+        visible:true,resizable:true,decorations:true,icon,
+        ..Default::default()
+    };
+    #[cfg(not(feature="developer"))]
+    let builder=iced::application(GameshelfApp::title, GameshelfApp::update, GameshelfApp::view)
         .theme(GameshelfApp::theme)
         .scale_factor(GameshelfApp::ui_scale_factor)
-        .subscription(GameshelfApp::subscription)
+        .window(settings);
+    #[cfg(feature="developer")]
+    let builder=iced::daemon(GameshelfApp::window_title, GameshelfApp::update, GameshelfApp::window_view)
+        .theme(|app,id| if app.tools.is_window(id){ Theme::Dark }else{app.theme()})
+        .scale_factor(|app,id| if app.tools.is_window(id){1.0}else{app.ui_scale_factor()});
+    let mut builder=builder.subscription(GameshelfApp::subscription)
         .default_font(theme::font_regular())
-        .antialiasing(true)
-        .window(window::Settings {
-            size: iced::Size::new(1440.0, 900.0),
-            min_size: Some(iced::Size::new(800.0, 500.0)),
-            position: window::Position::Centered,
-            visible: true,
-            resizable: true,
-            decorations: true,
-            icon,
-            ..Default::default()
-        });
+        .antialiasing(true);
 
     for font_path in [
         r"C:\Windows\Fonts\segoeui.ttf",
@@ -145,7 +184,52 @@ fn main() -> iced::Result {
         }
     }
 
-    builder.run_with(move || GameshelfApp::init(cfg, boot_started, start_fullscreen))
+    // iced chooses an adapter during compositor startup, before it dispatches
+    // the first update. Do not pass a launcher-specific preference to games.
+    let temporary_preference = idle::prefer_efficient_adapter();
+    builder.run_with(move || {
+        let (app,boot)=GameshelfApp::init(cfg,boot_started,start_fullscreen,migration_notice.clone());
+        let boot = Task::done(Message::RendererReady { temporary_preference }).chain(boot);
+        #[cfg(not(feature="developer"))]
+        { (app,boot) }
+        #[cfg(feature="developer")]
+        {
+            let (id,open)=window::open(settings);
+            let mut app=app;
+            app.tools.main=Some(id);
+            (app,open.map(|_|Message::Noop).chain(boot))
+        }
+    })
+}
+
+// A background pass returns a snapshot that can predate an individual lookup,
+// a custom cover or a rename. Only fill the gaps that still exist.
+fn merge_steam_details(local: &mut Game, incoming: Game) -> bool {
+    fn fill(dst: &mut Option<String>, value: Option<String>) -> bool {
+        if dst.as_deref().is_none_or(|v| v.trim().is_empty())
+            && value.as_deref().is_some_and(|v| !v.trim().is_empty())
+        {
+            *dst = value;
+            return true;
+        }
+        false
+    }
+    let mut changed = fill(&mut local.cover_path, incoming.cover_path);
+    changed |= fill(&mut local.hero_path, incoming.hero_path);
+    let dst = &mut local.info;
+    let src = incoming.info;
+    changed |= fill(&mut dst.overview, src.overview);
+    changed |= fill(&mut dst.dev, src.dev);
+    changed |= fill(&mut dst.pub_name, src.pub_name);
+    changed |= fill(&mut dst.genres, src.genres);
+    changed |= fill(&mut dst.release, src.release);
+    changed |= fill(&mut dst.year, src.year);
+    changed |= fill(&mut dst.source_url, src.source_url);
+    if dst.shots.is_empty() && !src.shots.is_empty() {
+        dst.shots = src.shots;
+        changed = true;
+    }
+    changed
 }
 
 impl GameshelfApp {
@@ -153,6 +237,7 @@ impl GameshelfApp {
         config: AppConfig,
         boot_started: Instant,
         start_fullscreen: bool,
+        migration_notice: Option<String>,
     ) -> (Self, Task<Message>) {
         let history = storage::load_history();
         let cached_games = storage::load_fast_cache();
@@ -164,6 +249,7 @@ impl GameshelfApp {
 
         // Ensure saved renames & custom covers apply immediately on cache
         for g in &mut games {
+            scanners::restore_synopsis(g, config.language);
             if let Some(r) = config.ui.renamed.get(&g.id) {
                 if !r.trim().is_empty() {
                     g.title = r.clone();
@@ -185,6 +271,24 @@ impl GameshelfApp {
 
         let mut app = Self {
             epic_connected: scanners::stores::is_epic_connected(),
+            gog_connected: scanners::stores::is_gog_connected(),
+            epic_owned_count: scanners::stores::owned_snapshot_count(GameSource::Epic),
+            gog_owned_count: scanners::stores::owned_snapshot_count(GameSource::Gog),
+            xbox_owned_count: scanners::stores::owned_snapshot_count(GameSource::Xbox),
+            ubisoft_owned_count: scanners::stores::owned_snapshot_count(GameSource::Ubisoft),
+            ea_owned_count: scanners::stores::owned_snapshot_count(GameSource::Ea),
+            store_auth_provider: StoreAuthProvider::Epic,
+            store_auth_phase: StoreAuthPhase::SigningIn,
+            store_auth_code: String::new(),
+            store_auth_busy: false,
+            store_auth_error: None,
+            store_auth_focus: 0,
+            store_auth_show_manual: false,
+            store_auth_cancel: None,
+            onboarding_step2_focus: 0,
+            import_stores_focus: 0,
+            import_stores_busy: false,
+            import_stores_status: None,
             steam_owned_count: scanners::stores::count_steam_owned_files(),
             onboarding_open: !storage::config_exists() || !config.ui.onboarding_completed,
             onboarding_step: 0,
@@ -214,6 +318,7 @@ impl GameshelfApp {
             physical_window_size: init_phys,
             ui_scale: init_ui_scale,
             window_size: init_logical,
+            last_interaction: boot_started,
             anim_last_tick: boot_started,
             carousel_visual_pos: 0.0,
             carousel_anim_from: 0.0,
@@ -259,6 +364,8 @@ impl GameshelfApp {
             loading_ach_icons: HashSet::new(),
             active_achievements: None,
             loading_achievements_for: None,
+            achievement_source: None,
+            achievement_request: 0,
             ach_filter: AchFilter::All,
             ach_sort: AchSort::UnlockedRarest,
             ach_focus_idx: 0,
@@ -295,6 +402,32 @@ impl GameshelfApp {
             new_custom_exe: String::new(),
             new_custom_args: String::new(),
             new_custom_shelf: "pc".to_string(),
+            add_owned_query: String::new(),
+            add_owned_store: GameSource::Epic,
+            add_owned_results: Vec::new(),
+            add_owned_loading: false,
+            add_owned_focus_idx: 0,
+            uninstall_step: UninstallStep::Choose,
+            uninstall_focus: 0,
+            uninstall_delete_data: false,
+            uninstall_data_size: String::new(),
+            exe_picker_candidates: Vec::new(),
+            exe_picker_focus: 0,
+            active_downloads: Vec::new(),
+            downloads: downloads::Manager::default(),
+            pending_launcher_failed: HashMap::new(),
+            epic: Default::default(),
+            completed_downloads: Vec::new(),
+            downloads_focus_idx: 0,
+            install_confirm_drives: Vec::new(),
+            install_confirm_drive_idx: 0,
+            install_confirm_desktop_shortcut: true,
+            install_confirm_start_shortcut: false,
+            install_confirm_focus: 0,
+            install_confirm_estimated_bytes: 0,
+            install_confirm_size_loading: false,
+            uninstall_in_progress: None,
+            store_auth_inline: None,
             game_meta_cache: storage::load_game_meta_cache(),
             pc_scan_running: false,
             pc_scan_results: Vec::new(),
@@ -303,6 +436,8 @@ impl GameshelfApp {
             auto_wp_attempted: HashSet::new(),
             info_fetch_in_flight: HashSet::new(),
             cover_crop_editing: false,
+            cover_searching: false,
+            details_dlc_expanded: false,
             settings_busy: HashMap::new(),
             settings_done: HashMap::new(),
             controller_brand: resolve_brand(
@@ -317,6 +452,18 @@ impl GameshelfApp {
             playing_initial_unlocked: 0,
             now_playing_tab: NowPlayingTab::Achievements,
             now_playing_ach_idx: 0,
+            #[cfg(feature="developer")]
+            tools: {
+                let mut t = developer::Tools::default();
+                let marker = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("Gameshelf.developer").exists()))
+                    .unwrap_or(false);
+                if marker || std::env::args().any(|a| a == "--developer") {
+                    t.enabled = true;
+                }
+                t
+            },
             window_focused: true,
             available_update: None,
             update_download_pct: None,
@@ -353,6 +500,7 @@ impl GameshelfApp {
             "all" | "home" => "home".to_string(),
             other => other.to_string(),
         };
+        app.restore_epic_cards();
         app.rebuild_shelves_inner(false, Some(&startup_target));
 
         if !app.onboarding_open {
@@ -477,15 +625,15 @@ impl GameshelfApp {
 
         if start_fullscreen {
             tasks.push(
-                window::get_latest()
+                window::get_oldest()
                     .and_then(|id| window::change_mode(id, window::Mode::Fullscreen))
                     .chain(sync_window_metrics_task()),
             );
         }
 
-        if app.config.launch.steam_prewarm {
-            let cfg_clone = app.config.clone();
-            std::thread::spawn(move || launcher::prewarm_steam_silent(&cfg_clone));
+        if let Some(msg) = migration_notice {
+            storage::log_line(&msg);
+            app.show_toast(msg);
         }
 
         (app, Task::batch(tasks))
@@ -523,70 +671,6 @@ impl GameshelfApp {
         ui::view(self)
     }
 
-    fn has_active_animations(&self) -> bool {
-        if let Some(until) = self.appearance_peek_until {
-            if Instant::now() < until || self.appearance_peek_alpha < 0.995 {
-                return true;
-            }
-        } else if self.appearance_peek_alpha < 0.995 {
-            return true;
-        }
-        if self.config.appearance.reduced_motion {
-            return false;
-        }
-        if self.carousel_anim_start.is_some()
-            || (self.carousel_visual_pos - self.carousel_anim_to).abs() > 0.002
-        {
-            return true;
-        }
-        if self.bar_anim_start.is_some() || self.bar_reveal_t < 0.998 || self.backdrop_fade < 0.998 {
-            return true;
-        }
-        if self.ach_filter_start.is_some() {
-            return true;
-        }
-        if (self.ach_focus_anim_y - self.ach_focus_idx as f32).abs() > 0.004 {
-            return true;
-        }
-        if !self.settings_busy.is_empty() || !self.settings_done.is_empty() {
-            return true;
-        }
-        if self.config.appearance.show_clock
-            && self.config.appearance.clock_style == ClockStyle::AccentPulse
-        {
-            return true;
-        }
-        let target_ach = if self.shelf_focus == ShelfFocus::Achievements { 1.0 } else { 0.0 };
-        let target_det = if self.shelf_focus == ShelfFocus::Details { 1.0 } else { 0.0 };
-        if (self.pill_ach_anim - target_ach).abs() > 0.01
-            || (self.pill_det_anim - target_det).abs() > 0.01
-        {
-            return true;
-        }
-        if matches!(self.active_modal, ActiveModal::NowPlaying) {
-            return false;
-        }
-        // PS4 wave dynamic backdrop animates only when visible and enabled
-        let studio_anim_visible = matches!(self.active_modal, ActiveModal::Studio(_))
-            && matches!(
-                self.studio_section,
-                SettingsSection::Covers
-                    | SettingsSection::Display
-                    | SettingsSection::Clock
-                    | SettingsSection::Wallpapers
-            );
-        let wave_visible = !self.sleeping
-            && !self.config.appearance.reduced_motion
-            && ((self.config.launch.ambient_backdrop_waves
-                && (self.config.appearance.backdrop_mode != BackdropMode::Game
-                    || self.backdrop.is_none()))
-                || studio_anim_visible);
-        if wave_visible {
-            return true;
-        }
-        false
-    }
-
     fn trigger_appearance_peek(&mut self, ctrl: AppearanceControl) {
         self.active_appearance_control = Some(ctrl);
         self.appearance_peek_until = Some(Instant::now() + Duration::from_millis(850));
@@ -600,12 +684,22 @@ impl GameshelfApp {
     fn subscription(&self) -> Subscription<Message> {
         if self.sleeping {
             // True Sleep Mode: halt all animation/input subscriptions except low-power gamepad watcher
-            return gamepad::subscription().map(Message::Gamepad);
+            let pad=gamepad::subscription().map(Message::Gamepad);
+            #[cfg(feature="developer")]
+            return Subscription::batch([pad,developer::window_events()]);
+            #[cfg(not(feature="developer"))]
+            return pad;
         }
 
         let mut subs = vec![
             gamepad::subscription().map(Message::Gamepad),
+            #[cfg(feature="developer")]
+            developer::window_events(),
+            #[cfg(feature="developer")]
+            self.tools.subscription(),
+            #[cfg(not(feature="developer"))]
             window::events().map(|(_, ev)| Message::WindowEvent(ev)),
+            #[cfg(not(feature="developer"))]
             window::resize_events().map(|(_, size)| Message::WindowResized(size)),
             iced::keyboard::on_key_press(|key, modifiers| {
                 Some(Message::KeyboardEvent(KeyEvent::KeyPressed {
@@ -635,7 +729,17 @@ impl GameshelfApp {
         if self.intro_visible {
             subs.push(iced::time::every(Duration::from_millis(16)).map(Message::IntroTick));
         }
-        if matches!(self.active_modal, ActiveModal::Launching) {
+        if self.window_focused && (matches!(self.active_modal, ActiveModal::Launching)
+            || matches!(
+                self.active_modal,
+                ActiveModal::StoreAuth(_)
+                    if matches!(
+                        self.store_auth_phase,
+                        StoreAuthPhase::SigningIn | StoreAuthPhase::Syncing
+                    )
+            )
+            || (matches!(self.active_modal, ActiveModal::ImportStores) && self.import_stores_busy))
+        {
             subs.push(iced::time::every(Duration::from_millis(16)).map(Message::LaunchTick));
         }
         let poll_secs = self.config.launch.ach_poll_secs;
@@ -669,6 +773,17 @@ impl GameshelfApp {
                 iced::time::every(Duration::from_secs(scan_secs)).map(|_| Message::AutoScanTick),
             );
         }
+        if matches!(self.active_modal, ActiveModal::Downloads)
+            || self.active_downloads.iter().any(|d| d.provider==provider_core::ProviderId::Steam)
+        {
+            subs.push(
+                iced::time::every(Duration::from_millis(if self.active_downloads.iter().any(|d|
+                    d.provider==provider_core::ProviderId::Steam && !d.paused && !matches!(d.phase.as_str(), "Missing" | "Unconfirmed" | "Failed" | "Queued" | "Scheduled")
+                ) { 500 } else { 1000 })).map(|_| Message::DownloadsPollTick),
+            );
+        } else if self.config.steam.enabled {
+            subs.push(iced::time::every(Duration::from_secs(12)).map(|_|Message::DownloadsPollTick));
+        }
         if matches!(self.active_modal, ActiveModal::NowPlaying) {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::ClockTick));
         } else if self.config.appearance.show_clock {
@@ -679,10 +794,9 @@ impl GameshelfApp {
             };
             subs.push(iced::time::every(interval).map(|_| Message::ClockTick));
         }
-        // Demand-driven display-vsync animation loop (runs up to 360 Hz only during transitions)
-        if self.has_active_animations() {
-            subs.push(window::frames().map(Message::AnimTick));
-        }
+        // Only visual subscriptions go idle. Download, launch and stats
+        // observers above keep their own cadence when the window loses focus.
+        self.subscribe_to_motion(&mut subs);
 
         Subscription::batch(subs)
     }
@@ -707,6 +821,11 @@ impl GameshelfApp {
     }
 
     fn active_details_or_current_game(&self) -> Option<&Game> {
+        if matches!(self.active_modal, ActiveModal::NowPlaying) {
+            if let Some(id) = &self.playing_game_id {
+                return self.games.iter().find(|g| &g.id == id);
+            }
+        }
         if matches!(self.active_modal, ActiveModal::Details(_))
             || matches!(
                 self.active_modal,
@@ -927,12 +1046,6 @@ impl GameshelfApp {
         }
 
         if let Some(sel_game) = self.active_details_or_current_game().cloned() {
-            if let Some(appid) = &sel_game.appid {
-                if sel_game.source == GameSource::Steam {
-                    self.active_ach_stats_mtime =
-                        scanners::steam::local_stats_mtime(&self.config.steam, appid);
-                }
-            }
             let need_bg = self
                 .backdrop
                 .as_ref()
@@ -953,42 +1066,140 @@ impl GameshelfApp {
                     tasks.push(spawn_hero_banner_load(sel_game.clone()));
                 }
             }
-            if self.loading_achievements_for.as_deref() != Some(&sel_game.id) {
-                tasks.push(spawn_achievements_load(
-                    self.config.clone(),
-                    sel_game.clone(),
-                    self.config.language,
-                ));
-            }
-            if let Some(appid) = &sel_game.appid {
-                if sel_game.source == GameSource::Steam {
-                    let appid_c = appid.clone();
-                    let gid = sel_game.id.clone();
-                    let lang = self.config.language;
-                    tasks.push(Task::perform(
-                        async move {
-                            let text = scanners::steam::fetch_store_synopsis(&appid_c, lang).await;
-                            (gid, lang, text)
-                        },
-                        |(game_id, lang, text)| Message::SynopsisLoaded {
-                            game_id,
-                            lang,
-                            text,
-                        },
-                    ));
-                }
-            }
-            if sel_game.source != GameSource::Steam {
-                tasks.push(self.enqueue_meta_and_wallpaper_enrichment(&sel_game));
-            }
+            tasks.push(self.load_game_data(sel_game));
         }
 
         Task::batch(tasks)
     }
 
+    pub fn loading_description(&self, game: &Game) -> bool {
+        self.info_fetch_in_flight.contains(&game.id)
+            || self.info_fetch_in_flight.contains(&Self::synopsis_request(&game.id, self.config.language))
+    }
+
+    pub fn achievement_status(&self, game: &Game) -> &str {
+        let lang = self.config.language;
+        if self.loading_achievements_for.as_ref() == Some(&game.id) {
+            return i18n::t(lang, "Loading achievements...", "Caricamento obiettivi...");
+        }
+        if self.achievements_match(&game.id) {
+            if let Some(reason) = self.active_achievements.as_ref().and_then(|s| s.unavailable_reason.as_deref()) {
+                return reason;
+            }
+        }
+        if game.source == GameSource::Steam {
+            i18n::t(lang,
+                "No Steam achievement data yet. If this game supports achievements, sync it in Steam or add a Steam Web API key in Settings.",
+                "Dati degli obiettivi Steam non disponibili. Se il gioco li supporta, sincronizzalo su Steam o aggiungi una chiave Steam Web API nelle Impostazioni.")
+        } else {
+            i18n::t(lang, "No achievement data for this title.", "Nessun dato sugli obiettivi per questo gioco.")
+        }
+    }
+
+    fn synopsis_request(game_id: &str, lang: Lang) -> String {
+        format!("synopsis:{lang:?}:{game_id}")
+    }
+
+    fn load_game_data(&mut self, game: Game) -> Task<Message> {
+        let lang = self.config.language;
+        let mut tasks = Vec::new();
+        if game.source != GameSource::Steam {
+            tasks.push(self.enqueue_meta_and_wallpaper_enrichment(&game));
+        } else if let Some(appid) = game.appid.clone() {
+            let game_id = game.id.clone();
+            if self.info_fetch_in_flight.insert(Self::synopsis_request(&game_id, lang)) {
+                tasks.push(Task::perform(
+                    async move { scanners::steam::fetch_store_synopsis(&appid, lang).await },
+                    move |text| Message::SynopsisLoaded { game_id: game_id.clone(), lang, text },
+                ));
+            }
+        }
+        tasks.push(self.load_achievements(game, false));
+        Task::batch(tasks)
+    }
+
+    pub fn achievements_match(&self, id: &str) -> bool {
+        self.achievement_source.as_ref().is_some_and(|(gid, lang)| {
+            gid == id && *lang == self.config.language
+        })
+    }
+
+    fn load_achievements(&mut self, game: Game, refresh: bool) -> Task<Message> {
+        let lang = self.config.language;
+        if !self.achievements_match(&game.id) {
+            self.achievement_source = Some((game.id.clone(), lang));
+            self.active_achievements = None;
+        } else if !refresh && self.loading_achievements_for.as_ref() == Some(&game.id) {
+            // Details can open while the shelf is still synchronizing unlocks.
+            return self.load_visible_icons();
+        }
+        self.achievement_request += 1;
+        let request = self.achievement_request;
+        self.loading_achievements_for = Some(game.id.clone());
+        let cfg = self.config.clone();
+        let mut first = Task::none();
+        self.active_ach_stats_mtime = None;
+        if game.source == GameSource::Steam {
+            if let Some(appid) = game.appid.clone() {
+                let steam = cfg.steam.clone();
+                self.active_ach_stats_mtime = scanners::steam::local_stats_mtime(&steam, &appid);
+                if self.active_achievements.is_none() && !net::offline() {
+                    let game_id = game.id.clone();
+                    first = Task::perform(
+                        async move { scanners::steam::load_local_steam_achievements(&steam, &appid, lang) },
+                        move |summary| Message::AchievementsLoaded {
+                            game_id: game_id.clone(), request, preview: true, summary,
+                        },
+                    );
+                }
+            }
+        }
+        let game_id = game.id.clone();
+        let sync = Task::perform(
+            async move { scanners::achievements_multi::fetch_game_achievements(&cfg, &game, lang).await },
+            move |summary| Message::AchievementsLoaded {
+                game_id: game_id.clone(), request, preview: false, summary,
+            },
+        );
+        Task::batch([self.load_visible_icons(), first.chain(sync)])
+    }
+
+    fn load_visible_icons(&mut self) -> Task<Message> {
+        use iced::futures::{stream, StreamExt};
+        if !matches!(self.active_modal, ActiveModal::Details(_) | ActiveModal::NowPlaying) {
+            return Task::none();
+        }
+        let Some((game_id, _)) = &self.achievement_source else { return Task::none() };
+        let Some(summary) = &self.active_achievements else { return Task::none() };
+        let mut pending = Vec::new();
+        for a in &summary.items {
+            let key = achievement_icons::key(game_id, a);
+            if !self.ach_icons.contains_key(&key) && self.loading_ach_icons.insert(key.clone()) {
+                pending.push((key, a.id.clone(), a.icon_url.clone().unwrap_or_default(), !a.unlocked));
+            }
+        }
+        if pending.is_empty() { return Task::none(); }
+        let steam_dir = game_id.strip_prefix("steam-")
+            .filter(|id| id.parse::<u32>().is_ok())
+            .and_then(|id| scanners::steam::resolve_steam_path(&self.config.steam)
+                .map(|dir| dir.join("appcache").join("achievementscache").join(id)));
+        let batch = std::sync::Arc::new(achievement_icons::Batch::new(steam_dir));
+        let game_id = game_id.clone();
+        let icons = stream::iter(pending).map(move |(key, id, url, locked)| {
+            let batch = batch.clone();
+            let game_id = game_id.clone();
+            async move {
+                let handle = batch.load(&game_id, &id, &url).await
+                    .map(|img| media::achievement_handle(img, locked));
+                Message::AchIconLoaded { key, handle }
+            }
+        }).buffer_unordered(achievement_icons::PARALLEL);
+        Task::run(icons, std::convert::identity)
+    }
+
     fn enqueue_meta_and_wallpaper_enrichment(&mut self, game: &Game) -> Task<Message> {
         let mut tasks = Vec::new();
-        let needs_info = game.info.overview.is_none()
+        let needs_info = game.info.overview.as_deref().is_none_or(|t| t.trim().is_empty())
             || !self
                 .game_meta_cache
                 .get(&game.id)
@@ -1070,6 +1281,7 @@ impl GameshelfApp {
 
     fn open_details_for(&mut self, game_id: String, tab: DetailsTab) -> Task<Message> {
         self.details_game_id = Some(game_id.clone());
+        self.details_dlc_expanded = false;
         self.wp_discover_attempts = 0;
         self.manage_sub = ManageSubView::Root;
         self.manage_card_idx = 0;
@@ -1110,6 +1322,7 @@ impl GameshelfApp {
 
         let mut tasks = Vec::new();
         if let Some(g) = self.games.iter().find(|g| g.id == game_id).cloned() {
+            if tab==DetailsTab::Info { tasks.push(scanners::dlc::detail_task(&g,self.config.language)); }
             self.wallpapers = media::list_wallpapers(&g.id);
             let desat = !g.installed;
             if !self.cover_handles.contains_key(&(g.id.clone(), false))
@@ -1159,31 +1372,7 @@ impl GameshelfApp {
                 self.loading_hero_for = Some(g.id.clone());
                 tasks.push(spawn_hero_banner_load(g.clone()));
             }
-            if self.loading_achievements_for.as_deref() != Some(&g.id) {
-                tasks.push(spawn_achievements_load(
-                    self.config.clone(),
-                    g.clone(),
-                    self.config.language,
-                ));
-            }
-            if let Some(appid) = &g.appid {
-                if g.source == GameSource::Steam {
-                    let appid_c = appid.clone();
-                    let gid = g.id.clone();
-                    let lang = self.config.language;
-                    tasks.push(Task::perform(
-                        async move {
-                            let text = scanners::steam::fetch_store_synopsis(&appid_c, lang).await;
-                            (gid, lang, text)
-                        },
-                        |(game_id, lang, text)| Message::SynopsisLoaded {
-                            game_id,
-                            lang,
-                            text,
-                        },
-                    ));
-                }
-            }
+            tasks.push(self.load_game_data(g));
         }
         Task::batch(tasks)
     }
@@ -1240,6 +1429,12 @@ impl GameshelfApp {
             ActiveModal::NowPlaying => "Now Playing Hub".to_string(),
             ActiveModal::PowerMenu => "Power & Session".to_string(),
             ActiveModal::PatchNotes => "Patch Notes".to_string(),
+            ActiveModal::AddOwnedGame => "Add Uninstalled Store Game".to_string(),
+            ActiveModal::StoreAuth(p) => format!("Connect {p:?} Store"),
+            ActiveModal::ImportStores => "Import Ubisoft & EA Libraries".to_string(),
+            ActiveModal::Uninstall => "Uninstall Gameshelf".to_string(),
+            ActiveModal::Downloads => "Downloads Hub".to_string(),
+            ActiveModal::InstallConfirm(_) => "Confirm Game Install".to_string(),
         }
     }
 
@@ -1579,20 +1774,71 @@ impl GameshelfApp {
             }
             DialogAction::ConfirmExitApp => iced::exit(),
             DialogAction::StartAppUpdate => self.update(Message::StartAppUpdate),
+            DialogAction::InstallMissingGame(gid) => {
+                if let Some(g) = self.games.iter_mut().find(|g| g.id == gid) {
+                    g.installed = false;
+                }
+                let game_opt = self.games.iter().find(|g| g.id == gid).cloned();
+                self.rebuild_shelves();
+                if let Some(game) = game_opt {
+                    return self.start_launch_game(game);
+                }
+                Task::none()
+            }
+            DialogAction::ConfirmUninstallGame(gid) => {
+                let Some(game) = self.games.iter().find(|g| g.id == gid).cloned() else {
+                    return Task::none();
+                };
+                if game.source == GameSource::Epic {
+                    return self.start_epic(gid, game.appid, providers::epic::Work::Remove);
+                }
+                if game.source == GameSource::Gog {
+                    let lang = self.config.language;
+                    if providers::dispatch(game.source,&self.config.steam,providers::Command::Remove{game:&game,config:&self.config}).is_ok() {
+                        self.show_toast(i18n::t(lang, "Finish uninstalling there, then rescan.", "Completa la disinstallazione e ripeti la scansione."));
+                    } else {
+                        self.show_toast(i18n::t(lang, "Could not open the uninstall screen.", "Impossibile aprire la schermata di disinstallazione."));
+                    }
+                    return Task::none();
+                }
+                self.uninstall_in_progress = Some(gid.clone());
+                let title = game.title.clone();
+                let cfg = self.config.clone();
+                Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            providers::dispatch(game.source,&cfg.steam,providers::Command::Remove{game:&game,config:&cfg}).map(|_|())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        (gid, title, res)
+                    },
+                    |(game_id, title, result)| Message::GameUninstallFinished {
+                        game_id,
+                        title,
+                        result,
+                    },
+                )
+            }
+            DialogAction::Epic(id, appid, work) => self.start_epic(id, appid, work),
             DialogAction::DownloadMissingLauncher {
                 game_id,
                 game_title,
                 source,
                 appid,
-                install_url,
             } => {
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &install_url])
-                    .spawn();
+                let spawn_res = launcher::open_launcher_download(source);
                 let now_ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
+                let opened = spawn_res.is_ok();
+                if let Err(e) = spawn_res {
+                    self.pending_launcher_failed
+                        .insert(game_id.clone(), e.to_string());
+                } else {
+                    self.pending_launcher_failed.remove(&game_id);
+                }
                 if !self
                     .config
                     .ui
@@ -1615,11 +1861,13 @@ impl GameshelfApp {
                 let launcher_nm = launcher::store_launcher_info(source)
                     .map(|i| i.name)
                     .unwrap_or("Launcher");
-                self.show_toast(match self.config.language {
-                    Lang::En => format!("Opening {launcher_nm} installer — queued {game_title}"),
-                    Lang::It => format!("Apro installer {launcher_nm} — in coda {game_title}"),
+                self.show_toast(match (self.config.language, opened) {
+                    (Lang::En, true) => format!("Opening {launcher_nm} download page. Queued {game_title}."),
+                    (Lang::It, true) => format!("Apro la pagina di download di {launcher_nm}. In coda {game_title}."),
+                    (Lang::En, false) => format!("Could not open the {launcher_nm} download page. Retry in Downloads."),
+                    (Lang::It, false) => format!("Impossibile aprire la pagina di {launcher_nm}. Riprova in Download."),
                 });
-                Task::none()
+                self.update(Message::OpenDownloads)
             }
         }
     }
@@ -1672,7 +1920,46 @@ impl GameshelfApp {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        #[cfg(feature="developer")]
+        if let Some(task)=self.tools_input(&message){return task;}
+        if matches!(message, Message::KeyboardEvent(_) | Message::KeyRepeatTick(_)
+            | Message::Gamepad(GamepadMsg::Nav(_) | GamepadMsg::StickZoom(_))
+            | Message::PointerActivity | Message::WindowEvent(window::Event::Focused)) {
+            self.last_interaction = Instant::now();
+        }
+        if net::offline() && matches!(&message, Message::StartStoreWebAuth(_) | Message::SubmitStoreAuth
+            | Message::ConnectEpicLegendary | Message::OpenStoreAuthBrowser | Message::OpenStoreAuth(_)
+            | Message::ConnectSteamBrowser | Message::RefreshFeedbackIssues
+            | Message::RunAddOwnedCatalogSearch
+            | Message::SyncGogLibrary | Message::SyncXboxLibrary | Message::CheckForUpdates
+            | Message::StartAppUpdate | Message::OpenFeedbackUrl(_)
+            | Message::ToggleFeedbackIssueState(..) | Message::OpenInstallConfirm(_)
+            | Message::InstallPendingGameNow(_) | Message::RetryPendingLauncher(_)
+            | Message::InstallSteamDesktop(_) | Message::ConfirmInstallGame) {
+            self.show_toast(i18n::t(self.config.language, "Offline mode. Reopen Gameshelf online for this action.", "Offline. Riapri Gameshelf online per questa operazione."));
+            return Task::none();
+        }
         match message {
+            Message::RendererReady { temporary_preference } => {
+                idle::restore_adapter_preference(temporary_preference);
+                if self.config.launch.steam_prewarm && !net::offline() {
+                    let cfg = self.config.clone();
+                    std::thread::spawn(move || platform::windows::prewarm_steam_silent(&cfg));
+                }
+                Task::none()
+            }
+            Message::PointerActivity => Task::none(),
+            Message::ExportSummary=>support::export(support::summary(self)),
+            Message::DiagnosticSaved(saved)=>{
+                let lang=self.config.language;
+                if let Some(ok)=saved{
+                    self.show_toast(if ok { i18n::t(lang,"Diagnostic report saved locally.","Rapporto diagnostico salvato.") }
+                    else {i18n::t(lang,"Cannot save. Choose a new file name.","Salvataggio non riuscito. Scegli un nuovo nome.")});
+                }
+                Task::none()
+            }
+            #[cfg(feature="developer")]
+            Message::Tools(action)=>self.tools_update(action),
             Message::IntroTick(now) => {
                 if !self.first_frame_logged {
                     self.first_frame_logged = true;
@@ -1722,11 +2009,7 @@ impl GameshelfApp {
                                 scanners::steam::local_stats_mtime(&self.config.steam, appid);
                             if mtime.is_some() && mtime != self.active_ach_stats_mtime {
                                 self.active_ach_stats_mtime = mtime;
-                                return spawn_achievements_load(
-                                    self.config.clone(),
-                                    g,
-                                    self.config.language,
-                                );
+                                return self.load_achievements(g, true);
                             }
                         }
                     }
@@ -1743,11 +2026,7 @@ impl GameshelfApp {
                             .unwrap_or(true);
                         if due {
                             self.last_non_steam_poll = Some(Instant::now());
-                            return spawn_achievements_load(
-                                self.config.clone(),
-                                g,
-                                self.config.language,
-                            );
+                            return self.load_achievements(g, true);
                         }
                     }
                 }
@@ -1879,14 +2158,51 @@ impl GameshelfApp {
             }
             Message::ScanCompleted(res) => {
                 self.failed_covers.clear();
-                self.games = res.games.clone();
+                // A scan started before a description arrived can still return a blank.
+                let known: HashMap<_, _> = self.games.iter().filter_map(|g| {
+                    Some((&g.id, g.info.overview.as_ref().filter(|s| !s.trim().is_empty())?))
+                }).collect();
+                let mut scanned = res.games;
+                for g in &mut scanned {
+                    if g.info.overview.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        g.info.overview = known.get(&g.id).map(|s| (*s).clone());
+                    }
+                }
+                self.games = scanned;
+                self.active_downloads.retain(|row| row.provider==provider_core::ProviderId::Epic || row.phase!="Handoff" || !self.games.iter().any(|g|g.installed && (g.id==row.library_id() || providers::application(g)==row.job().installation.application)));
+                self.reconcile_epic_cards();
                 self.detected_emulators = res.detected_emulators;
+                self.refresh_store_sync_status();
                 if self.settings_busy.remove(&SettingsActionId::RescanLibrary).is_some() {
+                    let hidden = &self.config.ui.hidden;
+                    let visible = self.games.iter().filter(|g| !hidden.contains(&g.id)).count();
+                    let installed = self
+                        .games
+                        .iter()
+                        .filter(|g| !hidden.contains(&g.id) && g.installed)
+                        .count();
+                    let uninstalled = visible.saturating_sub(installed);
+                    let hidden_count = self.games.len().saturating_sub(visible);
                     let msg = match self.config.language {
-                        Lang::En => format!("Rescanned · {} games", self.games.len()),
-                        Lang::It => format!("Trovati {} giochi", self.games.len()),
+                        Lang::En => format!("{visible} games total"),
+                        Lang::It => format!("{visible} giochi totali"),
                     };
                     self.mark_action_done(SettingsActionId::RescanLibrary, msg);
+                    let toast = match self.config.language {
+                        Lang::En if hidden_count > 0 => format!(
+                            "Library rescanned: {visible} visible ({installed} installed, {uninstalled} uninstalled, {hidden_count} hidden)"
+                        ),
+                        Lang::En => format!(
+                            "Library rescanned: {visible} games ({installed} installed, {uninstalled} uninstalled)"
+                        ),
+                        Lang::It if hidden_count > 0 => format!(
+                            "Libreria aggiornata: {visible} visibili ({installed} installati, {uninstalled} non installati, {hidden_count} nascosti)"
+                        ),
+                        Lang::It => format!(
+                            "Libreria aggiornata: {visible} giochi ({installed} installati, {uninstalled} non installati)"
+                        ),
+                    };
+                    self.show_toast(toast);
                 }
                 if self.selected_game_idx == 0
                     && self.boot_started.elapsed() < Duration::from_secs(5)
@@ -1925,19 +2241,9 @@ impl GameshelfApp {
             }
             Message::SteamEnrichCompleted(enriched) => {
                 let mut changed = false;
-                for eg in enriched {
-                    if let Some(local) = self.games.iter_mut().find(|g| g.id == eg.id) {
-                        if local.info.overview != eg.info.overview
-                            || local.cover_path != eg.cover_path
-                            || local.hero_path != eg.hero_path
-                            || local.title != eg.title
-                        {
-                            local.title = eg.title;
-                            local.info = eg.info;
-                            local.cover_path = eg.cover_path;
-                            local.hero_path = eg.hero_path;
-                            changed = true;
-                        }
+                for eg in enriched.into_iter().filter(|g| g.source == GameSource::Steam && g.installed) {
+                    if let Some(local) = self.games.iter_mut().find(|g| g.id == eg.id && g.installed) {
+                        changed |= merge_steam_details(local, eg);
                     }
                 }
                 if changed {
@@ -2035,8 +2341,9 @@ impl GameshelfApp {
                 lang,
                 text,
             } => {
+                self.info_fetch_in_flight.remove(&Self::synopsis_request(&game_id, lang));
                 if lang == self.config.language {
-                    if let Some(desc) = text {
+                    if let Some(desc) = text.filter(|d| !d.trim().is_empty()) {
                         for g in &mut self.games {
                             if g.id == game_id {
                                 g.info.overview = Some(desc.clone());
@@ -2053,7 +2360,22 @@ impl GameshelfApp {
                 }
                 Task::none()
             }
-            Message::AchievementsLoaded { game_id, summary } => {
+            Message::AchievementsLoaded { game_id, request, preview, summary } => {
+                if request != self.achievement_request
+                    || !self.achievements_match(&game_id)
+                {
+                    return Task::none();
+                }
+                if !preview {
+                    self.loading_achievements_for = None;
+                }
+                if preview {
+                    if self.active_achievements.is_none() && summary.is_some() {
+                        self.active_achievements = summary;
+                        return self.load_visible_icons();
+                    }
+                    return Task::none();
+                }
                 let mut tasks = Vec::new();
 
                 // Seed or detect newly unlocked achievements for live A1-2 + M3 overlay popups
@@ -2092,6 +2414,12 @@ impl GameshelfApp {
                                     GameSource::Emulator => "RETROACHIEVEMENTS",
                                     GameSource::Ubisoft => "UBISOFT",
                                     GameSource::Ea => "EA",
+                                    GameSource::Minecraft => "MINECRAFT",
+                                    GameSource::Rockstar => "ROCKSTAR",
+                                    GameSource::BattleNet => "BATTLE.NET",
+                                    GameSource::Riot => "RIOT",
+                                    GameSource::HoyoPlay => "HOYOPLAY",
+                                    GameSource::Itch => "ITCH",
                                     GameSource::Custom => "GAMESHELF",
                                 })
                                 .unwrap_or("STEAM")
@@ -2151,43 +2479,20 @@ impl GameshelfApp {
                     .map(|g| g.id.as_str())
                     == Some(&game_id)
                 {
-                    self.active_achievements = summary.clone();
-                    if let Some(sum) = summary {
-                        for a in sum.items.into_iter().take(48) {
-                            if let Some(url) = a.icon_url {
-                                let locked = !a.unlocked;
-                                let key = format!("{game_id}:{}:{locked}", a.id);
-                                if !self.ach_icons.contains_key(&key)
-                                    && !self.loading_ach_icons.contains(&key)
-                                {
-                                    self.loading_ach_icons.insert(key.clone());
-                                    let gid = game_id.clone();
-                                    let aid = a.id.clone();
-                                    tasks.push(Task::perform(
-                                        async move {
-                                            let h = media::fetch_and_cache_ach_icon(
-                                                &gid, &aid, &url, locked,
-                                            )
-                                            .await;
-                                            (key, h)
-                                        },
-                                        |(k, h)| match h {
-                                            Some(handle) => {
-                                                Message::AchIconLoaded { key: k, handle }
-                                            }
-                                            None => Message::Noop,
-                                        },
-                                    ));
-                                }
-                            }
-                        }
+                    if summary.as_ref().is_some_and(|s| s.total > 0)
+                        || !self.active_achievements.as_ref().is_some_and(|s| s.total > 0)
+                    {
+                        self.active_achievements = summary;
                     }
+                    tasks.push(self.load_visible_icons());
                 }
                 Task::batch(tasks)
             }
             Message::AchIconLoaded { key, handle } => {
                 self.loading_ach_icons.remove(&key);
-                self.ach_icons.insert(key, handle);
+                if let Some(handle) = handle {
+                    self.ach_icons.insert(key, handle);
+                }
                 Task::none()
             }
 
@@ -2219,6 +2524,7 @@ impl GameshelfApp {
                     self.top_bar_focus = TopBarFocus::Library;
                     self.active_modal = ActiveModal::None;
                     self.active_achievements = None;
+                    self.achievement_source = None;
                     self.hero_banner = None;
                     self.active_ach_stats_mtime = None;
                     if let Some(sh) = self.shelves.get(idx) {
@@ -2268,6 +2574,7 @@ impl GameshelfApp {
                     }
                     self.shelf_focus = ShelfFocus::Cover;
                     self.active_achievements = None;
+                    self.achievement_source = None;
                     self.hero_banner = None;
                     self.active_ach_stats_mtime = None;
                     return self.warmup_visible_media_task();
@@ -2358,10 +2665,22 @@ impl GameshelfApp {
                 self.start_launch_game(game)
             }
             Message::LaunchGameById(id) => {
+                if matches!(self.active_modal,ActiveModal::Downloads) && !self.games.iter().any(|g|g.id==id && g.installed) {
+                    self.show_toast(i18n::t(self.config.language,"Refreshing library…","Aggiornamento libreria…"));
+                    return self.update(Message::RescanLibrary)
+                }
                 let Some(game) = self.games.iter().find(|g| g.id == id).cloned() else {
                     return Task::none();
                 };
                 self.start_launch_game(game)
+            }
+            Message::DlcLoaded(id,lang,data) => {
+                if lang==self.config.language {
+                    if let (Some(game),Some(data))=(self.games.iter_mut().find(|g|g.id==id),data){
+                        scanners::dlc::apply(game,&data);
+                    }
+                }
+                Task::none()
             }
             Message::OpenDetails(tab) => {
                 sound::play(
@@ -2375,6 +2694,9 @@ impl GameshelfApp {
                 self.open_details_for(gid, tab)
             }
             Message::CloseModal => {
+                if matches!(self.active_modal, ActiveModal::Keyboard(_)) {
+                    self.kb_buffer.clear();
+                }
                 self.held_nav_key = None;
                 sound::play(
                     UiSound::Back,
@@ -2385,6 +2707,20 @@ impl GameshelfApp {
                     ActiveModal::Keyboard(KeyboardTarget::Search) => {
                         self.kb_return_to_manage = false;
                         self.active_modal = ActiveModal::Search;
+                        Task::none()
+                    }
+                    ActiveModal::Keyboard(KeyboardTarget::AddOwnedGameQuery) => {
+                        self.kb_return_to_manage = false;
+                        self.active_modal = ActiveModal::AddOwnedGame;
+                        Task::none()
+                    }
+                    ActiveModal::Keyboard(KeyboardTarget::StoreAuthCode) => {
+                        self.kb_return_to_manage = false;
+                        self.active_modal = if self.store_auth_inline.is_some() {
+                            ActiveModal::Studio(StudioTab::Settings)
+                        } else {
+                            ActiveModal::StoreAuth(self.store_auth_provider)
+                        };
                         Task::none()
                     }
                     ActiveModal::Keyboard(KeyboardTarget::RenameGame(_)) => {
@@ -2424,6 +2760,7 @@ impl GameshelfApp {
                         self.studio_exit_focused = false;
                         self.details_game_id = None;
                         self.wp_discover_attempts = 0;
+                        self.store_auth_inline = None;
                         self.active_modal = ActiveModal::None;
                         self.top_bar_focus = TopBarFocus::Library;
                         if was_details {
@@ -2444,6 +2781,7 @@ impl GameshelfApp {
                 self.manage_sub = ManageSubView::Root;
                 self.manage_card_idx = 0;
                 self.manage_card_open = false;
+                self.manage_sub = ManageSubView::Root;
                 self.manage_focus_idx = 0;
                 self.manage_hide_confirm = false;
                 self.manage_hide_confirm_idx = 0;
@@ -2472,7 +2810,21 @@ impl GameshelfApp {
                     }
                 }
                 self.active_modal = ActiveModal::Details(tab);
-                hero_task
+                if let Some(game) = self.details_game_cloned() {
+                    if tab==DetailsTab::Info {
+                        hero_task=Task::batch([hero_task,scanners::dlc::detail_task(&game,self.config.language)]);
+                    }
+                    let missing = match tab {
+                        DetailsTab::Info => game.info.overview.as_deref().is_none_or(|s| s.trim().is_empty()),
+                        DetailsTab::Achievements => !self.achievements_match(&game.id)
+                            || self.active_achievements.as_ref().is_none_or(|s| s.total == 0),
+                        _ => false,
+                    };
+                    if missing {
+                        return Task::batch([hero_task, self.load_game_data(game)]);
+                    }
+                }
+                Task::batch([hero_task, self.load_visible_icons()])
             }
             Message::ToggleFavorite(gid) => {
                 sound::play(
@@ -2675,6 +3027,7 @@ impl GameshelfApp {
                 );
                 self.active_modal = ActiveModal::None;
                 self.onboarding_step = 0;
+                self.onboarding_step2_focus = 0;
                 self.onboarding_open = true;
                 Task::none()
             }
@@ -2685,12 +3038,19 @@ impl GameshelfApp {
                     self.config.audio.volume,
                 );
                 self.onboarding_step = step.min(2);
+                if self.onboarding_step == 1 {
+                    self.onboarding_step2_focus = 0;
+                }
                 if self.onboarding_step == 2
                     && !self.pc_scan_running
                     && self.pc_scan_results.is_empty()
                 {
                     return self.update(Message::StartPcScan);
                 }
+                Task::none()
+            }
+            Message::FocusOnboardingStep2(idx) => {
+                self.onboarding_step2_focus = idx.min(5);
                 Task::none()
             }
             Message::OnboardingSkip => {
@@ -2762,6 +3122,7 @@ impl GameshelfApp {
                 );
                 self.manage_card_idx = idx.min(3);
                 self.manage_card_open = true;
+                self.manage_sub = ManageSubView::Root;
                 self.manage_focus_idx = 0;
                 if let Some(g) = self.details_game() {
                     self.wallpapers = media::list_wallpapers(&g.id);
@@ -2776,6 +3137,7 @@ impl GameshelfApp {
                 );
                 self.set_cover_crop_editing(false);
                 self.manage_card_open = false;
+                self.manage_sub = ManageSubView::Root;
                 self.manage_focus_idx = 0;
                 self.manage_hide_confirm = false;
                 self.manage_hide_confirm_idx = 0;
@@ -3068,6 +3430,102 @@ impl GameshelfApp {
                 }
                 Task::none()
             }
+            Message::DiscoverCover => {
+                let Some(g) = self.details_game_cloned() else {
+                    return Task::none();
+                };
+                if self.cover_searching {
+                    return Task::none();
+                }
+                self.cover_searching = true;
+                let sgdb_key = self.config.wallpaper_search.steamgriddb_api_key.clone();
+                let aspect = self.config.appearance.aspect;
+                let radius = self.config.appearance.radius as f32;
+                let framing = self
+                    .config
+                    .ui
+                    .cover_frames
+                    .get(&g.id)
+                    .copied()
+                    .unwrap_or_default();
+                let gid = g.id.clone();
+                let title = g.title.clone();
+                let appid = g.appid.clone();
+                let shelf_id = g.shelf_id.clone();
+                Task::perform(
+                    async move {
+                        let res = media::find_next_cover_for_game(
+                            &gid,
+                            &title,
+                            appid.as_deref(),
+                            &shelf_id,
+                            &sgdb_key,
+                            true,
+                            aspect,
+                            radius,
+                            framing,
+                            false,
+                        )
+                        .await;
+                        (gid, res)
+                    },
+                    |(gid, res)| Message::CoverDiscovered(gid, res),
+                )
+            }
+            Message::CoverDiscovered(gid, res) => {
+                self.cover_searching = false;
+                if let Some((path, handle, src)) = res {
+                    let p_str = path.to_string_lossy().to_string();
+                    self.config.ui.custom_covers.remove(&gid);
+                    let _ = storage::save_config(&self.config);
+                    self.cover_handles.insert((gid.clone(), false), handle);
+                    self.cover_handles.remove(&(gid.clone(), true));
+                    self.loading_covers.remove(&(gid.clone(), false));
+                    self.loading_covers.remove(&(gid.clone(), true));
+                    self.failed_covers.remove(&(gid.clone(), false));
+                    self.failed_covers.remove(&(gid.clone(), true));
+                    for item in &mut self.games {
+                        if item.id == gid {
+                            item.cover_path = Some(p_str.clone());
+                        }
+                    }
+                    self.rebuild_shelves();
+                    storage::save_fast_cache(&self.games);
+                    self.show_toast(match self.config.language {
+                        Lang::En => format!("Cover updated ({src})"),
+                        Lang::It => format!("Copertina aggiornata ({src})"),
+                    });
+                    return self.warmup_visible_media_task();
+                } else {
+                    self.show_toast(i18n::t(
+                        self.config.language,
+                        "No better cover found",
+                        "Nessuna copertina migliore trovata",
+                    ));
+                }
+                Task::none()
+            }
+            Message::ClearAutoCoverCache => {
+                let removed = media::clear_auto_cover_cache(&self.config.ui.custom_covers);
+                self.cover_handles.clear();
+                self.loading_covers.clear();
+                self.failed_covers.clear();
+                for g in &mut self.games {
+                    if !self.config.ui.custom_covers.contains_key(&g.id)
+                        && g.cover_path
+                            .as_deref()
+                            .is_some_and(|p| p.to_ascii_lowercase().contains("pc-covers"))
+                    {
+                        g.cover_path = None;
+                    }
+                }
+                storage::save_fast_cache(&self.games);
+                self.show_toast(match self.config.language {
+                    Lang::En => format!("Cleared {removed} auto covers — rescanning…"),
+                    Lang::It => format!("Rimosse {removed} copertine auto — aggiorno…"),
+                });
+                self.update(Message::RescanLibrary)
+            }
             Message::ResetCustomCover => {
                 if let Some(g) = self.details_game_cloned() {
                     if !self.config.ui.custom_covers.contains_key(&g.id) {
@@ -3190,6 +3648,8 @@ impl GameshelfApp {
                         self.config.emulators.retroachievements_api_key.clone()
                     }
                     KeyboardTarget::XboxOpenXblKey => self.config.stores.xbox_openxbl_key.clone(),
+                    KeyboardTarget::AddOwnedGameQuery => self.add_owned_query.clone(),
+                    KeyboardTarget::StoreAuthCode => self.store_auth_code.clone(),
                 };
                 self.kb_return_to_manage =
                     matches!(self.active_modal, ActiveModal::Details(DetailsTab::Manage));
@@ -3322,6 +3782,7 @@ impl GameshelfApp {
             }
             Message::SelectSettingsSection(sec) => {
                 self.studio_exit_focused = false;
+                self.store_auth_inline = None;
                 self.studio_section = sec;
                 self.studio_item_idx = 0;
                 self.studio_stage_idx = 0;
@@ -3330,6 +3791,7 @@ impl GameshelfApp {
             Message::SelectStudioItem(idx) => {
                 let items = ui::studio::section_items(self.studio_section);
                 let max = items.len().saturating_sub(1);
+                self.store_auth_inline = None;
                 self.studio_item_idx = idx.min(max);
                 self.studio_stage_idx = 0;
                 self.studio_pane = StudioPane::Items;
@@ -3904,18 +4366,32 @@ impl GameshelfApp {
                 let _ = storage::save_config(&self.config);
                 self.update(Message::RescanLibrary)
             }
+            Message::ToggleStore(src, v) => {
+                match src {
+                    GameSource::Minecraft => self.config.stores.minecraft = v,
+                    GameSource::Rockstar => self.config.stores.rockstar = v,
+                    GameSource::BattleNet => self.config.stores.battlenet = v,
+                    GameSource::Riot => self.config.stores.riot = v,
+                    GameSource::HoyoPlay => self.config.stores.hoyoplay = v,
+                    GameSource::Itch => self.config.stores.itch = v,
+                    GameSource::Epic => self.config.stores.epic = v,
+                    GameSource::Gog => self.config.stores.gog = v,
+                    GameSource::Ubisoft => self.config.stores.ubisoft = v,
+                    GameSource::Ea => self.config.stores.ea = v,
+                    GameSource::Xbox => self.config.stores.xbox = v,
+                    GameSource::Steam => self.config.steam.enabled = v,
+                    GameSource::Custom | GameSource::Emulator => {}
+                }
+                let _ = storage::save_config(&self.config);
+                self.update(Message::RescanLibrary)
+            }
             Message::ToggleAutoEmulators(v) => {
                 self.config.emulators.auto_detect = v;
                 let _ = storage::save_config(&self.config);
                 self.update(Message::RescanLibrary)
             }
             Message::ConnectSteamBrowser => {
-                self.mark_action_busy(SettingsActionId::ConnectSteam);
-                let p = self.config.steam.path.clone();
-                Task::perform(
-                    async move { scanners::stores::connect_steam_browser(&p).await },
-                    Message::SteamConnectFinished,
-                )
+                self.update(Message::OpenStoreAuth(StoreAuthProvider::Steam))
             }
             Message::SteamConnectFinished(res) => {
                 self.settings_busy.remove(&SettingsActionId::ConnectSteam);
@@ -3937,22 +4413,42 @@ impl GameshelfApp {
                 Task::none()
             }
             Message::ConnectEpicLegendary => {
-                self.mark_action_busy(SettingsActionId::ConnectEpic);
-                self.show_toast(i18n::t(
-                    self.config.language,
-                    "Opening Epic sign-in…",
-                    "Apertura accesso Epic…",
-                ));
-                Task::perform(
-                    async { scanners::stores::connect_epic_legendary().await },
-                    Message::EpicConnectFinished,
-                )
+                if scanners::stores::is_epic_session_saved() {
+                    self.mark_action_busy(SettingsActionId::ConnectEpic);
+                    self.show_toast(i18n::t(
+                        self.config.language,
+                        "Syncing Epic library…",
+                        "Sincronizzazione libreria Epic…",
+                    ));
+                    Task::perform(
+                        async { scanners::stores::connect_epic_legendary(None).await },
+                        Message::EpicConnectFinished,
+                    )
+                } else {
+                    self.update(Message::OpenStoreAuth(StoreAuthProvider::Epic))
+                }
             }
             Message::EpicConnectFinished(res) => {
                 self.settings_busy.remove(&SettingsActionId::ConnectEpic);
+                self.store_auth_busy = false;
                 match res {
                     Ok(cnt) => {
-                        self.epic_connected = true;
+                        if !self.config.stores.epic {
+                            self.config.stores.epic = true;
+                            let _ = storage::save_config(&self.config);
+                        }
+                        self.refresh_store_sync_status();
+                        let ui_active = matches!(
+                            self.active_modal,
+                            ActiveModal::StoreAuth(StoreAuthProvider::Epic)
+                        ) || self.store_auth_inline == Some(StoreAuthProvider::Epic);
+                        if ui_active {
+                            self.store_auth_phase = StoreAuthPhase::Done { count: cnt };
+                            self.store_auth_focus = 0;
+                        }
+                        self.store_auth_code.clear();
+                        self.store_auth_error = None;
+                        self.store_auth_show_manual = false;
                         let done_msg = match self.config.language {
                             Lang::En => format!("Synced {cnt} Epic"),
                             Lang::It => format!("Epic · {cnt} giochi"),
@@ -3964,6 +4460,657 @@ impl GameshelfApp {
                                 self.config.language,
                                 "Epic titles synced",
                                 "Titoli Epic sincronizzati"
+                            )
+                        ));
+                        self.update(Message::RescanLibrary)
+                    }
+                    Err(e) => {
+                        if let Some(msg) = e.strip_prefix("AUTH_REQUIRED:") {
+                            let clean = msg.trim().to_string();
+                            self.store_auth_provider = StoreAuthProvider::Epic;
+                            self.store_auth_phase = StoreAuthPhase::Error(clean.clone());
+                            self.store_auth_error = Some(clean.clone());
+                            self.store_auth_focus = 0;
+                            if !self.onboarding_open && matches!(self.active_modal, ActiveModal::Studio(_)) {
+                                self.store_auth_inline = Some(StoreAuthProvider::Epic);
+                            } else {
+                                self.active_modal = ActiveModal::StoreAuth(StoreAuthProvider::Epic);
+                            }
+                            self.show_toast(clean);
+                        } else {
+                            if matches!(
+                                self.active_modal,
+                                ActiveModal::StoreAuth(StoreAuthProvider::Epic)
+                            ) || self.store_auth_inline == Some(StoreAuthProvider::Epic)
+                            {
+                                self.store_auth_phase = StoreAuthPhase::Error(e.clone());
+                                self.store_auth_error = Some(e.clone());
+                                self.store_auth_focus = 0;
+                            }
+                            self.show_toast(e);
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            Message::OpenStoreAuth(provider) => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                let already_linked = match provider {
+                    StoreAuthProvider::Epic => self.epic_connected,
+                    StoreAuthProvider::Gog => self.gog_connected,
+                    StoreAuthProvider::Steam => self.steam_owned_count > 0,
+                };
+                if already_linked {
+                    self.store_auth_provider = provider;
+                    self.store_auth_phase = StoreAuthPhase::AccountMenu;
+                    self.store_auth_code.clear();
+                    self.store_auth_error = None;
+                    self.store_auth_busy = false;
+                    self.store_auth_show_manual = false;
+                    self.store_auth_focus = 0;
+                    if !self.onboarding_open && matches!(self.active_modal, ActiveModal::Studio(_)) {
+                        self.store_auth_inline = Some(provider);
+                    } else {
+                        self.store_auth_inline = None;
+                        self.active_modal = ActiveModal::StoreAuth(provider);
+                    }
+                    Task::none()
+                } else {
+                    self.update(Message::StartStoreWebAuth(provider))
+                }
+            }
+            Message::StartStoreWebAuth(provider) => {
+                if let Some(prev) = self.store_auth_cancel.take() {
+                    prev.store(true, Ordering::SeqCst);
+                }
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.store_auth_cancel = Some(cancel.clone());
+                self.store_auth_provider = provider;
+                self.store_auth_phase = StoreAuthPhase::SigningIn;
+                self.store_auth_code.clear();
+                self.store_auth_error = None;
+                self.store_auth_busy = false;
+                self.store_auth_show_manual = false;
+                self.store_auth_focus = 0;
+                self.launch_phase = 0.0;
+                if !self.onboarding_open && matches!(self.active_modal, ActiveModal::Studio(_)) {
+                    self.store_auth_inline = Some(provider);
+                } else {
+                    self.store_auth_inline = None;
+                    self.active_modal = ActiveModal::StoreAuth(provider);
+                }
+                Task::perform(
+                    async move {
+                        scanners::store_auth::capture_store_auth_code(provider, cancel).await
+                    },
+                    move |res| Message::StoreWebAuthCodeCaptured(provider, res),
+                )
+            }
+            Message::StoreWebAuthCodeCaptured(provider, res) => {
+                self.store_auth_cancel = None;
+                let ui_active = matches!(self.active_modal, ActiveModal::StoreAuth(p) if p == provider)
+                    || self.store_auth_inline == Some(provider);
+                if !ui_active {
+                    return Task::none();
+                }
+                match res {
+                    Ok(code) => {
+                        self.store_auth_phase = StoreAuthPhase::Syncing;
+                        self.store_auth_busy = true;
+                        self.store_auth_error = None;
+                        match provider {
+                            StoreAuthProvider::Epic => {
+                                self.mark_action_busy(SettingsActionId::ConnectEpic);
+                                Task::perform(
+                                    async move {
+                                        scanners::stores::connect_epic_legendary(Some(code)).await
+                                    },
+                                    Message::EpicConnectFinished,
+                                )
+                            }
+                            StoreAuthProvider::Gog => {
+                                self.mark_action_busy(SettingsActionId::ConnectGog);
+                                Task::perform(
+                                    async move {
+                                        scanners::stores::connect_gog_library(Some(code)).await
+                                    },
+                                    Message::GogConnectFinished,
+                                )
+                            }
+                            StoreAuthProvider::Steam => {
+                                match scanners::stores::save_steam_web_owned_snapshot(&code) {
+                                    Ok((count, api_key_opt)) => {
+                                        if let Some(k) = api_key_opt {
+                                            self.config.steam.web_api_key = k;
+                                            let _ = storage::save_config(&self.config);
+                                        }
+                                        self.refresh_store_sync_status();
+                                        self.store_auth_phase = StoreAuthPhase::Done {
+                                            count: if count > 0 { count } else { self.steam_owned_count },
+                                        };
+                                        self.store_auth_busy = false;
+                                        self.show_toast(format!(
+                                            "{}: {count}",
+                                            i18n::t(
+                                                self.config.language,
+                                                "Steam account linked",
+                                                "Account Steam collegato",
+                                            )
+                                        ));
+                                        self.update(Message::RescanLibrary)
+                                    }
+                                    Err(e) => {
+                                        self.store_auth_busy = false;
+                                        self.store_auth_phase = StoreAuthPhase::Error(e);
+                                        self.store_auth_focus = 0;
+                                        Task::none()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if e == "CANCELLED" {
+                            return self.update(Message::CloseStoreAuth);
+                        }
+                        let clean = e.strip_prefix("CANCELLED:").unwrap_or(&e).trim().to_string();
+                        self.store_auth_phase = StoreAuthPhase::Error(clean);
+                        self.store_auth_focus = 0;
+                        Task::none()
+                    }
+                }
+            }
+            Message::ToggleStoreAuthManualFallback => {
+                self.store_auth_show_manual = !self.store_auth_show_manual;
+                Task::none()
+            }
+            Message::UnlinkStoreAccount(provider) => {
+                self.store_auth_code.clear();
+                if let Some(cancel) = self.store_auth_cancel.take() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                let removed = scanners::stores::unlink_store_account(provider);
+                let cleared = if provider == StoreAuthProvider::Steam {
+                    self.config.steam.web_api_key.clear();
+                    storage::save_config(&self.config)
+                } else { Ok(()) };
+                self.refresh_store_sync_status();
+                if removed.is_err() || cleared.is_err() {
+                    self.show_toast(i18n::t(self.config.language, "Some local account data could not be removed.", "Alcuni dati locali dell'account non sono stati rimossi."));
+                    return Task::none();
+                }
+                self.store_auth_busy = false;
+                self.store_auth_error = None;
+                self.store_auth_inline = None;
+                if matches!(self.active_modal, ActiveModal::StoreAuth(_)) {
+                    self.active_modal = if self.onboarding_open {
+                        ActiveModal::None
+                    } else {
+                        ActiveModal::Studio(StudioTab::Settings)
+                    };
+                }
+                self.show_toast(i18n::t(
+                    self.config.language,
+                    "Account disconnected",
+                    "Account scollegato",
+                ));
+                self.update(Message::RescanLibrary)
+            }
+            Message::CloseStoreAuth => {
+                self.store_auth_code.clear();
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                if let Some(cancel) = self.store_auth_cancel.take() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                self.store_auth_error = None;
+                self.store_auth_busy = false;
+                self.store_auth_show_manual = false;
+                self.store_auth_inline = None;
+                if matches!(self.active_modal, ActiveModal::StoreAuth(_)) {
+                    self.active_modal = if self.onboarding_open {
+                        ActiveModal::None
+                    } else {
+                        ActiveModal::Studio(StudioTab::Settings)
+                    };
+                }
+                Task::none()
+            }
+            Message::OpenStoreAuthBrowser => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                let url = match self.store_auth_provider {
+                    StoreAuthProvider::Epic => scanners::stores::EPIC_LOGIN_URL,
+                    StoreAuthProvider::Gog => scanners::stores::GOG_LOGIN_URL,
+                    StoreAuthProvider::Steam => scanners::stores::STEAM_LOGIN_URL,
+                };
+                launcher::open_url(url);
+                self.store_auth_focus = 3;
+                self.show_toast(i18n::t(
+                    self.config.language,
+                    "Browser opened — sign in and enter the code below.",
+                    "Browser aperto — accedi e inserisci il codice qui sotto.",
+                ));
+                Task::none()
+            }
+            Message::StoreAuthCodeChanged(code) => {
+                self.store_auth_code = code;
+                self.store_auth_error = None;
+                if !self.store_auth_code.trim().is_empty() {
+                    self.store_auth_focus = 4;
+                }
+                Task::none()
+            }
+            Message::SubmitStoreAuth => {
+                if self.store_auth_busy {
+                    return Task::none();
+                }
+                let raw = std::mem::take(&mut self.store_auth_code).trim().to_string();
+                if raw.is_empty() {
+                    self.store_auth_error = Some(
+                        i18n::t(
+                            self.config.language,
+                            "Enter the authorization code or redirect link first.",
+                            "Inserisci prima il codice o il link di ritorno.",
+                        )
+                        .to_string(),
+                    );
+                    return Task::none();
+                }
+                self.store_auth_phase = StoreAuthPhase::Syncing;
+                self.store_auth_busy = true;
+                self.store_auth_error = None;
+                match self.store_auth_provider {
+                    StoreAuthProvider::Epic => {
+                        self.mark_action_busy(SettingsActionId::ConnectEpic);
+                        Task::perform(
+                            async move { scanners::stores::connect_epic_legendary(Some(raw)).await },
+                            Message::EpicConnectFinished,
+                        )
+                    }
+                    StoreAuthProvider::Gog => {
+                        self.mark_action_busy(SettingsActionId::ConnectGog);
+                        Task::perform(
+                            async move { scanners::stores::connect_gog_library(Some(raw)).await },
+                            Message::GogConnectFinished,
+                        )
+                    }
+                    StoreAuthProvider::Steam => {
+                        match scanners::stores::save_steam_web_owned_snapshot(&raw) {
+                            Ok((count, api_key_opt)) => {
+                                if let Some(k) = api_key_opt {
+                                    self.config.steam.web_api_key = k;
+                                    let _ = storage::save_config(&self.config);
+                                }
+                                self.refresh_store_sync_status();
+                                self.store_auth_phase = StoreAuthPhase::Done {
+                                    count: if count > 0 { count } else { self.steam_owned_count },
+                                };
+                                self.store_auth_busy = false;
+                                self.update(Message::RescanLibrary)
+                            }
+                            Err(e) => {
+                                self.store_auth_busy = false;
+                                self.store_auth_phase = StoreAuthPhase::Error(e);
+                                self.store_auth_focus = 0;
+                                Task::none()
+                            }
+                        }
+                    }
+                }
+            }
+            Message::OpenImportStores => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.import_stores_focus = 0;
+                self.import_stores_busy = false;
+                self.import_stores_status = None;
+                self.active_modal = ActiveModal::ImportStores;
+                Task::none()
+            }
+            Message::CloseImportStores => {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.import_stores_busy = false;
+                if matches!(self.active_modal, ActiveModal::ImportStores) {
+                    self.active_modal = if self.onboarding_open {
+                        ActiveModal::None
+                    } else {
+                        ActiveModal::Studio(StudioTab::Settings)
+                    };
+                }
+                Task::none()
+            }
+            Message::ImportFromPlaynite => {
+                if self.import_stores_busy {
+                    return Task::none();
+                }
+                self.import_stores_busy = true;
+                self.import_stores_status = None;
+                self.mark_action_busy(SettingsActionId::ImportPlaynite);
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(scanners::stores::import_from_playnite)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    },
+                    |res| Message::ExternalLibraryImportFinished("Playnite".to_string(), res),
+                )
+            }
+            Message::ImportFromGalaxy => {
+                if self.import_stores_busy {
+                    return Task::none();
+                }
+                self.import_stores_busy = true;
+                self.import_stores_status = None;
+                self.mark_action_busy(SettingsActionId::ImportGalaxy);
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(scanners::stores::import_from_galaxy)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    },
+                    |res| Message::ExternalLibraryImportFinished("GOG Galaxy".to_string(), res),
+                )
+            }
+            Message::ScanLocalStoreCaches => {
+                let mut changed = false;
+                if !self.config.stores.ubisoft {
+                    self.config.stores.ubisoft = true;
+                    changed = true;
+                }
+                if !self.config.stores.ea {
+                    self.config.stores.ea = true;
+                    changed = true;
+                }
+                if changed {
+                    let _ = storage::save_config(&self.config);
+                }
+                self.import_stores_status = Some((
+                    true,
+                    i18n::t(
+                        self.config.language,
+                        "Scanning local Ubisoft Connect & EA App caches…",
+                        "Scansione cache locali di Ubisoft Connect ed EA App…",
+                    )
+                    .to_string(),
+                ));
+                self.update(Message::RescanLibrary)
+            }
+            Message::ExternalLibraryImportFinished(label, res) => {
+                self.import_stores_busy = false;
+                self.settings_busy.remove(&SettingsActionId::ImportPlaynite);
+                self.settings_busy.remove(&SettingsActionId::ImportGalaxy);
+                match res {
+                    Ok((ubi_added, ea_added)) => {
+                        let mut changed = false;
+                        if ubi_added > 0 && !self.config.stores.ubisoft {
+                            self.config.stores.ubisoft = true;
+                            changed = true;
+                        }
+                        if ea_added > 0 && !self.config.stores.ea {
+                            self.config.stores.ea = true;
+                            changed = true;
+                        }
+                        if changed {
+                            let _ = storage::save_config(&self.config);
+                        }
+                        self.refresh_store_sync_status();
+                        let total = ubi_added + ea_added;
+                        let msg = if total > 0 {
+                            match self.config.language {
+                                Lang::En => format!(
+                                    "Imported from {label}: {ubi_added} Ubisoft, {ea_added} EA"
+                                ),
+                                Lang::It => format!(
+                                    "Importati da {label}: {ubi_added} Ubisoft, {ea_added} EA"
+                                ),
+                            }
+                        } else {
+                            match self.config.language {
+                                Lang::En => {
+                                    format!("{label}: no new Ubisoft or EA titles found")
+                                }
+                                Lang::It => format!(
+                                    "{label}: nessun nuovo titolo Ubisoft o EA trovato"
+                                ),
+                            }
+                        };
+                        self.import_stores_status = Some((true, msg.clone()));
+                        self.show_toast(msg);
+                        self.update(Message::RescanLibrary)
+                    }
+                    Err(e) => {
+                        self.import_stores_status = Some((false, e.clone()));
+                        self.show_toast(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::SyncGogLibrary => {
+                if scanners::stores::is_gog_connected() {
+                    self.mark_action_busy(SettingsActionId::ConnectGog);
+                    self.show_toast(i18n::t(
+                        self.config.language,
+                        "Syncing GOG library…",
+                        "Sincronizzazione libreria GOG…",
+                    ));
+                    Task::perform(
+                        async { scanners::stores::connect_gog_library(None).await },
+                        Message::GogConnectFinished,
+                    )
+                } else {
+                    self.update(Message::OpenStoreAuth(StoreAuthProvider::Gog))
+                }
+            }
+            Message::GogConnectFinished(res) => {
+                self.settings_busy.remove(&SettingsActionId::ConnectGog);
+                self.store_auth_busy = false;
+                match res {
+                    Ok(cnt) => {
+                        if !self.config.stores.gog {
+                            self.config.stores.gog = true;
+                            let _ = storage::save_config(&self.config);
+                        }
+                        self.refresh_store_sync_status();
+                        let ui_active = matches!(
+                            self.active_modal,
+                            ActiveModal::StoreAuth(StoreAuthProvider::Gog)
+                        ) || self.store_auth_inline == Some(StoreAuthProvider::Gog);
+                        if ui_active {
+                            self.store_auth_phase = StoreAuthPhase::Done { count: cnt };
+                            self.store_auth_focus = 0;
+                        }
+                        self.store_auth_code.clear();
+                        self.store_auth_error = None;
+                        self.store_auth_show_manual = false;
+                        let done_msg = match self.config.language {
+                            Lang::En => format!("Synced {cnt} GOG"),
+                            Lang::It => format!("GOG · {cnt} giochi"),
+                        };
+                        self.mark_action_done(SettingsActionId::ConnectGog, done_msg);
+                        self.show_toast(format!(
+                            "{}: {cnt}",
+                            i18n::t(
+                                self.config.language,
+                                "GOG titles synced",
+                                "Titoli GOG sincronizzati"
+                            )
+                        ));
+                        self.update(Message::RescanLibrary)
+                    }
+                    Err(e) => {
+                        if let Some(msg) = e.strip_prefix("AUTH_REQUIRED:") {
+                            let clean = msg.trim().to_string();
+                            self.store_auth_provider = StoreAuthProvider::Gog;
+                            self.store_auth_phase = StoreAuthPhase::Error(clean.clone());
+                            self.store_auth_error = Some(clean.clone());
+                            self.store_auth_focus = 0;
+                            if !self.onboarding_open && matches!(self.active_modal, ActiveModal::Studio(_)) {
+                                self.store_auth_inline = Some(StoreAuthProvider::Gog);
+                            } else {
+                                self.active_modal = ActiveModal::StoreAuth(StoreAuthProvider::Gog);
+                            }
+                            self.show_toast(clean);
+                        } else {
+                            if matches!(
+                                self.active_modal,
+                                ActiveModal::StoreAuth(StoreAuthProvider::Gog)
+                            ) || self.store_auth_inline == Some(StoreAuthProvider::Gog)
+                            {
+                                self.store_auth_phase = StoreAuthPhase::Error(e.clone());
+                                self.store_auth_error = Some(e.clone());
+                                self.store_auth_focus = 0;
+                            }
+                            self.show_toast(e);
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            Message::SyncXboxLibrary => {
+                let key = self.config.stores.xbox_openxbl_key.trim().to_string();
+                if key.is_empty() {
+                    self.show_toast(i18n::t(
+                        self.config.language,
+                        "Enter your free OpenXBL API key first (xbl.io).",
+                        "Inserisci prima la tua chiave OpenXBL gratuita (xbl.io).",
+                    ));
+                    return self.update(Message::OpenKeyboard(KeyboardTarget::XboxOpenXblKey));
+                }
+                self.mark_action_busy(SettingsActionId::SyncXbox);
+                self.show_toast(i18n::t(
+                    self.config.language,
+                    "Syncing Xbox played titles…",
+                    "Sincronizzazione titoli Xbox…",
+                ));
+                Task::perform(
+                    async move { scanners::stores::sync_xbox_library(key).await },
+                    Message::XboxSyncFinished,
+                )
+            }
+            Message::XboxSyncFinished(res) => {
+                self.settings_busy.remove(&SettingsActionId::SyncXbox);
+                match res {
+                    Ok(cnt) => {
+                        if !self.config.stores.xbox {
+                            self.config.stores.xbox = true;
+                            let _ = storage::save_config(&self.config);
+                        }
+                        self.refresh_store_sync_status();
+                        let done_msg = match self.config.language {
+                            Lang::En => format!("Synced {cnt} Xbox"),
+                            Lang::It => format!("Xbox · {cnt} giochi"),
+                        };
+                        self.mark_action_done(SettingsActionId::SyncXbox, done_msg);
+                        self.show_toast(format!(
+                            "{}: {cnt}",
+                            i18n::t(
+                                self.config.language,
+                                "Xbox titles synced",
+                                "Titoli Xbox sincronizzati"
+                            )
+                        ));
+                        self.update(Message::RescanLibrary)
+                    }
+                    Err(e) => {
+                        let clean = e.strip_prefix("KEY_REQUIRED:").unwrap_or(&e).trim().to_string();
+                        self.show_toast(clean);
+                        Task::none()
+                    }
+                }
+            }
+            Message::ImportStoreOwnedJson(source) => {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file();
+                if let Some(path) = picked {
+                    let action_id = match source {
+                        GameSource::Ubisoft => Some(SettingsActionId::ImportUbisoft),
+                        GameSource::Ea => Some(SettingsActionId::ImportEa),
+                        _ => None,
+                    };
+                    if let Some(id) = action_id {
+                        self.mark_action_busy(id);
+                    }
+                    Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                scanners::stores::import_store_owned_json(source, &path)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                        },
+                        move |res| Message::StoreJsonImportFinished(source, res),
+                    )
+                } else {
+                    Task::none()
+                }
+            }
+            Message::StoreJsonImportFinished(source, res) => {
+                match source {
+                    GameSource::Ubisoft => {
+                        self.settings_busy.remove(&SettingsActionId::ImportUbisoft);
+                    }
+                    GameSource::Ea => {
+                        self.settings_busy.remove(&SettingsActionId::ImportEa);
+                    }
+                    _ => {}
+                }
+                match res {
+                    Ok(cnt) => {
+                        match source {
+                            GameSource::Ubisoft if !self.config.stores.ubisoft => {
+                                self.config.stores.ubisoft = true;
+                                let _ = storage::save_config(&self.config);
+                            }
+                            GameSource::Ea if !self.config.stores.ea => {
+                                self.config.stores.ea = true;
+                                let _ = storage::save_config(&self.config);
+                            }
+                            _ => {}
+                        }
+                        self.refresh_store_sync_status();
+                        let store_name = match source {
+                            GameSource::Ubisoft => "Ubisoft",
+                            GameSource::Ea => "EA",
+                            _ => "Store",
+                        };
+                        let done_msg = match self.config.language {
+                            Lang::En => format!("Imported {cnt} {store_name}"),
+                            Lang::It => format!("{store_name} · {cnt} giochi"),
+                        };
+                        match source {
+                            GameSource::Ubisoft => {
+                                self.mark_action_done(SettingsActionId::ImportUbisoft, done_msg);
+                            }
+                            GameSource::Ea => {
+                                self.mark_action_done(SettingsActionId::ImportEa, done_msg);
+                            }
+                            _ => {}
+                        }
+                        self.show_toast(format!(
+                            "{} ({store_name}): {cnt}",
+                            i18n::t(
+                                self.config.language,
+                                "Imported JSON titles",
+                                "Titoli JSON importati"
                             )
                         ));
                         self.update(Message::RescanLibrary)
@@ -3983,7 +5130,7 @@ impl GameshelfApp {
                 } else {
                     window::Mode::Windowed
                 };
-                window::get_latest()
+                window::get_oldest()
                     .and_then(move |id| window::change_mode(id, mode))
                     .chain(sync_window_metrics_task())
             }
@@ -4072,6 +5219,31 @@ impl GameshelfApp {
                 let _ = storage::save_config(&self.config);
                 Task::none()
             }
+            Message::RefreshDlc => {
+                if self.settings_busy.contains_key(&SettingsActionId::RefreshDlc){return Task::none()}
+                self.mark_action_busy(SettingsActionId::RefreshDlc);
+                let mut ids=Vec::new();
+                if self.config.steam.enabled && !net::offline(){
+                    ids.extend(self.games.iter().filter(|g|g.source==GameSource::Steam)
+                        .filter_map(|g|g.appid.clone()).filter(|k|downloads::valid_id(k)));
+                    ids.sort();
+                    ids.dedup();
+                }
+                Task::perform(scanners::dlc::refresh_all(ids,self.config.language),|(n,total)|Message::DlcRefreshed(n,total))
+            }
+            Message::DlcRefreshed(n,total) => {
+                let lang=self.config.language;
+                let label=if total==0{i18n::t(lang,"Local DLC","DLC locali").to_owned()}else{format!("Steam {n}/{total}")};
+                self.mark_action_done(SettingsActionId::RefreshDlc,label.clone());
+                self.show_toast(&format!("DLC · {label}"));
+                self.update(Message::RescanLibrary)
+            }
+            Message::EpicManaged(sent)=>{
+                if !sent{
+                    self.show_toast(i18n::t(self.config.language,"Epic could not open. Check launcher setup.","Impossibile aprire Epic. Verifica il launcher."));
+                }
+                Task::none()
+            }
             Message::RescanLibrary => {
                 self.failed_covers.clear();
                 self.mark_action_busy(SettingsActionId::RescanLibrary);
@@ -4121,7 +5293,7 @@ impl GameshelfApp {
                 Task::none()
             }
             Message::MinimizeWindow => {
-                window::get_latest().and_then(|id| window::minimize(id, true))
+                window::get_oldest().and_then(|id| window::minimize(id, true))
             }
             Message::ForceCloseActiveGame => {
                 if launcher::force_close_active_game() {
@@ -4243,8 +5415,8 @@ impl GameshelfApp {
                     },
                     lead: i18n::t(
                         lang,
-                        "Download and install directly from GitHub Releases? Your portable data/ folder, covers, and settings stay untouched.",
-                        "Vuoi scaricare e installare subito da GitHub Releases? La tua cartella data/, copertine e impostazioni restano intatte.",
+                        "Download and install directly from GitHub Releases? Your GameshelfData folder, covers, and settings stay untouched.",
+                        "Vuoi scaricare e installare subito da GitHub Releases? La tua cartella GameshelfData, copertine e impostazioni restano intatte.",
                     )
                     .to_string(),
                     bullets,
@@ -4267,7 +5439,7 @@ impl GameshelfApp {
                 let Some(upd) = self.available_update.clone() else {
                     return Task::none();
                 };
-                let Some(asset_url) = upd.asset_url else {
+                if upd.asset_url.is_none() {
                     launcher::open_url(&upd.html_url);
                     return Task::none();
                 };
@@ -4275,7 +5447,7 @@ impl GameshelfApp {
                 self.update_download_pct = Some(0);
                 Task::run(
                     iced::stream::channel(32, move |mut tx| async move {
-                        updater::download_and_apply_update(asset_url, |ev| {
+                        updater::download_and_apply_update(upd, |ev| {
                             let _ = tx.try_send(ev);
                         })
                         .await;
@@ -4317,6 +5489,17 @@ impl GameshelfApp {
                 },
                 |r| Message::CustomGameExePicked(r.ok().flatten()),
             ),
+            Message::RelocateCustom(id,choice) => {
+                let Some(path)=choice else{return Task::none()};
+                let file=Path::new(&path);
+                if !file.is_file() || !file.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("exe")){return Task::none()}
+                let Some(cg)=self.config.custom_games.iter_mut().find(|g|g.source==GameSource::Custom && scanners::stores::custom_id(&g.id)==id) else{return Task::none()};
+                cg.exe=path;
+                cg.uninstalled=false;
+                self.config.ui.custom_exes.remove(&id);
+                let _=storage::save_config(&self.config);
+                self.update(Message::RescanLibrary)
+            }
             Message::CustomGameExePicked(path) => {
                 if let Some(p) = path {
                     let mut chosen_path = p.clone();
@@ -4376,6 +5559,19 @@ impl GameshelfApp {
                         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                         .collect::<String>()
                 );
+                if self.config.custom_games.iter().any(|g|!g.uninstalled && g.exe.eq_ignore_ascii_case(&exe) && g.args.trim()==self.new_custom_args.trim()){
+                    self.show_toast(i18n::t(self.config.language,"This launch profile already exists.","Questo profilo esiste gia."));
+                    return Task::none();
+                }
+                let mut id = id;
+                if self.config.custom_games.iter().any(|g|scanners::stores::custom_id(&g.id)==id){
+                    let context = format!("{}\\0{}",exe.to_ascii_lowercase(),self.new_custom_args.trim());
+                    id.push_str(&format!("-{}",scanners::path_tag(&context)));
+                    if self.config.custom_games.iter().any(|g|g.id==id){
+                        self.show_toast(i18n::t(self.config.language,"This launch profile already exists.","Questo profilo esiste gia."));
+                        return Task::none();
+                    }
+                }
                 let shelf = if let Some(cid) = self.new_custom_shelf.strip_prefix("cat:") {
                     if let Some(cat) = self.config.ui.categories.iter_mut().find(|c| c.id == cid) {
                         if !cat.game_ids.contains(&id) {
@@ -4393,6 +5589,9 @@ impl GameshelfApp {
                     args: self.new_custom_args.trim().to_string(),
                     shelf: shelf.clone(),
                     icon_path: None,
+                    source: GameSource::Custom,
+                    appid: None,
+                    uninstalled: false,
                 });
                 self.new_custom_title.clear();
                 self.new_custom_exe.clear();
@@ -4545,15 +5744,17 @@ impl GameshelfApp {
                         .and_then(|s| s.to_str())
                         .unwrap_or("Emulator")
                         .to_string();
-                    let dirs = scanners::emulators::discover_rom_dirs_for_emulator("sw", &exe_path);
+                    // An unidentified executable has no verified console or library.
+                    // Keep the generic file argument until a console is explicitly configured.
+                    let dirs = Vec::new();
                     CustomEmulatorConfig {
-                        id: format!("custemu-custom-{}", stem.to_ascii_lowercase()),
-                        name: format!("{stem} (Switch)"),
-                        console_id: "sw".to_string(),
+                        id: format!("custemu-custom-{}", scanners::path_tag(&exe_str.to_ascii_lowercase())),
+                        name: stem,
+                        console_id: "pc".into(),
                         exe_path: exe_str.clone(),
                         rom_dirs: dirs,
-                        args_template: "-f -g \"{rom}\"".to_string(),
-                        rom_exts: vec!["nsp".into(), "xci".into(), "iso".into()],
+                        args_template: "\"{rom}\"".into(),
+                        rom_exts: ["gba","gb","gbc","sfc","smc","nes","nds","n64","z64","3ds","iso","chd","cue","rvz","gcm","nsp","xci"].into_iter().map(str::to_owned).collect(),
                     }
                 };
                 let rom_cnt = scanners::emulators::scan_roms_across_dirs(
@@ -4710,7 +5911,7 @@ impl GameshelfApp {
 
                 for g in &mut self.games {
                     if g.id == game_id {
-                        if g.info.overview.is_none() {
+                        if g.info.overview.as_deref().is_none_or(|s| s.trim().is_empty()) {
                             g.info.overview = merged_info.overview.clone();
                         }
                         if g.info.dev.is_none() {
@@ -5194,7 +6395,7 @@ impl GameshelfApp {
                 Task::none()
             }
             Message::KbSubmit => {
-                let val = self.kb_buffer.trim().to_string();
+                let val = std::mem::take(&mut self.kb_buffer).trim().to_string();
                 let target = match &self.active_modal {
                     ActiveModal::Keyboard(t) => t.clone(),
                     _ => return Task::none(),
@@ -5302,6 +6503,18 @@ impl GameshelfApp {
                         self.studio_section = SettingsSection::Library;
                         self.active_modal = ActiveModal::Studio(StudioTab::Settings);
                     }
+                    KeyboardTarget::AddOwnedGameQuery => {
+                        self.add_owned_query = val;
+                        self.add_owned_focus_idx = 0;
+                        self.active_modal = ActiveModal::AddOwnedGame;
+                        return self.update(Message::RunAddOwnedCatalogSearch);
+                    }
+                    KeyboardTarget::StoreAuthCode => {
+                        self.store_auth_code = val;
+                        self.store_auth_error = None;
+                        self.store_auth_focus = 2;
+                        self.active_modal = ActiveModal::StoreAuth(self.store_auth_provider);
+                    }
                 }
                 Task::none()
             }
@@ -5318,6 +6531,10 @@ impl GameshelfApp {
                 }
                 GamepadMsg::ConnectionChanged(c) => {
                     self.controller_connected = c;
+                    if !c && self.detected_controller_brand != ControllerBrand::KeyboardMouse {
+                        self.detected_controller_brand = ControllerBrand::KeyboardMouse;
+                        self.resolve_effective_brand();
+                    }
                     Task::none()
                 }
                 GamepadMsg::QuitComboTriggered => {
@@ -5341,6 +6558,8 @@ impl GameshelfApp {
                         Task::none()
                     }
                 }
+                GamepadMsg::Nav(_) if !self.window_focused && matches!(self.active_modal,
+                    ActiveModal::Downloads | ActiveModal::InstallConfirm(_)) => Task::none(),
                 GamepadMsg::Nav(btn) => self.handle_nav(btn),
             },
             Message::KeyboardEvent(ev) => match ev {
@@ -5360,9 +6579,16 @@ impl GameshelfApp {
                     Task::none()
                 }
                 KeyEvent::KeyPressed { key, text: typed_text, .. } => {
-                    if self.detected_controller_brand != ControllerBrand::KeyboardMouse {
+                    if !self.controller_connected
+                        && self.detected_controller_brand != ControllerBrand::KeyboardMouse
+                    {
                         self.detected_controller_brand = ControllerBrand::KeyboardMouse;
                         self.resolve_effective_brand();
+                    }
+                    if matches!(self.active_modal, ActiveModal::Launching)
+                        && matches!(key, Key::Named(Named::Escape) | Key::Named(Named::Backspace))
+                    {
+                        return self.update(Message::CancelLaunching);
                     }
                     // Handle custom title text_input synthetic key
                     if matches!(key, Key::Named(Named::F24)) {
@@ -5371,7 +6597,7 @@ impl GameshelfApp {
                         }
                         return Task::none();
                     }
-                    // When typing inside native text_input in Search, let Search input capture regular keys
+                    // When typing inside native text_input in Search or AddOwnedGame, let input capture regular keys
                     if matches!(self.active_modal, ActiveModal::Search) && self.search_focus_idx == 0 {
                         match key {
                             Key::Named(Named::Escape) => return self.update(Message::CloseModal),
@@ -5380,7 +6606,61 @@ impl GameshelfApp {
                             _ => return Task::none(),
                         }
                     }
+                    if matches!(self.active_modal, ActiveModal::ImportStores) {
+                        match key {
+                            Key::Named(Named::Escape) => {
+                                return self.update(Message::CloseImportStores);
+                            }
+                            Key::Named(Named::ArrowUp) => return self.handle_nav(NavButton::Up),
+                            Key::Named(Named::ArrowDown) => {
+                                return self.handle_nav(NavButton::Down);
+                            }
+                            Key::Named(Named::Enter) => {
+                                return self.handle_nav(NavButton::Confirm);
+                            }
+                            _ => return Task::none(),
+                        }
+                    }
+                    if matches!(self.active_modal, ActiveModal::StoreAuth(_)) {
+                        match key {
+                            Key::Named(Named::Escape) => {
+                                return self.update(Message::CloseStoreAuth);
+                            }
+                            Key::Named(Named::ArrowUp) => return self.handle_nav(NavButton::Up),
+                            Key::Named(Named::ArrowDown) => {
+                                return self.handle_nav(NavButton::Down);
+                            }
+                            Key::Named(Named::ArrowLeft) => {
+                                return self.handle_nav(NavButton::Left);
+                            }
+                            Key::Named(Named::ArrowRight) => {
+                                return self.handle_nav(NavButton::Right);
+                            }
+                            Key::Named(Named::Enter) => {
+                                return self.handle_nav(NavButton::Confirm);
+                            }
+                            _ => return Task::none(),
+                        }
+                    }
+                    if matches!(self.active_modal, ActiveModal::AddOwnedGame)
+                        && self.add_owned_focus_idx == 0
+                    {
+                        match key {
+                            Key::Named(Named::Escape) => {
+                                return self.update(Message::CloseAddOwnedGame);
+                            }
+                            Key::Named(Named::ArrowDown) => {
+                                return self.handle_nav(NavButton::Down);
+                            }
+                            Key::Named(Named::Enter) => {
+                                return self.update(Message::RunAddOwnedCatalogSearch);
+                            }
+                            _ => return Task::none(),
+                        }
+                    }
                     let mapped = match key {
+                        Key::Character(c) if c.eq_ignore_ascii_case("x") && matches!(self.active_modal,ActiveModal::Downloads|ActiveModal::InstallConfirm(_)) =>Some(NavButton::ActionX),
+                        Key::Named(Named::Space) if matches!(self.active_modal,ActiveModal::Downloads|ActiveModal::InstallConfirm(_)) =>Some(NavButton::ActionY),
                         Key::Named(Named::ArrowLeft) => Some(NavButton::Left),
                         Key::Named(Named::ArrowRight) => Some(NavButton::Right),
                         Key::Named(Named::ArrowUp) => Some(NavButton::Up),
@@ -5393,6 +6673,7 @@ impl GameshelfApp {
                         Key::Character(c) if c.as_str() == "/" => Some(NavButton::View),
                         Key::Named(Named::F1) => Some(NavButton::Feedback),
                         Key::Named(Named::F2) => Some(NavButton::UpdateCheck),
+                        Key::Named(Named::F3) => Some(NavButton::Downloads),
                         Key::Character(c) if c.eq_ignore_ascii_case("q") => {
                             Some(NavButton::PrevTab)
                         }
@@ -5437,7 +6718,12 @@ impl GameshelfApp {
                 Task::none()
             }
             Message::LaunchEvent(ev) => match ev {
-                LaunchUpdate::Started { .. } => Task::none(),
+                LaunchUpdate::Started { pid } => {
+                    if pid.is_some() {
+                        self.playing_game_id = self.launching_cover_id.clone();
+                    }
+                    Task::none()
+                }
                 LaunchUpdate::GameReadyEnterSleep => {
                     self.active_modal = ActiveModal::None;
                     if self.config.launch.in_game_mode == InGameMode::NowPlayingHub {
@@ -5447,7 +6733,9 @@ impl GameshelfApp {
                         self.now_playing_tab = NowPlayingTab::Achievements;
                         self.now_playing_ach_idx = 0;
                         self.playing_initial_unlocked =
-                            self.active_achievements.as_ref().map(|s| s.unlocked).unwrap_or(0);
+                            self.active_achievements.as_ref()
+                                .filter(|_| gid.as_deref().is_some_and(|id| self.achievements_match(id)))
+                                .map(|s| s.unlocked).unwrap_or(0);
                         // Keep only the active game cover & backdrop in RAM so GPU/RAM stays near 0%
                         if let Some(keep_id) = &gid {
                             self.cover_handles.retain(|(id, _), _| id == keep_id);
@@ -5467,18 +6755,12 @@ impl GameshelfApp {
                             .and_then(|id| self.games.iter().find(|g| g.id == id))
                             .cloned()
                         {
-                            if self.active_achievements.is_none() {
-                                return spawn_achievements_load(
-                                    self.config.clone(),
-                                    g,
-                                    self.config.language,
-                                );
-                            }
+                            return self.load_game_data(g);
                         }
                         return Task::none();
                     } else if self.config.launch.true_sleep_mode {
                         self.enter_true_sleep();
-                        return window::get_latest().and_then(|id| window::minimize(id, true));
+                        return window::get_oldest().and_then(|id| window::minimize(id, true));
                     }
                     Task::none()
                 }
@@ -5523,7 +6805,7 @@ impl GameshelfApp {
                     }
                     let mut tasks = vec![self.warmup_visible_media_task()];
                     if was_sleeping {
-                        tasks.push(window::get_latest().and_then(|id| {
+                        tasks.push(window::get_oldest().and_then(|id| {
                             Task::batch([
                                 window::minimize(id, false),
                                 window::gain_focus(id),
@@ -5531,30 +6813,30 @@ impl GameshelfApp {
                         }));
                     }
                     if let Some(g) = self.current_game_cloned() {
-                        tasks.push(spawn_achievements_load(
-                            self.config.clone(),
-                            g,
-                            self.config.language,
-                        ));
+                        tasks.push(self.load_achievements(g, true));
                     }
                     Task::batch(tasks)
                 }
-                LaunchUpdate::InstallDispatched { title } => {
-                    self.active_modal = ActiveModal::None;
-                    self.show_toast(format!(
-                        "{}: {title}",
-                        i18n::t(
-                            self.config.language,
-                            "Install requested in store",
-                            "Installazione richiesta nello store"
-                        )
-                    ));
-                    Task::none()
-                }
                 LaunchUpdate::Failed(err) => {
+                    self.playing_game_id = None;
                     self.active_modal = ActiveModal::None;
                     self.exit_true_sleep();
-                    self.show_toast(err);
+                    let lang = self.config.language;
+                    self.open_dialog(AppDialog {
+                        kind: DialogKind::AmberWarning,
+                        eyebrow: i18n::t(lang, "LAUNCH FAILED", "AVVIO NON RIUSCITO").to_string(),
+                        title: i18n::t(lang, "Could Not Start Game", "Impossibile Avviare il Gioco")
+                            .to_string(),
+                        lead: err,
+                        bullets: vec![],
+                        path_prefix: None,
+                        path_segments: vec![],
+                        extra_label: None,
+                        extra_action: None,
+                        primary_label: None,
+                        primary_action: None,
+                        cancel_label: i18n::t(lang, "CLOSE", "CHIUDI").to_string(),
+                    });
                     Task::none()
                 }
             },
@@ -5566,6 +6848,7 @@ impl GameshelfApp {
                     }
                     window::Event::Unfocused => {
                         self.window_focused = false;
+                        self.held_nav_key = None;
                         gamepad::WINDOW_FOCUSED.store(false, Ordering::SeqCst);
                     }
                     _ => {}
@@ -5595,7 +6878,7 @@ impl GameshelfApp {
             Message::MinimizeApp => {
                 self.power_menu_focus = 0;
                 self.active_modal = ActiveModal::None;
-                window::get_latest().and_then(|id| window::minimize(id, true))
+                window::get_oldest().and_then(|id| window::minimize(id, true))
             }
             Message::ExitApp => iced::exit(),
             Message::ToggleAchPopups => {
@@ -5767,7 +7050,11 @@ impl GameshelfApp {
                 if !self.config.ui.removed_known_games.iter().any(|r| r == &id) {
                     self.config.ui.removed_known_games.push(id.clone());
                 }
-                self.games.retain(|g| !(g.id == id && !g.installed));
+                self.config
+                    .custom_games
+                    .retain(|cg| !(scanners::stores::custom_id(&cg.id)==id && (cg.source==GameSource::Custom || cg.uninstalled || cg.exe.trim().is_empty())));
+                self.config.ui.custom_exes.remove(&id);
+                self.games.retain(|g| !(g.id == id && (!g.installed || g.source==GameSource::Custom)));
                 let mut known = storage::load_known_owned();
                 if known.remove(&id).is_some() {
                     storage::save_known_owned(&known);
@@ -5867,6 +7154,519 @@ impl GameshelfApp {
                 let _ = storage::save_config(&self.config);
                 Task::none()
             }
+            Message::OpenAddOwnedGame => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.add_owned_query.clear();
+                self.add_owned_results.clear();
+                self.add_owned_loading = false;
+                self.add_owned_focus_idx = 0;
+                self.active_modal = ActiveModal::AddOwnedGame;
+                Task::none()
+            }
+            Message::CloseAddOwnedGame => {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                if matches!(self.active_modal, ActiveModal::AddOwnedGame) {
+                    self.active_modal = if self.onboarding_open {
+                        ActiveModal::None
+                    } else {
+                        ActiveModal::Studio(StudioTab::Settings)
+                    };
+                }
+                Task::none()
+            }
+            Message::AddOwnedQueryChanged(q) => {
+                self.add_owned_query = q;
+                self.add_owned_focus_idx = 0;
+                Task::none()
+            }
+            Message::SetAddOwnedStore(src) => {
+                sound::play(
+                    UiSound::Move,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.add_owned_store = src;
+                Task::none()
+            }
+            Message::RunAddOwnedCatalogSearch => {
+                let q = self.add_owned_query.trim().to_string();
+                if q.len() < 2 {
+                    self.show_toast(i18n::t(
+                        self.config.language,
+                        "Type at least 2 letters to search online catalogs.",
+                        "Scrivi almeno 2 caratteri per cercare nei cataloghi.",
+                    ));
+                    return Task::none();
+                }
+                self.add_owned_loading = true;
+                self.add_owned_focus_idx = 0;
+                let sgdb = self.config.wallpaper_search.steamgriddb_api_key.clone();
+                Task::perform(
+                    async move { media::search_online_catalog(&q, &sgdb).await },
+                    Message::AddOwnedCatalogLoaded,
+                )
+            }
+            Message::AddOwnedCatalogLoaded(items) => {
+                self.add_owned_loading = false;
+                self.add_owned_results = items;
+                if !self.add_owned_results.is_empty() {
+                    self.add_owned_focus_idx = 1;
+                }
+                Task::none()
+            }
+            Message::ConfirmAddOwnedGame(picked) => {
+                let raw_title = picked
+                    .as_ref()
+                    .map(|p| p.title.clone())
+                    .unwrap_or_else(|| self.add_owned_query.trim().to_string());
+                let title = raw_title.trim().to_string();
+                if title.is_empty() {
+                    return Task::none();
+                }
+                let src = self.add_owned_store;
+                let appid = picked.as_ref().and_then(|p| match src {
+                    GameSource::Steam => p.steam_appid.clone(),
+                    GameSource::Gog => p.gog_id.clone(),
+                    _ => None,
+                });
+                let slug: String = title
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                let slug_clean = slug.trim_matches('-').to_string();
+                let src_tag = format!("{src:?}").to_ascii_lowercase();
+                let id = format!(
+                    "manual-owned-{}-{}",
+                    src_tag,
+                    if slug_clean.is_empty() {
+                        "game"
+                    } else {
+                        slug_clean.as_str()
+                    }
+                );
+                self.config
+                    .ui
+                    .removed_known_games
+                    .retain(|r| r != &id);
+                self.config.custom_games.retain(|cg| cg.id != id);
+                self.config.custom_games.push(CustomGameConfig {
+                    id: id.clone(),
+                    title: title.clone(),
+                    exe: String::new(),
+                    args: String::new(),
+                    shelf: "new".to_string(),
+                    icon_path: None,
+                    source: src,
+                    appid,
+                    uninstalled: true,
+                });
+                let _ = storage::save_config(&self.config);
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.active_modal = ActiveModal::None;
+                self.add_owned_query.clear();
+                self.add_owned_results.clear();
+                self.add_owned_loading = false;
+                self.add_owned_focus_idx = 0;
+                self.show_toast(match self.config.language {
+                    Lang::En => format!("Added \"{title}\" — fetching info, cover & wallpaper…"),
+                    Lang::It => format!("Aggiunto \"{title}\" — scaricamento copertina e dettagli…"),
+                });
+                let gid_c = id;
+                let lang = self.config.language;
+                let info_task = Task::perform(
+                    async move {
+                        let (info, online_pal) =
+                            media::fetch_online_game_info(&title, Some("pc"), lang).await;
+                        let pal = online_pal.unwrap_or_else(|| {
+                            media::extract_palette_from_exe_or_image(None, None, &title, "pc")
+                        });
+                        (gid_c, info, pal)
+                    },
+                    |(game_id, info, pal)| Message::GameMetaEnriched {
+                        game_id,
+                        info,
+                        palette: Some(pal),
+                    },
+                );
+                Task::batch([self.update(Message::RescanLibrary), info_task])
+            }
+            Message::OpenUninstallModal => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                let sz = storage::dir_size_bytes(&storage::data_dir());
+                self.uninstall_data_size = storage::format_bytes(sz);
+                self.uninstall_step = UninstallStep::Choose;
+                self.uninstall_focus = 0;
+                self.uninstall_delete_data = false;
+                self.active_modal = ActiveModal::Uninstall;
+                Task::none()
+            }
+            Message::CloseUninstallModal => {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                if matches!(self.active_modal, ActiveModal::Uninstall) {
+                    self.active_modal = ActiveModal::Studio(StudioTab::Settings);
+                }
+                Task::none()
+            }
+            Message::ChooseUninstallKeep => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.uninstall_delete_data = false;
+                self.uninstall_step = UninstallStep::Running;
+                self.uninstall_focus = 0;
+                Task::none()
+            }
+            Message::ChooseUninstallDeleteAll => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.uninstall_step = UninstallStep::ConfirmDeleteAll;
+                self.uninstall_focus = 0;
+                Task::none()
+            }
+            Message::CancelUninstallDeleteConfirm => {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.uninstall_step = UninstallStep::Choose;
+                self.uninstall_focus = 1;
+                Task::none()
+            }
+            Message::ConfirmUninstallDeleteAll => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.uninstall_delete_data = true;
+                self.uninstall_step = UninstallStep::Running;
+                self.uninstall_focus = 0;
+                Task::none()
+            }
+            Message::FinishUninstallAndExit => {
+                if let Err(e) =
+                    launcher::spawn_self_uninstall(self.uninstall_delete_data, &storage::data_dir())
+                {
+                    self.show_toast(e);
+                    return Task::none();
+                }
+                iced::exit()
+            }
+            Message::OpenExePicker => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                let dir = self.details_game_cloned().and_then(|g| {
+                    g.install_dir
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_dir())
+                        .or_else(|| {
+                            g.exe_path
+                                .as_deref()
+                                .and_then(|e| Path::new(e).parent().map(|p| p.to_path_buf()))
+                                .filter(|p| p.is_dir())
+                        })
+                });
+                self.exe_picker_candidates = dir
+                    .as_deref()
+                    .map(launcher::scan_game_folder_exes)
+                    .unwrap_or_default();
+                self.exe_picker_focus = 0;
+                self.manage_sub = ManageSubView::PickExe;
+                Task::none()
+            }
+            Message::CloseExePicker => {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.manage_sub = ManageSubView::Root;
+                Task::none()
+            }
+            Message::BrowseCustomExeForGame => {
+                let start_dir = self.details_game_cloned().and_then(|g| {
+                    g.install_dir
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_dir())
+                });
+                let mut dlg = rfd::FileDialog::new().add_filter("Executable", &["exe"]);
+                if let Some(dir) = start_dir {
+                    dlg = dlg.set_directory(dir);
+                }
+                if let Some(picked) = dlg.pick_file() {
+                    return self.update(Message::SelectCustomExeForGame(
+                        picked.to_string_lossy().to_string(),
+                    ));
+                }
+                Task::none()
+            }
+            Message::SelectCustomExeForGame(path) => {
+                if let Some(g) = self.details_game_cloned() {
+                    let fname = Path::new(&path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&path)
+                        .to_string();
+                    self.config.ui.custom_exes.insert(g.id, path);
+                    let _ = storage::save_config(&self.config);
+                    self.manage_sub = ManageSubView::Root;
+                    sound::play(
+                        UiSound::Confirm,
+                        self.config.audio.sound_enabled,
+                        self.config.audio.volume,
+                    );
+                    self.show_toast(match self.config.language {
+                        Lang::En => format!("Launch executable set to {fname}"),
+                        Lang::It => format!("Eseguibile impostato su {fname}"),
+                    });
+                }
+                Task::none()
+            }
+            Message::ResetCustomExeForGame => {
+                if let Some(g) = self.details_game_cloned() {
+                    self.config.ui.custom_exes.remove(&g.id);
+                    let _ = storage::save_config(&self.config);
+                    self.manage_sub = ManageSubView::Root;
+                    self.manage_focus_idx = self.manage_focus_idx.min(2);
+                    sound::play(
+                        UiSound::Confirm,
+                        self.config.audio.sound_enabled,
+                        self.config.audio.volume,
+                    );
+                    self.show_toast(i18n::t(
+                        self.config.language,
+                        "Reset to default executable",
+                        "Ripristinato eseguibile predefinito",
+                    ));
+                }
+                Task::none()
+            }
+            Message::OpenDownloads => {
+                sound::play(
+                    UiSound::Confirm,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.downloads_focus_idx = 0;
+                self.active_modal = ActiveModal::Downloads;
+                let mut tasks = vec![self.update(Message::DownloadsPollTick)];
+                // Warm cover art for queued games so large A3 posters appear immediately
+                let queued_ids: Vec<String> = self
+                    .config
+                    .ui
+                    .pending_launcher_installs
+                    .iter()
+                    .map(|p| p.game_id.clone())
+                    .collect();
+                for gid in queued_ids {
+                    if let Some(g) = self.games.iter().find(|g| g.id == gid).cloned() {
+                        let desat = !g.installed;
+                        let key = (g.id.clone(), desat);
+                        if !self.cover_handles.contains_key(&key)
+                            && !self.loading_covers.contains(&key)
+                        {
+                            self.loading_covers.insert(key);
+                            let framing = self
+                                .config
+                                .ui
+                                .cover_frames
+                                .get(&g.id)
+                                .copied()
+                                .unwrap_or_default();
+                            tasks.push(self.spawn_game_cover(g, framing, desat, true));
+                        }
+                    }
+                }
+                Task::batch(tasks)
+            }
+            Message::CloseDownloads => {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                if matches!(self.active_modal, ActiveModal::Downloads) {
+                    self.active_modal = ActiveModal::None;
+                }
+                Task::none()
+            }
+            Message::DownloadsPollTick => Task::batch([self.poll_downloads(),self.observe_epic()]),
+            Message::EpicObserved(token,rows)=>self.apply_epic_observation(token,rows),
+            Message::SteamDispatchResult(id, sent) => self.steam_dispatch_result(id, sent),
+            Message::DownloadsSample(sample) => self.apply_downloads(*sample),
+            Message::DownloadAction(id,action) => self.download_action(id,action),
+            Message::ToggleDetailsDlc => {
+                self.details_dlc_expanded = !self.details_dlc_expanded;
+                sound::play(
+                    UiSound::Move,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                Task::none()
+            }
+            Message::OpenSteamDlcManager(appid) => {
+                if downloads::valid_id(&appid) {
+                    let _ = crate::platform::windows::steam_protocol(&format!(
+                        "steam://nav/games/details/{appid}"
+                    ));
+                    sound::play(
+                        UiSound::Confirm,
+                        self.config.audio.sound_enabled,
+                        self.config.audio.volume,
+                    );
+                }
+                Task::none()
+            }
+            Message::InstallSteamDesktop(background) => self.begin_steam(background),
+            Message::EpicFinished(token,status) => self.finish_epic(token,status),
+            Message::RetryPendingLauncher(game_id) => {
+                let Some(pending) = self
+                    .config
+                    .ui
+                    .pending_launcher_installs
+                    .iter()
+                    .find(|p| p.game_id == game_id)
+                    .cloned()
+                else {
+                    return Task::none();
+                };
+                if pending.source == GameSource::Epic {
+                    return self.update(Message::InstallPendingGameNow(game_id));
+                }
+                if let Some(info) = launcher::store_launcher_info(pending.source) {
+                    let res = launcher::open_launcher_download(pending.source);
+                    match res {
+                        Ok(_) => {
+                            self.pending_launcher_failed.remove(&game_id);
+                            self.show_toast(match self.config.language {
+                                Lang::En => format!("Retrying {} installer…", info.name),
+                                Lang::It => format!("Riprovo installer {}…", info.name),
+                            });
+                        }
+                        Err(e) => {
+                            self.pending_launcher_failed
+                                .insert(game_id, e.to_string());
+                            self.show_toast(e.to_string());
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::RemovePendingLauncher(game_id) => {
+                if self.epic.running(&game_id) {
+                    self.show_toast(self.epic.running_label(self.config.language));
+                    return Task::none()
+                }
+                self.epic.last.remove(&game_id);
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.pending_launcher_failed.remove(&game_id);
+                self.config
+                    .ui
+                    .pending_launcher_installs
+                    .retain(|p| p.game_id != game_id);
+                let _ = storage::save_config(&self.config);
+                let total = self.config.ui.pending_launcher_installs.len()
+                    + self.active_downloads.len()
+                    + self.completed_downloads.len();
+                self.downloads_focus_idx = self.downloads_focus_idx.min(total.saturating_sub(1));
+                Task::none()
+            }
+            Message::InstallPendingGameNow(game_id) => {
+                let Some(pending) = self
+                    .config
+                    .ui
+                    .pending_launcher_installs
+                    .iter()
+                    .find(|p| p.game_id == game_id)
+                    .cloned()
+                else {
+                    return Task::none();
+                };
+                if self.games.iter().any(|g| g.id == game_id && g.source == pending.source && !g.installed && (g.source != GameSource::Epic || g.appid == pending.appid)) {
+                    return self.update(Message::OpenInstallConfirm(game_id));
+                }
+                self.show_toast(i18n::t(self.config.language, "Refresh your library to check this game.", "Aggiorna la libreria per controllare questo gioco."));
+                Task::none()
+            }
+            Message::OpenSteamDownloadsPage => {
+                if providers::dispatch(GameSource::Steam,&self.config.steam,providers::Command::Manage).is_err() {
+                    self.show_toast(i18n::t(self.config.language,"Could not open Steam.","Impossibile aprire Steam."));
+                }
+                Task::none()
+            }
+            Message::RestartSteamAndApplySuppression => {
+                let steam_cfg = self.config.steam.clone();
+                let target = self.config.launch.ach_suppress_other_popups;
+                self.show_toast(i18n::t(
+                    self.config.language,
+                    "Restarting Steam & applying popup settings…",
+                    "Riavvio di Steam per applicare le notifiche…",
+                ));
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            overlay::restart_steam_and_apply_suppression_blocking(&steam_cfg, target)
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    },
+                    Message::SteamSuppressionApplied,
+                )
+            }
+            Message::SteamSuppressionApplied(res) => {
+                match res {
+                    Ok(msg) | Err(msg) => self.show_toast(msg),
+                }
+                Task::none()
+            }
+            Message::CancelLaunching => {
+                if matches!(self.active_modal, ActiveModal::Launching) {
+                    self.active_modal = ActiveModal::None;
+                    self.exit_true_sleep();
+                    self.show_toast(i18n::t(
+                        self.config.language,
+                        "Launch cancelled",
+                        "Avvio annullato",
+                    ));
+                }
+                Task::none()
+            }
             Message::RefreshFeedbackIssues => {
                 if self.feedback_loading {
                     return Task::none();
@@ -5936,6 +7736,260 @@ impl GameshelfApp {
                 launcher::open_url(&url);
                 Task::none()
             }
+            Message::OpenInstallConfirm(gid) => {
+                let Some(game) = self.games.iter().find(|g| g.id == gid).cloned() else {
+                    return Task::none();
+                };
+                if game.source == GameSource::Epic && !game.installed {
+                    return self.open_epic(&game)
+                }
+                if game.installed || self.prompt_for_launcher(&game) {
+                    return Task::none();
+                }
+                if providers::for_game(&game).install==provider_core::Support::Unavailable {
+                    self.show_toast(i18n::t(self.config.language,"No installer available. Check the original location or rescan.","Installazione non disponibile. Controlla il percorso o ripeti la scansione."));
+                    return Task::none();
+                }
+                if self.active_downloads.iter().any(|r|r.phase=="Handoff" && r.library_id()==gid) {
+                    return self.update(Message::OpenDownloads);
+                }
+                let drives = launcher::enumerate_install_drives(&self.config, game.source);
+                let d_len = drives.len();
+                self.install_confirm_drives = drives;
+                self.install_confirm_drive_idx = 0;
+                self.install_confirm_estimated_bytes = game.size_bytes;
+                let need_size_fetch = game.size_bytes == 0
+                    && game.source == GameSource::Steam
+                    && game.appid.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+                self.install_confirm_size_loading = need_size_fetch;
+                self.install_confirm_focus = d_len + if game.source==GameSource::Steam {4} else {3};
+                self.active_modal = ActiveModal::InstallConfirm(gid.clone());
+
+                let mut tasks = Vec::new();
+                if need_size_fetch {
+                    if let Some(appid) = game.appid.clone() {
+                        let req_gid = gid;
+                        tasks.push(Task::perform(
+                            async move {
+                                (
+                                    req_gid,
+                                    scanners::steam::fetch_steam_estimated_size_bytes(&appid).await,
+                                )
+                            },
+                            |(game_id, bytes)| Message::InstallSizeFetched { game_id, bytes },
+                        ));
+                    }
+                }
+                let key = (game.id.clone(), false);
+                if !self.cover_handles.contains_key(&key) && !self.loading_covers.contains(&key) {
+                    self.loading_covers.insert(key);
+                    let framing = self
+                        .config
+                        .ui
+                        .cover_frames
+                        .get(&game.id)
+                        .copied()
+                        .unwrap_or_default();
+                    tasks.push(self.spawn_game_cover(game, framing, false, true));
+                }
+                Task::batch(tasks)
+            }
+            Message::InstallSizeFetched { game_id, bytes } => {
+                self.install_confirm_size_loading = false;
+                if let Some(b) = bytes.filter(|&v| v > 0) {
+                    if matches!(&self.active_modal, ActiveModal::InstallConfirm(id) if id == &game_id)
+                    {
+                        self.install_confirm_estimated_bytes = b;
+                    }
+                    if let Some(g) = self.games.iter_mut().find(|g| g.id == game_id && !g.installed) {
+                        g.size_bytes = b;
+                    }
+                }
+                Task::none()
+            }
+            Message::CloseInstallConfirm => {
+                if matches!(self.active_modal, ActiveModal::InstallConfirm(_)) {
+                    self.active_modal = ActiveModal::None;
+                }
+                Task::none()
+            }
+            Message::SelectInstallDrive(idx) => {
+                if idx < self.install_confirm_drives.len() {
+                    self.install_confirm_drive_idx = idx;
+                }
+                Task::none()
+            }
+            Message::ToggleInstallDesktopShortcut(v) => {
+                self.install_confirm_desktop_shortcut = v;
+                Task::none()
+            }
+            Message::ToggleInstallStartShortcut(v) => {
+                self.install_confirm_start_shortcut = v;
+                Task::none()
+            }
+            Message::ConfirmInstallGame => {
+                let ActiveModal::InstallConfirm(gid) = self.active_modal.clone() else {
+                    return Task::none();
+                };
+                let Some(game) = self.games.iter().find(|g| g.id == gid).cloned() else {
+                    self.active_modal = ActiveModal::None;
+                    return Task::none();
+                };
+                if game.source == GameSource::Epic && !game.installed {
+                    return self.open_epic(&game)
+                }
+                if game.installed || self.prompt_for_launcher(&game) {
+                    self.active_modal = ActiveModal::None;
+                    return Task::none();
+                }
+                let lang = self.config.language;
+                if game.source == GameSource::Steam {
+                    return self.begin_steam(true);
+                }
+                let res=providers::dispatch(game.source,&self.config.steam,providers::Command::Handoff{
+                    game:&game,desktop:self.install_confirm_desktop_shortcut,start:self.install_confirm_start_shortcut
+                });
+                if let Err(e) = res {
+                    self.open_dialog(AppDialog {
+                        kind: DialogKind::AmberWarning,
+                        eyebrow: i18n::t(lang, "INSTALL ERROR", "ERRORE INSTALLAZIONE")
+                            .to_string(),
+                        title: game.title.clone(),
+                        lead: e,
+                        bullets: vec![],
+                        path_prefix: None,
+                        path_segments: vec![],
+                        extra_label: None,
+                        extra_action: None,
+                        primary_label: None,
+                        primary_action: None,
+                        cancel_label: i18n::t(lang, "CLOSE", "CHIUDI").to_string(),
+                    });
+                    return Task::none();
+                }
+                if self.config.ui.pending_launcher_installs.iter().any(|p| p.game_id == gid) {
+                    let _ = self.update(Message::RemovePendingLauncher(gid));
+                }
+                self.active_modal = ActiveModal::None;
+                self.record_handoff(&game);
+                self.show_toast(match lang {
+                    Lang::En => format!("Install request sent for {}.", game.title),
+                    Lang::It => format!("Richiesta di installazione inviata per {}.", game.title),
+                });
+                Task::none()
+            }
+            Message::RequestUninstallGame(gid) => {
+                if let Some(id) = gid.strip_prefix("steam-") {
+                    if self.downloads.requests.contains_key(id)
+                        || self.active_downloads.iter().any(|d| d.provider==provider_core::ProviderId::Steam && d.appid == id)
+                    {
+                        return self.update(Message::OpenDownloads);
+                    }
+                }
+                if self.uninstall_in_progress.is_some() {
+                    return Task::none();
+                }
+                let Some(game) = self.games.iter().find(|g| g.id == gid).cloned() else {
+                    return Task::none();
+                };
+                let lang = self.config.language;
+                if providers::for_game(&game).remove==provider_core::Support::Unavailable {
+                    self.show_toast(i18n::t(lang,"Uninstall is unavailable for this source.","Disinstallazione non disponibile per questa fonte."));
+                    return Task::none();
+                }
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.open_dialog(AppDialog {
+                    kind: DialogKind::Danger,
+                    eyebrow: i18n::t(lang, "UNINSTALL GAME", "DISINSTALLA GIOCO")
+                        .to_string(),
+                    title: match lang {
+                        Lang::En => format!("Uninstall {}?", game.title),
+                        Lang::It => format!("Disinstallare {}?", game.title),
+                    },
+                    lead: if game.source == GameSource::Epic {
+                        i18n::t(lang, "Open the Epic Games library. Remove the game there, then rescan in Gameshelf.", "Apri la libreria Epic Games. Disinstalla il gioco e ripeti la scansione in Gameshelf.")
+                    } else if game.source == GameSource::Gog {
+                        i18n::t(lang, "Open Windows Installed apps. Remove the game there, then rescan in Gameshelf.", "Apri App installate di Windows. Disinstalla il gioco e ripeti la scansione in Gameshelf.")
+                    } else if game.source == GameSource::Steam {
+                        i18n::t(lang, "Steam will remove this game from this PC. You can reinstall it from your library.", "Steam rimuoverà il gioco da questo PC. Potrai reinstallarlo dalla libreria.")
+                    } else { i18n::t(
+                        lang,
+                        "Removes the game files from your PC right from Gameshelf without opening external launchers. Your library entry stays ready to reinstall later.",
+                        "Rimuove i file del gioco dal PC direttamente da Gameshelf senza aprire altri launcher. Il gioco resterà nella libreria pronto da reinstallare.",
+                    ) }.to_string(),
+                    bullets: game
+                        .install_dir
+                        .as_ref()
+                        .map(|d| {
+                            vec![(
+                                i18n::t(lang, "Install folder", "Cartella").to_string(),
+                                d.clone(),
+                            )]
+                        })
+                        .unwrap_or_default(),
+                    path_prefix: None,
+                    path_segments: vec![],
+                    extra_label: None,
+                    extra_action: None,
+                    primary_label: Some(if matches!(game.source, GameSource::Epic | GameSource::Gog) {
+                        i18n::t(lang, "OPEN", "APRI")
+                    } else { i18n::t(lang, "UNINSTALL", "DISINSTALLA") }.to_string()),
+                    primary_action: Some(DialogAction::ConfirmUninstallGame(game.id)),
+                    cancel_label: i18n::t(lang, "CANCEL", "ANNULLA").to_string(),
+                });
+                Task::none()
+            }
+            Message::GameUninstallFinished {
+                game_id,
+                title,
+                result,
+            } => {
+                self.uninstall_in_progress = None;
+                let lang = self.config.language;
+                match result {
+                    Ok(()) => {
+                        if let Some(g) = self.games.iter_mut().find(|g| g.id == game_id) {
+                            g.installed = false;
+                            g.install_dir = None;
+                            g.size_bytes = 0;
+                        }
+                        self.completed_downloads.retain(|d| d.game_id != game_id);
+                        let total = self.config.ui.pending_launcher_installs.len() + self.active_downloads.len() + self.completed_downloads.len();
+                        self.downloads_focus_idx = self.downloads_focus_idx.min(total.saturating_sub(1));
+                        self.rebuild_shelves();
+                        self.show_toast(match lang {
+                            Lang::En => format!("{title} uninstalled — kept in library"),
+                            Lang::It => format!("{title} disinstallato — mantenuto in libreria"),
+                        });
+                    }
+                    Err(e) => {
+                        self.open_dialog(AppDialog {
+                            kind: DialogKind::AmberWarning,
+                            eyebrow: i18n::t(
+                                lang,
+                                "UNINSTALL FAILED",
+                                "DISINSTALLAZIONE NON RIUSCITA",
+                            )
+                            .to_string(),
+                            title,
+                            lead: e,
+                            bullets: vec![],
+                            path_prefix: None,
+                            path_segments: vec![],
+                            extra_label: None,
+                            extra_action: None,
+                            primary_label: None,
+                            primary_action: None,
+                            cancel_label: i18n::t(lang, "CLOSE", "CHIUDI").to_string(),
+                        });
+                    }
+                }
+                Task::none()
+            }
             Message::Noop => Task::none(),
         }
     }
@@ -5964,9 +8018,82 @@ impl GameshelfApp {
         storage::log_line("Exited True Sleep Mode");
     }
 
+    fn prompt_for_launcher(&mut self, game: &Game) -> bool {
+        let lang = self.config.language;
+        if let Some(info) = launcher::store_launcher_info(game.source) {
+            if !launcher::is_store_launcher_installed(game.source) {
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.dialog_focus_idx = 1;
+                self.active_dialog = Some(AppDialog {
+                    kind: DialogKind::AmberWarning,
+                    eyebrow: i18n::t(
+                        lang,
+                        "LAUNCHER REQUIRED · PREREQUISITE",
+                        "LAUNCHER RICHIESTO · PREREQUISITO",
+                    )
+                    .to_string(),
+                    title: match lang {
+                        Lang::En => format!("{} Not Installed", info.name),
+                        Lang::It => format!("{} non installato", info.name),
+                    },
+                    lead: match lang {
+                        Lang::En => format!(
+                            "To install {}, this PC needs {} first. Open the official download page and queue {}?",
+                            game.title, info.name, game.title
+                        ),
+                        Lang::It => format!(
+                            "Per installare {}, serve prima {}. Vuoi aprire la pagina ufficiale di download e mettere {} in coda?",
+                            game.title, info.name, game.title
+                        ),
+                    },
+                    bullets: vec![],
+                    path_prefix: Some(i18n::t(lang, "Flow", "Flusso").to_string()),
+                    path_segments: vec![
+                        info.name.to_string(),
+                        game.title.clone(),
+                    ],
+                    extra_label: None,
+                    extra_action: None,
+                    primary_label: Some(
+                        i18n::t(
+                            lang,
+                            "DOWNLOAD LAUNCHER & QUEUE GAME",
+                            "SCARICA LAUNCHER E METTI IN CODA",
+                        )
+                        .to_string(),
+                    ),
+                    primary_action: Some(DialogAction::DownloadMissingLauncher {
+                        game_id: game.id.clone(),
+                        game_title: game.title.clone(),
+                        source: game.source,
+                        appid: game.appid.clone(),
+                    }),
+                    cancel_label: i18n::t(lang, "CANCEL", "ANNULLA").to_string(),
+                });
+                return true;
+            }
+        }
+        false
+    }
+
     fn start_launch_game(&mut self, game: Game) -> Task<Message> {
+        if game.source==GameSource::Steam && game.appid.as_ref().is_some_and(|id|
+            self.downloads.requests.contains_key(id) ||
+            self.active_downloads.iter().any(|d| d.provider==provider_core::ProviderId::Steam && &d.appid==id && d.phase!="Missing")) {
+            return self.update(Message::OpenDownloads)
+        }
         if !game.installed {
             let lang = self.config.language;
+            if game.source==GameSource::Custom && game.exe_path.is_some(){
+                return Task::perform(async move{
+                    tokio::task::spawn_blocking(||rfd::FileDialog::new()
+                        .add_filter("Executable",&["exe"]).pick_file().map(|p|p.to_string_lossy().to_string())).await.ok().flatten()
+                },move |path|Message::RelocateCustom(game.id.clone(),path));
+            }
             if game.source == GameSource::Emulator {
                 sound::play(
                     UiSound::Back,
@@ -5976,20 +8103,9 @@ impl GameshelfApp {
                 self.dialog_focus_idx = 0;
                 self.active_dialog = Some(AppDialog {
                     kind: DialogKind::AmberWarning,
-                    eyebrow: i18n::t(lang, "EMULATOR DOWNLOAD · WIP", "DOWNLOAD EMULATORE · WIP")
-                        .to_string(),
-                    title: i18n::t(lang, "Emulator Game Restore", "Ripristino Gioco Emulatore")
-                        .to_string(),
-                    lead: match lang {
-                        Lang::En => format!(
-                            "Automatic downloading of emulated games ({}) is currently WIP.",
-                            game.title
-                        ),
-                        Lang::It => format!(
-                            "Il download automatico dei giochi emulati ({}) è al momento WIP.",
-                            game.title
-                        ),
-                    },
+                    eyebrow: i18n::t(lang,"MISSING FILES","FILE MANCANTI").to_string(),
+                    title: game.title.clone(),
+                    lead: i18n::t(lang,"Check the emulator executable and the game file in your configured folders.","Controlla il programma e il file del gioco nelle cartelle configurate.").to_owned(),
                     bullets: vec![(
                         i18n::t(lang, "Manual restore", "Ripristino manuale").to_string(),
                         i18n::t(
@@ -6016,63 +8132,54 @@ impl GameshelfApp {
                 });
                 return Task::none();
             }
-            if let Some(info) = launcher::store_launcher_info(game.source) {
-                if !launcher::is_store_launcher_installed(game.source) {
-                    sound::play(
-                        UiSound::Back,
-                        self.config.audio.sound_enabled,
-                        self.config.audio.volume,
-                    );
-                    self.dialog_focus_idx = 1;
-                    self.active_dialog = Some(AppDialog {
-                        kind: DialogKind::AmberWarning,
-                        eyebrow: i18n::t(
-                            lang,
-                            "LAUNCHER REQUIRED · PREREQUISITE",
-                            "LAUNCHER RICHIESTO · PREREQUISITO",
-                        )
-                        .to_string(),
-                        title: match lang {
-                            Lang::En => format!("{} Not Installed", info.name),
-                            Lang::It => format!("{} non installato", info.name),
-                        },
-                        lead: match lang {
-                            Lang::En => format!(
-                                "To install {}, this PC needs {} first. Open the official installer now and queue {}?",
-                                game.title, info.name, game.title
-                            ),
-                            Lang::It => format!(
-                                "Per installare {}, serve prima {}. Vuoi aprire il programma di installazione ufficiale e mettere {} in coda?",
-                                game.title, info.name, game.title
-                            ),
-                        },
-                        bullets: vec![],
-                        path_prefix: Some(i18n::t(lang, "Flow", "Flusso").to_string()),
-                        path_segments: vec![
-                            info.name.to_string(),
-                            game.title.clone(),
-                        ],
-                        extra_label: None,
-                        extra_action: None,
-                        primary_label: Some(
-                            i18n::t(
-                                lang,
-                                "DOWNLOAD LAUNCHER & QUEUE GAME",
-                                "SCARICA LAUNCHER E METTI IN CODA",
-                            )
-                            .to_string(),
-                        ),
-                        primary_action: Some(DialogAction::DownloadMissingLauncher {
-                            game_id: game.id.clone(),
-                            game_title: game.title.clone(),
-                            source: game.source,
-                            appid: game.appid.clone(),
-                            install_url: info.install_url.to_string(),
-                        }),
-                        cancel_label: i18n::t(lang, "CANCEL", "ANNULLA").to_string(),
-                    });
-                    return Task::none();
+            return self.update(Message::OpenInstallConfirm(game.id));
+        } else {
+            let missing_on_disk = match game.source {
+                GameSource::Steam => game
+                    .appid
+                    .as_deref()
+                    .map(|id| !scanners::steam::is_steam_game_still_installed(&self.config.steam, id))
+                    .unwrap_or(false),
+                GameSource::Emulator => scanners::emulators::missing_rom(&game)
+                    || game.exe_path.as_deref().is_none_or(|p|!Path::new(p).is_file()),
+                _ => game.exe_path.as_deref().is_some_and(|p|!Path::new(p).is_file()),
+            };
+            if missing_on_disk {
+                let lang = self.config.language;
+                if let Some(g) = self.games.iter_mut().find(|g| g.id == game.id) {
+                    g.installed = false;
                 }
+                self.rebuild_shelves();
+                sound::play(
+                    UiSound::Back,
+                    self.config.audio.sound_enabled,
+                    self.config.audio.volume,
+                );
+                self.dialog_focus_idx = 1;
+                self.open_dialog(AppDialog {
+                    kind: DialogKind::AmberWarning,
+                    eyebrow: i18n::t(lang, "MISSING FILES", "FILE MANCANTI").to_string(),
+                    title: i18n::t(lang, "Game Not Installed", "Gioco Non Installato").to_string(),
+                    lead: match lang {
+                        Lang::En => format!(
+                            "{} appears to have been uninstalled or its files are missing on this PC.",
+                            game.title
+                        ),
+                        Lang::It => format!(
+                            "{} sembra essere stato disinstallato oppure i file non sono più presenti su questo PC.",
+                            game.title
+                        ),
+                    },
+                    bullets: vec![],
+                    path_prefix: None,
+                    path_segments: vec![],
+                    extra_label: None,
+                    extra_action: None,
+                    primary_label: Some(i18n::t(lang, "INSTALL", "INSTALLA").to_string()),
+                    primary_action: Some(DialogAction::InstallMissingGame(game.id.clone())),
+                    cancel_label: i18n::t(lang, "CLOSE", "CHIUDI").to_string(),
+                });
+                return Task::none();
             }
         }
 
@@ -6092,9 +8199,10 @@ impl GameshelfApp {
             iced::stream::channel(16, move |mut tx| async move {
                 let (m_tx, mut m_rx) = tokio::sync::mpsc::unbounded_channel::<LaunchUpdate>();
                 std::thread::spawn(move || {
-                    launcher::launch_or_install_blocking(&game, &cfg, |ev| {
-                        let _ = m_tx.send(ev);
-                    });
+                    let mut emit = |ev| { let _ = m_tx.send(ev); };
+                    if let Err(message)=providers::dispatch(game.source,&cfg.steam,providers::Command::Launch{game:&game,config:&cfg,emit:&mut emit}){
+                        emit(LaunchUpdate::Failed(message));
+                    }
                 });
                 while let Some(ev) = m_rx.recv().await {
                     let _ = tx.try_send(ev);
@@ -6187,7 +8295,32 @@ impl GameshelfApp {
                 self.update(Message::CheckForUpdates)
             };
         }
-        if self.onboarding_open && !matches!(self.active_modal, ActiveModal::Keyboard(_)) {
+        if btn == NavButton::Downloads
+            && !self.onboarding_open
+            && !matches!(
+                self.active_modal,
+                ActiveModal::Launching
+                    | ActiveModal::Keyboard(_)
+                    | ActiveModal::NowPlaying
+                    | ActiveModal::StoreAuth(_)
+                    | ActiveModal::ImportStores
+            )
+        {
+            return if matches!(self.active_modal, ActiveModal::Downloads) {
+                self.update(Message::CloseDownloads)
+            } else {
+                self.update(Message::OpenDownloads)
+            };
+        }
+        if self.onboarding_open
+            && !matches!(
+                self.active_modal,
+                ActiveModal::Keyboard(_)
+                    | ActiveModal::StoreAuth(_)
+                    | ActiveModal::ImportStores
+                    | ActiveModal::AddOwnedGame
+            )
+        {
             match btn {
                 NavButton::Back => {
                     return if self.onboarding_step > 0 {
@@ -6201,6 +8334,46 @@ impl GameshelfApp {
                         self.update(Message::OnboardingSetStep(self.onboarding_step + 1))
                     } else {
                         self.update(Message::OnboardingFinish)
+                    };
+                }
+                NavButton::Left | NavButton::Right if self.onboarding_step == 1 => {
+                    self.onboarding_step2_focus ^= 1;
+                    sound::play(
+                        UiSound::Move,
+                        self.config.audio.sound_enabled,
+                        self.config.audio.volume,
+                    );
+                }
+                NavButton::Up if self.onboarding_step == 1 => {
+                    if self.onboarding_step2_focus >= 2 {
+                        self.onboarding_step2_focus -= 2;
+                        sound::play(
+                            UiSound::Move,
+                            self.config.audio.sound_enabled,
+                            self.config.audio.volume,
+                        );
+                    }
+                }
+                NavButton::Down if self.onboarding_step == 1 => {
+                    if self.onboarding_step2_focus < 4 {
+                        self.onboarding_step2_focus += 2;
+                        sound::play(
+                            UiSound::Move,
+                            self.config.audio.sound_enabled,
+                            self.config.audio.volume,
+                        );
+                    }
+                }
+                NavButton::ActionX if self.onboarding_step == 1 => {
+                    return match self.onboarding_step2_focus {
+                        0 => self.update(Message::ConnectSteamBrowser),
+                        1 => self.update(Message::OpenStoreAuth(StoreAuthProvider::Epic)),
+                        2 => self.update(Message::OpenStoreAuth(StoreAuthProvider::Gog)),
+                        3 => self.update(Message::ToggleXbox(!self.config.stores.xbox)),
+                        4 => self.update(Message::OpenImportStores),
+                        _ => self.update(Message::ToggleAutoEmulators(
+                            !self.config.emulators.auto_detect,
+                        )),
                     };
                 }
                 NavButton::Up if self.onboarding_step == 2 && !self.pc_scan_results.is_empty() => {
@@ -6239,7 +8412,10 @@ impl GameshelfApp {
             ActiveModal::Search => self.nav_search(btn),
             ActiveModal::PcScan => self.nav_pc_scan(btn),
             ActiveModal::Keyboard(_) => self.nav_keyboard(btn),
-            ActiveModal::Launching => Task::none(),
+            ActiveModal::Launching => match btn {
+                NavButton::Back => self.update(Message::CancelLaunching),
+                _ => Task::none(),
+            },
             ActiveModal::NowPlaying => {
                 let playing_game = self
                     .playing_game_id
@@ -6313,6 +8489,384 @@ impl GameshelfApp {
                 }
                 _ => Task::none(),
             },
+            ActiveModal::AddOwnedGame => {
+                let res_len = self.add_owned_results.len();
+                let max_idx = if self.add_owned_query.trim().is_empty() {
+                    res_len
+                } else {
+                    res_len + 1
+                };
+                match btn {
+                    NavButton::Back => self.update(Message::CloseAddOwnedGame),
+                    NavButton::ActionY => {
+                        self.update(Message::OpenKeyboard(KeyboardTarget::AddOwnedGameQuery))
+                    }
+                    NavButton::Left | NavButton::Right => {
+                        let stores = [
+                            GameSource::Epic,
+                            GameSource::Gog,
+                            GameSource::Ubisoft,
+                            GameSource::Ea,
+                            GameSource::Xbox,
+                            GameSource::Steam,
+                            GameSource::Custom,
+                        ];
+                        let cur = stores
+                            .iter()
+                            .position(|&s| s == self.add_owned_store)
+                            .unwrap_or(0);
+                        let next = if matches!(btn, NavButton::Right) {
+                            (cur + 1) % stores.len()
+                        } else {
+                            (cur + stores.len() - 1) % stores.len()
+                        };
+                        self.update(Message::SetAddOwnedStore(stores[next]))
+                    }
+                    NavButton::Up => {
+                        self.add_owned_focus_idx = self.add_owned_focus_idx.saturating_sub(1);
+                        Task::none()
+                    }
+                    NavButton::Down => {
+                        if self.add_owned_focus_idx < max_idx {
+                            self.add_owned_focus_idx += 1;
+                        }
+                        Task::none()
+                    }
+                    NavButton::Confirm => {
+                        if self.add_owned_focus_idx == 0 {
+                            self.update(Message::RunAddOwnedCatalogSearch)
+                        } else if self.add_owned_focus_idx <= res_len {
+                            let picked = self
+                                .add_owned_results
+                                .get(self.add_owned_focus_idx - 1)
+                                .cloned();
+                            self.update(Message::ConfirmAddOwnedGame(picked))
+                        } else {
+                            self.update(Message::ConfirmAddOwnedGame(None))
+                        }
+                    }
+                    _ => Task::none(),
+                }
+            }
+            ActiveModal::StoreAuth(provider) => match btn {
+                NavButton::Back => self.update(Message::CloseStoreAuth),
+                NavButton::ActionY
+                    if matches!(self.store_auth_phase, StoreAuthPhase::Error(_))
+                        && self.store_auth_show_manual =>
+                {
+                    self.update(Message::OpenKeyboard(KeyboardTarget::StoreAuthCode))
+                }
+                NavButton::Up | NavButton::Left => {
+                    let count = match &self.store_auth_phase {
+                        StoreAuthPhase::SigningIn => 2,
+                        StoreAuthPhase::Syncing | StoreAuthPhase::Done { .. } => 1,
+                        StoreAuthPhase::AccountMenu => 3,
+                        StoreAuthPhase::Error(_) => {
+                            if self.store_auth_show_manual { 5 } else { 2 }
+                        }
+                    };
+                    if count > 1 {
+                        self.store_auth_focus = if self.store_auth_focus == 0 {
+                            count - 1
+                        } else {
+                            self.store_auth_focus - 1
+                        };
+                        sound::play(
+                            UiSound::Move,
+                            self.config.audio.sound_enabled,
+                            self.config.audio.volume,
+                        );
+                    }
+                    Task::none()
+                }
+                NavButton::Down | NavButton::Right => {
+                    let count = match &self.store_auth_phase {
+                        StoreAuthPhase::SigningIn => 2,
+                        StoreAuthPhase::Syncing | StoreAuthPhase::Done { .. } => 1,
+                        StoreAuthPhase::AccountMenu => 3,
+                        StoreAuthPhase::Error(_) => {
+                            if self.store_auth_show_manual { 5 } else { 2 }
+                        }
+                    };
+                    if count > 1 {
+                        self.store_auth_focus = (self.store_auth_focus + 1) % count;
+                        sound::play(
+                            UiSound::Move,
+                            self.config.audio.sound_enabled,
+                            self.config.audio.volume,
+                        );
+                    }
+                    Task::none()
+                }
+                NavButton::Confirm => match self.store_auth_phase.clone() {
+                    StoreAuthPhase::SigningIn => {
+                        if self.store_auth_focus == 0 {
+                            self.update(Message::CloseStoreAuth)
+                        } else {
+                            self.update(Message::StartStoreWebAuth(provider))
+                        }
+                    }
+                    StoreAuthPhase::Syncing => self.update(Message::CloseStoreAuth),
+                    StoreAuthPhase::Done { .. } => self.update(Message::CloseStoreAuth),
+                    StoreAuthPhase::AccountMenu => match self.store_auth_focus {
+                        0 => self.update(Message::StartStoreWebAuth(provider)),
+                        1 => self.update(Message::UnlinkStoreAccount(provider)),
+                        _ => self.update(Message::CloseStoreAuth),
+                    },
+                    StoreAuthPhase::Error(_) => match self.store_auth_focus {
+                        0 => self.update(Message::StartStoreWebAuth(provider)),
+                        2 if self.store_auth_show_manual => {
+                            self.update(Message::OpenStoreAuthBrowser)
+                        }
+                        3 if self.store_auth_show_manual => {
+                            self.update(Message::OpenKeyboard(KeyboardTarget::StoreAuthCode))
+                        }
+                        4 if self.store_auth_show_manual => self.update(Message::SubmitStoreAuth),
+                        _ => self.update(Message::CloseStoreAuth),
+                    },
+                },
+                _ => Task::none(),
+            },
+            ActiveModal::ImportStores => match btn {
+                NavButton::Back => self.update(Message::CloseImportStores),
+                NavButton::Up => {
+                    self.import_stores_focus = if self.import_stores_focus == 0 {
+                        2
+                    } else {
+                        self.import_stores_focus - 1
+                    };
+                    sound::play(
+                        UiSound::Move,
+                        self.config.audio.sound_enabled,
+                        self.config.audio.volume,
+                    );
+                    Task::none()
+                }
+                NavButton::Down => {
+                    self.import_stores_focus = (self.import_stores_focus + 1) % 3;
+                    sound::play(
+                        UiSound::Move,
+                        self.config.audio.sound_enabled,
+                        self.config.audio.volume,
+                    );
+                    Task::none()
+                }
+                NavButton::ActionY if self.import_stores_focus == 2 => {
+                    self.update(Message::OpenAddOwnedGame)
+                }
+                NavButton::Confirm => match self.import_stores_focus {
+                    0 => self.update(Message::ImportFromPlaynite),
+                    1 => self.update(Message::ImportFromGalaxy),
+                    _ => self.update(Message::ScanLocalStoreCaches),
+                },
+                _ => Task::none(),
+            },
+            ActiveModal::Uninstall => match btn {
+                NavButton::Back => match self.uninstall_step {
+                    UninstallStep::ConfirmDeleteAll => {
+                        self.update(Message::CancelUninstallDeleteConfirm)
+                    }
+                    _ => self.update(Message::CloseUninstallModal),
+                },
+                NavButton::Left | NavButton::Right | NavButton::Up | NavButton::Down => {
+                    if !matches!(self.uninstall_step, UninstallStep::Running) {
+                        self.uninstall_focus = if self.uninstall_focus == 0 { 1 } else { 0 };
+                        sound::play(
+                            UiSound::Move,
+                            self.config.audio.sound_enabled,
+                            self.config.audio.volume,
+                        );
+                    }
+                    Task::none()
+                }
+                NavButton::Confirm => match self.uninstall_step {
+                    UninstallStep::Choose => {
+                        if self.uninstall_focus == 0 {
+                            self.update(Message::ChooseUninstallKeep)
+                        } else {
+                            self.update(Message::ChooseUninstallDeleteAll)
+                        }
+                    }
+                    UninstallStep::ConfirmDeleteAll => {
+                        if self.uninstall_focus == 0 {
+                            self.update(Message::CancelUninstallDeleteConfirm)
+                        } else {
+                            self.update(Message::ConfirmUninstallDeleteAll)
+                        }
+                    }
+                    UninstallStep::Running => self.update(Message::FinishUninstallAndExit),
+                },
+                _ => Task::none(),
+            },
+            ActiveModal::Downloads => {
+                let p_len = self.config.ui.pending_launcher_installs.len();
+                let a_len = self.active_downloads.len();
+                let c_len = self.completed_downloads.len();
+                let total = p_len + a_len + c_len;
+                match btn {
+                    NavButton::Back => self.update(Message::CloseDownloads),
+                    NavButton::PrevTab => {
+                        self.active_modal = ActiveModal::None;
+                        let last = self.shelves.len().saturating_sub(1);
+                        self.update(Message::SelectShelf(last))
+                    }
+                    NavButton::NextTab => {
+                        self.active_modal = ActiveModal::None;
+                        self.update(Message::SelectShelf(0))
+                    }
+                    NavButton::Up => {
+                        if total > 0 {
+                            self.downloads_focus_idx = if self.downloads_focus_idx == 0 {
+                                total - 1
+                            } else {
+                                self.downloads_focus_idx - 1
+                            };
+                            sound::play(
+                                UiSound::Move,
+                                self.config.audio.sound_enabled,
+                                self.config.audio.volume,
+                            );
+                        }
+                        iced::widget::scrollable::snap_to(
+                            iced::widget::scrollable::Id::new("download-list"),
+                            iced::widget::scrollable::RelativeOffset{x:0.,y:self.downloads_focus_idx as f32 / total.saturating_sub(1).max(1) as f32})
+                    }
+                    NavButton::Down => {
+                        if total > 0 {
+                            self.downloads_focus_idx = (self.downloads_focus_idx + 1) % total;
+                            sound::play(
+                                UiSound::Move,
+                                self.config.audio.sound_enabled,
+                                self.config.audio.volume,
+                            );
+                        }
+                        iced::widget::scrollable::snap_to(
+                            iced::widget::scrollable::Id::new("download-list"),
+                            iced::widget::scrollable::RelativeOffset{x:0.,y:self.downloads_focus_idx as f32 / total.saturating_sub(1).max(1) as f32})
+                    }
+                    NavButton::ActionX => {
+                        if let Some(c) = self.downloads_focus_idx.checked_sub(p_len + a_len)
+                            .and_then(|i| self.completed_downloads.get(i)) {
+                            self.update(Message::RequestUninstallGame(c.game_id.clone()))
+                        } else {
+                            self.download_key(1)
+                        }
+                    }
+                    NavButton::ActionY => {
+                        if let Some(p) = self
+                            .config
+                            .ui
+                            .pending_launcher_installs
+                            .get(self.downloads_focus_idx)
+                        {
+                            let gid = p.game_id.clone();
+                            self.update(Message::RemovePendingLauncher(gid))
+                        } else if self.downloads_focus_idx < p_len + a_len {
+                            self.download_key(2)
+                        } else if let Some((job, act)) =
+                            downloads::steam_queue_action(&self.active_downloads)
+                        {
+                            self.update(Message::DownloadAction(job, act))
+                        } else {
+                            Task::none()
+                        }
+                    }
+                    NavButton::Confirm => {
+                        let idx = self.downloads_focus_idx;
+                        if idx < p_len {
+                            let p = self.config.ui.pending_launcher_installs[idx].clone();
+                            if p.source==GameSource::Epic {
+                                return self.update(Message::InstallPendingGameNow(p.game_id))
+                            }
+                            if self.pending_launcher_failed.contains_key(&p.game_id)
+                                || !launcher::is_store_launcher_installed(p.source)
+                            {
+                                self.update(Message::RetryPendingLauncher(p.game_id))
+                            } else {
+                                self.update(Message::InstallPendingGameNow(p.game_id))
+                            }
+                        } else if idx < p_len + a_len {
+                            self.download_key(0)
+                        } else if let Some(c) = self.completed_downloads.get(idx - p_len - a_len) {
+                            if self.uninstall_in_progress.as_deref() == Some(&c.game_id) {
+                                return Task::none();
+                            }
+                            let gid = c.game_id.clone();
+                            self.update(Message::LaunchGameById(gid))
+                        } else {
+                            Task::none()
+                        }
+                    }
+                    _ => Task::none(),
+                }
+            }
+            ActiveModal::InstallConfirm(_) => {
+                let d_len = self.install_confirm_drives.len();
+                let steam=matches!(&self.active_modal,ActiveModal::InstallConfirm(id) if self.games.iter().any(|g|&g.id==id && g.source==GameSource::Steam));
+                let total = d_len + if steam {5} else {4};
+                match btn {
+                    NavButton::Back => self.update(Message::CloseInstallConfirm),
+                    NavButton::ActionX if steam => self.update(Message::InstallSteamDesktop(false)),
+                    NavButton::Up => {
+                        self.install_confirm_focus = if self.install_confirm_focus == 0 {
+                            total - 1
+                        } else {
+                            self.install_confirm_focus - 1
+                        };
+                        sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        Task::none()
+                    }
+                    NavButton::Down => {
+                        self.install_confirm_focus = (self.install_confirm_focus + 1) % total;
+                        sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        Task::none()
+                    }
+                    NavButton::Left | NavButton::Right => {
+                        if self.install_confirm_focus == d_len {
+                            self.install_confirm_focus = d_len + 1;
+                        } else if self.install_confirm_focus == d_len + 1 {
+                            self.install_confirm_focus = d_len;
+                        } else if self.install_confirm_focus >= d_len+2 {
+                            let n=total-d_len-2;
+                            let step=if btn==NavButton::Right {1} else {n-1};
+                            self.install_confirm_focus=d_len+2+(self.install_confirm_focus-d_len-2+step)%n;
+                        } else if d_len > 1 {
+                            let forward = matches!(btn, NavButton::Right);
+                            let next_d = if forward {
+                                (self.install_confirm_drive_idx + 1) % d_len
+                            } else if self.install_confirm_drive_idx == 0 {
+                                d_len - 1
+                            } else {
+                                self.install_confirm_drive_idx - 1
+                            };
+                            self.install_confirm_drive_idx = next_d;
+                        }
+                        sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
+                        Task::none()
+                    }
+                    NavButton::Confirm => {
+                        let idx = self.install_confirm_focus;
+                        if idx < d_len {
+                            self.update(Message::SelectInstallDrive(idx))
+                        } else if idx == d_len {
+                            let next = !self.install_confirm_desktop_shortcut;
+                            self.update(Message::ToggleInstallDesktopShortcut(next))
+                        } else if idx == d_len + 1 {
+                            let next = !self.install_confirm_start_shortcut;
+                            self.update(Message::ToggleInstallStartShortcut(next))
+                        } else if idx == d_len + 2 {
+                            self.update(Message::CloseInstallConfirm)
+                        } else if steam && idx==d_len+4 {
+                            self.update(Message::InstallSteamDesktop(true))
+                        } else if steam && idx==d_len+3 {
+                            self.update(Message::InstallSteamDesktop(false))
+                        } else {
+                            self.update(Message::ConfirmInstallGame)
+                        }
+                    }
+                    _ => Task::none(),
+                }
+            }
         }
     }
 
@@ -6366,21 +8920,26 @@ impl GameshelfApp {
             NavButton::PrevTab => {
                 let len = self.shelves.len();
                 if len > 0 {
-                    let prev = (self.active_shelf_idx + len - 1) % len;
-                    return self.update(Message::SelectShelf(prev));
+                    if self.active_shelf_idx > 0 {
+                        return self.update(Message::SelectShelf(self.active_shelf_idx - 1));
+                    }
+                    return self.update(Message::OpenDownloads);
                 }
                 Task::none()
             }
             NavButton::NextTab => {
                 let len = self.shelves.len();
                 if len > 0 {
-                    let next = (self.active_shelf_idx + 1) % len;
-                    return self.update(Message::SelectShelf(next));
+                    if self.active_shelf_idx + 1 < len {
+                        return self.update(Message::SelectShelf(self.active_shelf_idx + 1));
+                    }
+                    return self.update(Message::OpenDownloads);
                 }
                 Task::none()
             }
             NavButton::View => self.update(Message::OpenSearch),
             NavButton::Menu => self.update(Message::ToggleTopBars),
+            NavButton::Downloads => self.update(Message::OpenDownloads),
             NavButton::Confirm => match self.shelf_focus {
                 ShelfFocus::Cover => self.update(Message::LaunchSelected),
                 ShelfFocus::Achievements => self.update(Message::OpenDetails(DetailsTab::Achievements)),
@@ -6527,6 +9086,48 @@ impl GameshelfApp {
             return Task::none();
         }
 
+        if tab == DetailsTab::Manage
+            && self.manage_card_open
+            && self.manage_card_idx == 3
+            && self.manage_sub == ManageSubView::PickExe
+        {
+            let total = self.exe_picker_candidates.len() + 1;
+            match btn {
+                NavButton::Back => return self.update(Message::CloseExePicker),
+                NavButton::Up => {
+                    self.exe_picker_focus = if self.exe_picker_focus == 0 {
+                        total - 1
+                    } else {
+                        self.exe_picker_focus - 1
+                    };
+                    sound::play(
+                        UiSound::Move,
+                        self.config.audio.sound_enabled,
+                        self.config.audio.volume,
+                    );
+                }
+                NavButton::Down => {
+                    self.exe_picker_focus = (self.exe_picker_focus + 1) % total;
+                    sound::play(
+                        UiSound::Move,
+                        self.config.audio.sound_enabled,
+                        self.config.audio.volume,
+                    );
+                }
+                NavButton::Confirm => {
+                    if let Some((_, full, _)) =
+                        self.exe_picker_candidates.get(self.exe_picker_focus).cloned()
+                    {
+                        return self.update(Message::SelectCustomExeForGame(full));
+                    } else {
+                        return self.update(Message::BrowseCustomExeForGame);
+                    }
+                }
+                _ => {}
+            }
+            return Task::none();
+        }
+
         match btn {
             NavButton::Back => {
                 if tab == DetailsTab::Manage && self.manage_card_open {
@@ -6605,6 +9206,25 @@ impl GameshelfApp {
                 }
                 Task::none()
             }
+            NavButton::ActionX if tab == DetailsTab::Info => {
+                if let Some(appid) = self
+                    .details_game()
+                    .filter(|g| g.source == GameSource::Steam && !g.info.catalog_dlc.is_empty())
+                    .and_then(|g| g.appid.clone())
+                {
+                    return self.update(Message::OpenSteamDlcManager(appid));
+                }
+                Task::none()
+            }
+            NavButton::Confirm if tab == DetailsTab::Info => {
+                if self
+                    .details_game()
+                    .is_some_and(|g| !g.info.catalog_dlc.is_empty())
+                {
+                    return self.update(Message::ToggleDetailsDlc);
+                }
+                Task::none()
+            }
             NavButton::ActionX if tab == DetailsTab::Achievements => {
                 sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
                 self.update(Message::ToggleAchSortMenu)
@@ -6648,7 +9268,10 @@ impl GameshelfApp {
                             sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
                         }
                     }
-                    DetailsTab::Manage | DetailsTab::Info => {}
+                    DetailsTab::Info => return iced::widget::scrollable::scroll_by(
+                        iced::widget::scrollable::Id::new("details-overview"),
+                        iced::widget::scrollable::AbsoluteOffset{x:0.,y:100.}),
+                    DetailsTab::Manage => {}
                 }
                 Task::none()
             }
@@ -6676,7 +9299,10 @@ impl GameshelfApp {
                             sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
                         }
                     }
-                    DetailsTab::Manage | DetailsTab::Info => {}
+                    DetailsTab::Info => return iced::widget::scrollable::scroll_by(
+                        iced::widget::scrollable::Id::new("details-overview"),
+                        iced::widget::scrollable::AbsoluteOffset{x:0.,y:-100.}),
+                    DetailsTab::Manage => {}
                 }
                 Task::none()
             }
@@ -6754,12 +9380,13 @@ impl GameshelfApp {
                 let cat_len = self.config.ui.categories.len();
                 match (self.manage_card_idx, self.manage_focus_idx) {
                     (0, 0) => self.update(Message::ImportCoverDialog),
-                    (0, 1) => self.update(Message::SetCoverFraming(CoverFraming::Cover)),
-                    (0, 2) => self.update(Message::SetCoverFraming(CoverFraming::Top)),
-                    (0, 3) => self.update(Message::SetCoverFraming(CoverFraming::Contain)),
-                    (0, 4) => self.update(Message::ToggleCoverCropEdit),
-                    (0, 5) => self.update(Message::ResetCoverCrop),
-                    (0, 6) => self.update(Message::ResetCustomCover),
+                    (0, 1) => self.update(Message::DiscoverCover),
+                    (0, 2) => self.update(Message::SetCoverFraming(CoverFraming::Cover)),
+                    (0, 3) => self.update(Message::SetCoverFraming(CoverFraming::Top)),
+                    (0, 4) => self.update(Message::SetCoverFraming(CoverFraming::Contain)),
+                    (0, 5) => self.update(Message::ToggleCoverCropEdit),
+                    (0, 6) => self.update(Message::ResetCoverCrop),
+                    (0, 7) => self.update(Message::ResetCustomCover),
                     (1, idx) if idx < wp_len => {
                         if let Some(wp) = self.wallpapers.get(idx).cloned() {
                             self.update(Message::SelectWallpaper(wp.key))
@@ -6781,8 +9408,21 @@ impl GameshelfApp {
                     }
                     (3, 0) => self.update(Message::OpenKeyboard(KeyboardTarget::RenameGame(g.id))),
                     (3, 1) => self.update(Message::OpenInstallFolder),
+                    (3, 2) if g.installed => self.update(Message::OpenExePicker),
                     (3, 2) => self.update(Message::RequestHideGame),
+                    (3, 3) if g.installed && self.config.ui.custom_exes.contains_key(&g.id) => {
+                        self.update(Message::ResetCustomExeForGame)
+                    }
+                    (3, 3) if g.installed => self.update(Message::RequestHideGame),
                     (3, 3) if !g.installed => self.update(Message::RemoveKnownGame(g.id)),
+                    (3, 4) if g.installed && self.config.ui.custom_exes.contains_key(&g.id) => {
+                        self.update(Message::RequestHideGame)
+                    }
+                    (3, 4 | 5) if g.installed && g.source==GameSource::Custom => self.update(Message::RemoveKnownGame(g.id)),
+                    (3, 4) if g.installed => self.update(Message::RequestUninstallGame(g.id)),
+                    (3, 5) if g.installed && self.config.ui.custom_exes.contains_key(&g.id) => {
+                        self.update(Message::RequestUninstallGame(g.id))
+                    }
                     _ => Task::none(),
                 }
             }
@@ -6797,16 +9437,26 @@ impl GameshelfApp {
                     .details_game()
                     .map(|g| self.config.ui.custom_covers.contains_key(&g.id))
                     .unwrap_or(false);
-                if has_custom { 6 } else { 5 }
+                if has_custom { 7 } else { 6 }
             }
             1 => self.wallpapers.len() + 1,
             2 => self.config.ui.categories.len(),
             _ => {
-                let uninstalled = self
+                let (installed, has_custom_exe) = self
                     .details_game()
-                    .map(|g| !g.installed)
-                    .unwrap_or(false);
-                if uninstalled { 3 } else { 2 }
+                    .map(|g| {
+                        (
+                            g.installed,
+                            self.config.ui.custom_exes.contains_key(&g.id),
+                        )
+                    })
+                    .unwrap_or((false, false));
+                if installed {
+                    let last = if has_custom_exe { 5 } else { 4 };
+                    if self.details_game().is_some_and(|g|g.source!=GameSource::Custom && providers::for_game(g).remove==provider_core::Support::Unavailable) {last-1} else {last}
+                } else {
+                    3
+                }
             }
         }
     }
@@ -6908,6 +9558,7 @@ impl GameshelfApp {
                         Task::none()
                     }
                     NavButton::Up => {
+                        self.store_auth_inline = None;
                         self.studio_item_idx = if self.studio_item_idx == 0 {
                             len - 1
                         } else {
@@ -6918,6 +9569,7 @@ impl GameshelfApp {
                         Task::none()
                     }
                     NavButton::Down => {
+                        self.store_auth_inline = None;
                         self.studio_item_idx = (self.studio_item_idx + 1) % len;
                         self.studio_stage_idx = 0;
                         sound::play(UiSound::Move, self.config.audio.sound_enabled, self.config.audio.volume);
@@ -6942,6 +9594,9 @@ impl GameshelfApp {
                 let idx = self.studio_stage_idx;
                 match btn {
                     NavButton::Back => {
+                        if self.store_auth_inline.is_some() {
+                            return self.update(Message::CloseStoreAuth);
+                        }
                         self.studio_pane = StudioPane::Items;
                         sound::play(UiSound::Back, self.config.audio.sound_enabled, self.config.audio.volume);
                         Task::none()
@@ -7351,6 +10006,39 @@ impl GameshelfApp {
                 let v = (self.config.audio.volume + delta as f32 * 0.1).clamp(0.0, 1.0);
                 Some(self.update(Message::SetVolume(v)))
             }
+            StudioItem::EpicStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleEpic(!self.config.stores.epic)))
+            }
+            StudioItem::GogStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleGog(!self.config.stores.gog)))
+            }
+            StudioItem::XboxStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleXbox(!self.config.stores.xbox)))
+            }
+            StudioItem::UbisoftStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleUbisoft(!self.config.stores.ubisoft)))
+            }
+            StudioItem::EaStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleEa(!self.config.stores.ea)))
+            }
+            StudioItem::MinecraftStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleStore(GameSource::Minecraft, !self.config.stores.minecraft)))
+            }
+            StudioItem::RockstarStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleStore(GameSource::Rockstar, !self.config.stores.rockstar)))
+            }
+            StudioItem::BattleNetStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleStore(GameSource::BattleNet, !self.config.stores.battlenet)))
+            }
+            StudioItem::RiotStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleStore(GameSource::Riot, !self.config.stores.riot)))
+            }
+            StudioItem::HoyoPlayStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleStore(GameSource::HoyoPlay, !self.config.stores.hoyoplay)))
+            }
+            StudioItem::ItchStore if stage_idx == 0 => {
+                Some(self.update(Message::ToggleStore(GameSource::Itch, !self.config.stores.itch)))
+            }
             _ => None,
         }
     }
@@ -7469,17 +10157,63 @@ impl GameshelfApp {
             },
             StudioItem::SteamSetup => match stage_idx {
                 0 => self.update(Message::ToggleSteam(!self.config.steam.enabled)),
-                1 => self.update(Message::BrowseSteamFolder),
-                2 => self.update(Message::OpenKeyboard(KeyboardTarget::SteamApiKey)),
-                _ => self.update(Message::ConnectSteamBrowser),
+                1 => self.update(Message::OpenStoreAuth(StoreAuthProvider::Steam)),
+                2 => self.update(Message::RescanLibrary),
+                _ => self.update(Message::BrowseSteamFolder),
             },
-            StudioItem::OtherPcStores => match stage_idx {
+            StudioItem::RescanLibrary => match stage_idx {
+                0 => self.update(Message::RescanLibrary),
+                2 => self.update(Message::RefreshDlc),
+                _ => self.update(Message::ClearAutoCoverCache),
+            },
+            StudioItem::EpicStore => match stage_idx {
                 0 => self.update(Message::ToggleEpic(!self.config.stores.epic)),
-                1 => self.update(Message::ToggleGog(!self.config.stores.gog)),
-                2 => self.update(Message::ToggleUbisoft(!self.config.stores.ubisoft)),
-                3 => self.update(Message::ToggleEa(!self.config.stores.ea)),
-                4 => self.update(Message::ToggleXbox(!self.config.stores.xbox)),
-                _ => self.update(Message::OpenKeyboard(KeyboardTarget::XboxOpenXblKey)),
+                1 => self.update(Message::OpenStoreAuth(StoreAuthProvider::Epic)),
+                _ => self.update(Message::ConnectEpicLegendary),
+            },
+            StudioItem::GogStore => match stage_idx {
+                0 => self.update(Message::ToggleGog(!self.config.stores.gog)),
+                1 => self.update(Message::OpenStoreAuth(StoreAuthProvider::Gog)),
+                _ => self.update(Message::SyncGogLibrary),
+            },
+            StudioItem::XboxStore => match stage_idx {
+                0 => self.update(Message::ToggleXbox(!self.config.stores.xbox)),
+                1 => self.update(Message::OpenKeyboard(KeyboardTarget::XboxOpenXblKey)),
+                _ => self.update(Message::SyncXboxLibrary),
+            },
+            StudioItem::UbisoftStore => match stage_idx {
+                0 => self.update(Message::ToggleUbisoft(!self.config.stores.ubisoft)),
+                1 => self.update(Message::OpenImportStores),
+                _ => self.update(Message::OpenAddOwnedGame),
+            },
+            StudioItem::EaStore => match stage_idx {
+                0 => self.update(Message::ToggleEa(!self.config.stores.ea)),
+                1 => self.update(Message::OpenImportStores),
+                _ => self.update(Message::OpenAddOwnedGame),
+            },
+            StudioItem::MinecraftStore => match stage_idx {
+                0 => self.update(Message::ToggleStore(GameSource::Minecraft, !self.config.stores.minecraft)),
+                _ => self.update(Message::RescanLibrary),
+            },
+            StudioItem::RockstarStore => match stage_idx {
+                0 => self.update(Message::ToggleStore(GameSource::Rockstar, !self.config.stores.rockstar)),
+                _ => self.update(Message::RescanLibrary),
+            },
+            StudioItem::BattleNetStore => match stage_idx {
+                0 => self.update(Message::ToggleStore(GameSource::BattleNet, !self.config.stores.battlenet)),
+                _ => self.update(Message::RescanLibrary),
+            },
+            StudioItem::RiotStore => match stage_idx {
+                0 => self.update(Message::ToggleStore(GameSource::Riot, !self.config.stores.riot)),
+                _ => self.update(Message::RescanLibrary),
+            },
+            StudioItem::HoyoPlayStore => match stage_idx {
+                0 => self.update(Message::ToggleStore(GameSource::HoyoPlay, !self.config.stores.hoyoplay)),
+                _ => self.update(Message::RescanLibrary),
+            },
+            StudioItem::ItchStore => match stage_idx {
+                0 => self.update(Message::ToggleStore(GameSource::Itch, !self.config.stores.itch)),
+                _ => self.update(Message::RescanLibrary),
             },
             StudioItem::EmulatorsAndScan => {
                 self.update(Message::ToggleAutoEmulators(!self.config.emulators.auto_detect))
@@ -7504,9 +10238,11 @@ impl GameshelfApp {
                 2 => self.update(Message::OpenKeyboard(KeyboardTarget::CustomGameTitle)),
                 3 => self.update(Message::BrowseCustomGameExe),
                 4 => self.update(Message::CycleNewCustomShelf),
-                _ => self.update(Message::SaveNewCustomGame),
+                5 => self.update(Message::SaveNewCustomGame),
+                _ => self.update(Message::OpenAddOwnedGame),
             },
             StudioItem::RestoreHiddenGames => self.update(Message::UnhideAllGames),
+            StudioItem::DownloadsTrackerPlanned => self.update(Message::OpenDownloads),
             StudioItem::WallpaperQuality => match stage_idx {
                 0 | 1 => self
                     .adjust_stage_control(item, stage_idx, true)
@@ -7653,6 +10389,11 @@ impl GameshelfApp {
                     .unwrap_or_else(Task::none),
                 _ => self.update(Message::ToggleSteamPrewarm(!self.config.launch.steam_prewarm)),
             },
+            StudioItem::Troubleshooting => self.update(Message::ExportSummary),
+            #[cfg(feature="developer")]
+            StudioItem::Developer => self.update(Message::Tools(if stage_idx==0{developer::Action::EnableAndOpen}else{developer::Action::Enable})),
+            #[cfg(not(feature="developer"))]
+            StudioItem::Developer => self.update(Message::OpenFeedbackUrl("https://github.com/Fuocopi/Gameshelf/releases/latest".to_string())),
             StudioItem::SetupAndBackup => match stage_idx {
                 0 => self.update(Message::OpenOnboarding),
                 1 => self.update(Message::OpenDataFolder),
@@ -7663,7 +10404,9 @@ impl GameshelfApp {
                         self.update(Message::CheckForUpdates)
                     }
                 }
-                _ => self.update(Message::OpenPatchNotes),
+                3 => self.update(Message::OpenPatchNotes),
+                4 => self.update(Message::RescanLibrary),
+                _ => self.update(Message::OpenUninstallModal),
             },
             _ => Task::none(),
         }
@@ -7779,6 +10522,17 @@ impl GameshelfApp {
         gamepad::COVER_CROP_MODE.store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
+    fn refresh_store_sync_status(&mut self) {
+        self.epic_connected = scanners::stores::is_epic_connected();
+        self.gog_connected = scanners::stores::is_gog_connected();
+        self.steam_owned_count = scanners::stores::count_steam_owned_files();
+        self.epic_owned_count = scanners::stores::owned_snapshot_count(GameSource::Epic);
+        self.gog_owned_count = scanners::stores::owned_snapshot_count(GameSource::Gog);
+        self.xbox_owned_count = scanners::stores::owned_snapshot_count(GameSource::Xbox);
+        self.ubisoft_owned_count = scanners::stores::owned_snapshot_count(GameSource::Ubisoft);
+        self.ea_owned_count = scanners::stores::owned_snapshot_count(GameSource::Ea);
+    }
+
     fn mark_action_busy(&mut self, id: SettingsActionId) {
         self.settings_done.remove(&id);
         self.settings_busy.insert(id, Instant::now());
@@ -7821,7 +10575,7 @@ impl GameshelfApp {
             .emulators
             .custom_emulators
             .iter_mut()
-            .find(|e| e.exe_path.eq_ignore_ascii_case(&ce.exe_path))
+            .find(|e| e.exe_path.eq_ignore_ascii_case(&ce.exe_path) && e.console_id==ce.console_id && e.args_template==ce.args_template)
         {
             for d in ce.rom_dirs {
                 if !existing.rom_dirs.contains(&d) {
@@ -7849,7 +10603,7 @@ impl GameshelfApp {
                         .config
                         .custom_games
                         .iter()
-                        .any(|g| g.exe.eq_ignore_ascii_case(&c.exe_path));
+                        .any(|g| !g.uninstalled && g.exe.eq_ignore_ascii_case(&c.exe_path));
                     if !already {
                         self.config.custom_games.push(CustomGameConfig {
                             id: c.id.clone(),
@@ -7858,6 +10612,9 @@ impl GameshelfApp {
                             args: c.args.clone(),
                             shelf: "pc".to_string(),
                             icon_path: None,
+                            source: GameSource::Custom,
+                            appid: None,
+                            uninstalled: false,
                         });
                         let pal = media::extract_palette_from_exe_or_image(
                             Some(&c.exe_path),
@@ -7865,7 +10622,7 @@ impl GameshelfApp {
                             &c.title,
                             "pc",
                         );
-                        let meta = self.game_meta_cache.entry(c.id.clone()).or_default();
+                        let meta = self.game_meta_cache.entry(scanners::stores::custom_id(&c.id)).or_default();
                         if meta.palette.is_none() {
                             meta.palette = Some(pal);
                         }
@@ -8055,7 +10812,7 @@ fn spawn_cover_load_cropped(
                     return Ok((game.id, desaturated, handle, Some(path)));
                 }
             }
-            if game.source != GameSource::Steam {
+            if game.source != GameSource::Steam || game.appid.is_none() {
                 let sgdb = storage::load_config().wallpaper_search.steamgriddb_api_key;
                 if let Some((path, handle)) = media::fetch_and_cache_any_game_cover(
                     &game.id,
@@ -8174,27 +10931,13 @@ fn spawn_hero_banner_load(game: Game) -> Task<Message> {
 
 fn load_window_icon() -> Option<window::Icon> {
     let bytes = include_bytes!("../assets/gameshelf-icon.png");
-    let img = ::image::load_from_memory(bytes).ok()?.into_rgba8();
+    let img = media::decode_bounded(bytes).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     window::icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
-fn spawn_achievements_load(cfg: AppConfig, game: Game, lang: Lang) -> Task<Message> {
-    let gid = game.id.clone();
-    Task::perform(
-        async move {
-            let sum = scanners::achievements_multi::fetch_game_achievements(&cfg, &game, lang).await;
-            (gid, sum)
-        },
-        |(game_id, summary)| Message::AchievementsLoaded { game_id, summary },
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_app() -> GameshelfApp {
+#[cfg(any(test,all(feature="developer",debug_assertions)))]
+fn test_app() -> GameshelfApp {
         let mut cfg = AppConfig::default();
         cfg.language = Lang::It;
         cfg.launch.intro_ms = 0;
@@ -8288,6 +11031,7 @@ mod tests {
             physical_window_size: iced::Size::new(2560.0, 1440.0),
             ui_scale: 1.0,
             window_size: iced::Size::new(2560.0, 1440.0),
+            last_interaction: Instant::now(),
             anim_last_tick: Instant::now(),
             carousel_visual_pos: 0.0,
             carousel_anim_from: 0.0,
@@ -8333,6 +11077,8 @@ mod tests {
             loading_ach_icons: HashSet::new(),
             active_achievements: None,
             loading_achievements_for: None,
+            achievement_source: None,
+            achievement_request: 0,
             ach_filter: AchFilter::All,
             ach_sort: AchSort::UnlockedRarest,
             ach_focus_idx: 0,
@@ -8369,6 +11115,32 @@ mod tests {
             new_custom_exe: String::new(),
             new_custom_args: String::new(),
             new_custom_shelf: "pc".to_string(),
+            add_owned_query: String::new(),
+            add_owned_store: GameSource::Epic,
+            add_owned_results: Vec::new(),
+            add_owned_loading: false,
+            add_owned_focus_idx: 0,
+            uninstall_step: UninstallStep::Choose,
+            uninstall_focus: 0,
+            uninstall_delete_data: false,
+            uninstall_data_size: String::new(),
+            exe_picker_candidates: Vec::new(),
+            exe_picker_focus: 0,
+            active_downloads: Vec::new(),
+            downloads: downloads::Manager::default(),
+            pending_launcher_failed: HashMap::new(),
+            epic: Default::default(),
+            completed_downloads: Vec::new(),
+            downloads_focus_idx: 0,
+            install_confirm_drives: Vec::new(),
+            install_confirm_drive_idx: 0,
+            install_confirm_desktop_shortcut: true,
+            install_confirm_start_shortcut: false,
+            install_confirm_focus: 0,
+            install_confirm_estimated_bytes: 0,
+            install_confirm_size_loading: false,
+            uninstall_in_progress: None,
+            store_auth_inline: None,
             game_meta_cache: HashMap::new(),
             pc_scan_running: false,
             pc_scan_results: Vec::new(),
@@ -8377,6 +11149,8 @@ mod tests {
             auto_wp_attempted: HashSet::new(),
             info_fetch_in_flight: HashSet::new(),
             cover_crop_editing: false,
+            cover_searching: false,
+            details_dlc_expanded: false,
             settings_busy: HashMap::new(),
             settings_done: HashMap::new(),
             controller_brand: ControllerBrand::Xbox,
@@ -8388,12 +11162,42 @@ mod tests {
             playing_initial_unlocked: 0,
             now_playing_tab: NowPlayingTab::Achievements,
             now_playing_ach_idx: 0,
+            #[cfg(feature="developer")]
+            tools: {
+                let mut t = developer::Tools::default();
+                let marker = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("Gameshelf.developer").exists()))
+                    .unwrap_or(false);
+                if marker || std::env::args().any(|a| a == "--developer") {
+                    t.enabled = true;
+                }
+                t
+            },
             window_focused: true,
             available_update: None,
             update_download_pct: None,
             update_in_progress: false,
             toast: None,
             epic_connected: false,
+            gog_connected: false,
+            epic_owned_count: 0,
+            gog_owned_count: 0,
+            xbox_owned_count: 0,
+            ubisoft_owned_count: 0,
+            ea_owned_count: 0,
+            store_auth_provider: StoreAuthProvider::Epic,
+            store_auth_phase: StoreAuthPhase::SigningIn,
+            store_auth_code: String::new(),
+            store_auth_busy: false,
+            store_auth_error: None,
+            store_auth_focus: 0,
+            store_auth_show_manual: false,
+            store_auth_cancel: None,
+            onboarding_step2_focus: 0,
+            import_stores_focus: 0,
+            import_stores_busy: false,
+            import_stores_status: None,
             steam_owned_count: 1,
             power_menu_focus: 0,
             seen_unlocked_achievements: HashMap::new(),
@@ -8405,6 +11209,160 @@ mod tests {
             feedback_selected_idx: 0,
             last_non_steam_poll: None,
         }
+    }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn troubleshooting_preview_excludes_personal_values(){
+        let mut app=test_app();
+        app.config.steam.web_api_key="secret-test".into();
+        app.games[0].title="Private Title".into();
+        app.games[0].exe_path=Some(r"C:\Private\private-path.exe".into());
+        app.studio_section=SettingsSection::Advanced;
+        for l in [Lang::En, Lang::It]{
+            app.config.language=l;
+            let preview=support::summary(&app);
+            assert!(preview.contains(support::REVISION));
+            for value in ["secret-test","Private Title","private-path"]{assert!(!preview.contains(value));}
+            drop(ui::studio::view(&app,StudioTab::Settings));
+        }
+    }
+
+    #[test]
+    fn download_controller_navigation_and_active_install_guard() {
+        let mut app = test_app();
+        app.config.audio.sound_enabled = false;
+        app.config.steam.enabled = false;
+        let _ = app.handle_nav(NavButton::Downloads);
+        assert!(matches!(app.active_modal, ActiveModal::Downloads));
+        for id in ["1245620", "714010"] {
+            app.active_downloads.push(crate::model::DownloadSnapshot {
+                appid: id.into(),
+                phase: "Unconfirmed".into(),
+                ..Default::default()
+            });
+        }
+        let _ = app.handle_nav(NavButton::Up);
+        assert_eq!(app.downloads_focus_idx, 1);
+        let _ = app.handle_nav(NavButton::ActionX);
+        assert_eq!(app.active_downloads.len(), 1);
+        let _ = app.handle_nav(NavButton::Back);
+        assert!(matches!(app.active_modal, ActiveModal::None));
+        let _ = app.update(Message::RequestUninstallGame("steam-1245620".into()));
+        assert!(matches!(app.active_modal, ActiveModal::Downloads));
+        assert!(app.active_dialog.is_none());
+    }
+
+    #[test]
+    fn discovery_separates_store_ids_and_links_only_matching_dlc(){
+        let mut app=test_app();
+        app.config.steam.enabled=true;
+        app.config.stores.epic=true;
+        let make=|source:GameSource,product:&str,installed:bool|{
+            let mut g=app.games[0].clone();
+            g.id=format!("{source:?}-{product}");
+            g.source=source;
+            g.appid=Some(product.into());
+            g.installed=installed;
+            g
+        };
+        let mut games=vec![make(GameSource::Steam,"1",false),make(GameSource::Epic,"1",true),
+            make(GameSource::Steam,"1",true),make(GameSource::Steam,"2",true),make(GameSource::Steam,"3",false)];
+        scanners::normalize_library(&mut games,&app.config);
+        assert_eq!(games.len(),4);
+        assert!(games[0].installed);
+        let catalog=HashMap::from([(2,scanners::steam::LocalAppInfo{children:vec![],name:"Music".into(),app_type:"DLC".into(),has_parent:true,parent_id:Some(1)})]);
+        scanners::steam::link_addons(&mut games,&catalog);
+        assert_eq!(games.len(),3);
+        assert_eq!(games[0].info.catalog_dlc,vec![("2".into(),"Music".into())]);
+        assert!(games[1].info.catalog_dlc.is_empty());
+        assert_eq!(providers::evidence(&games[2]),provider_core::Evidence::Known);
+        app.config.stores.epic=false;
+        scanners::normalize_library(&mut games,&app.config);
+        assert_eq!(games.len(),2);
+    }
+
+    #[test]
+    fn missing_local_game_relinks_without_losing_metadata(){
+        let mut app=test_app();
+        app.config.custom_games=vec![CustomGameConfig{id:"example".into(),title:"Local".into(),args:"-w".into(),exe:"missing-file.exe".into(),source:GameSource::Custom,..Default::default()}];
+        drop(app.update(Message::RelocateCustom("custom-example".into(),None)));
+        assert_eq!(app.config.custom_games[0].exe,"missing-file.exe");
+        let path=std::env::current_exe().unwrap().display().to_string();
+        drop(app.update(Message::RelocateCustom("custom-example".into(),Some(path))));
+        let g=scanners::stores::build_custom_games(&app.config).pop().unwrap();
+        assert_eq!(g.id,"custom-example");
+        assert!(g.installed);
+        assert_eq!(g.launch_args.as_deref(),Some("-w"));
+    }
+
+    #[test]
+    fn mixed_provider_view_and_controller_are_scoped(){
+        use crate::provider_core::ProviderId;
+        let mut app=test_app();
+        app.config.audio.sound_enabled=false;
+        app.config.steam.enabled=false;
+        app.active_downloads=crate::providers::tests::mixed_jobs(&mut app.downloads);
+        let _=app.handle_nav(NavButton::Downloads);
+        assert_eq!(app.active_downloads.len(),2);
+        for lang in [Lang::En,Lang::It]{
+            app.config.language=lang;
+            drop(crate::ui::downloads::view(&app));
+        }
+        let epic=app.active_downloads.iter().find(|d|d.provider==ProviderId::Epic).unwrap().job();
+        drop(app.download_action(epic,downloads::Action::PauseAll));
+        let mut game=app.games[0].clone();
+        game.installed=false;
+        game.source=GameSource::Epic;
+        game.id="epic-42".into();
+        game.appid=Some("42".into());
+        app.record_handoff(&game);
+        app.record_handoff(&game);
+        assert_eq!(app.active_downloads.len(),2);
+        assert_eq!(app.active_downloads[0].phase,"Handoff");
+        app.downloads_focus_idx=0;
+        assert_eq!(downloads::actions(&app.active_downloads[0]),vec![downloads::Action::Check,downloads::Action::Manage,downloads::Action::Dismiss]);
+        drop(app.handle_nav(NavButton::ActionX));
+        assert_eq!(app.active_downloads.len(),1);
+        assert_eq!(app.active_downloads[0].provider,ProviderId::Steam);
+    }
+
+    #[test]
+    fn d01_repeated_desktop_install_reuses_a_single_request() {
+        let mut app = test_app();
+        app.config.audio.sound_enabled = false;
+        app.config.steam.enabled = false;
+        let req=downloads::Request { title:"Example".into(), root:"C".into(),desktop:false,start:false,since:Instant::now() };
+        // Build tasks but never run the executor or send a command.
+        for _ in 0..2 {
+            drop(app.request_client_install("123".into(),req.clone(),true));
+        }
+        assert_eq!(app.downloads.requests.len(),1);
+        assert_eq!(app.active_downloads.len(),1);
+        assert_eq!(app.active_downloads[0].phase,"Awaiting");
+    }
+
+    #[test]
+    fn steam_install_options_are_reachable_in_both_directions() {
+        let mut app = test_app();
+        app.config.audio.sound_enabled = false;
+        app.active_modal = ActiveModal::InstallConfirm("steam-714010".into());
+        let offset = app.install_confirm_drives.len();
+        app.install_confirm_focus = offset + 4;
+        let _ = app.handle_nav(NavButton::ActionY);
+        assert!(matches!(app.active_modal, ActiveModal::InstallConfirm(_)));
+        assert!(app.downloads.requests.is_empty());
+        let _ = app.handle_nav(NavButton::Right);
+        assert_eq!(app.install_confirm_focus, offset + 2);
+        let _ = app.handle_nav(NavButton::Left);
+        assert_eq!(app.install_confirm_focus, offset + 4);
+        let _ = app.handle_nav(NavButton::Up);
+        assert_eq!(app.install_confirm_focus, offset + 3);
+        let _ = app.handle_nav(NavButton::Left);
+        assert_eq!(app.install_confirm_focus, offset + 2);
     }
 
     #[test]
@@ -8537,6 +11495,15 @@ mod tests {
         assert_eq!(app.shelf_focus, ShelfFocus::Details);
         let _ = app.handle_nav(NavButton::Confirm);
         assert_eq!(app.active_modal, ActiveModal::Details(DetailsTab::Info));
+        assert!(!app.details_dlc_expanded);
+        // Toggle D3 DLC drawer when DLCs are present
+        if let Some(g) = app.games.iter_mut().find(|g| Some(&g.id) == app.details_game_id.as_ref()) {
+            g.info.catalog_dlc.push(("999001".into(), "Test Expansion".into()));
+        }
+        let _ = app.handle_nav(NavButton::Confirm);
+        assert!(app.details_dlc_expanded);
+        let _ = app.handle_nav(NavButton::Confirm);
+        assert!(!app.details_dlc_expanded);
         // RB -> Achievements -> Manage
         let _ = app.handle_nav(NavButton::NextTab);
         assert_eq!(app.active_modal, ActiveModal::Details(DetailsTab::Achievements));
@@ -8821,8 +11788,9 @@ mod tests {
         let _ = app.handle_nav(NavButton::Confirm);
         assert!(app.manage_card_open);
         assert_eq!(app.manage_focus_idx, 0);
-        let _ = app.handle_nav(NavButton::Right); // 1: Cover
-        assert_eq!(app.manage_focus_idx, 1);
+        let _ = app.handle_nav(NavButton::Right); // 1: Find New
+        let _ = app.handle_nav(NavButton::Right); // 2: Cover
+        assert_eq!(app.manage_focus_idx, 2);
         let _ = app.handle_nav(NavButton::Confirm);
         assert_eq!(
             app.config.ui.cover_frames.get(&gid).copied(),
@@ -8846,8 +11814,9 @@ mod tests {
         let _ = app.handle_nav(NavButton::Confirm);
         assert!(app.manage_card_open);
         let _ = app.handle_nav(NavButton::Right); // 1: Folder
-        let _ = app.handle_nav(NavButton::Right); // 2: Hide button
-        assert_eq!(app.manage_focus_idx, 2);
+        let _ = app.handle_nav(NavButton::Right); // 2: Change .exe
+        let _ = app.handle_nav(NavButton::Right); // 3: Hide button
+        assert_eq!(app.manage_focus_idx, 3);
         assert!(!app.config.ui.hidden.contains(&gid));
 
         // Pressing Confirm on Hide opens confirmation alert with Cancel focused (idx 0)
@@ -9423,6 +12392,50 @@ mod tests {
     }
 
     #[test]
+    fn l02_offline_controller_search_details_downloads_and_launch_selection() {
+        net::with_offline(|| {
+            let mut app = test_app();
+            app.config.audio.sound_enabled = false;
+            app.config.ui.steam_categories_imported = true;
+            let id = "custom-botw";
+            let game = app.games.iter_mut().find(|g| g.id == id).unwrap();
+            game.exe_path = Some(std::env::current_exe().unwrap().to_string_lossy().into_owned());
+            app.rebuild_shelves();
+            assert!(net::Client::builder("offline-test").build().is_err());
+            let _ = app.handle_nav(NavButton::View);
+            assert_eq!(app.active_modal, ActiveModal::Search);
+            let _ = app.update(Message::SearchChanged("Breath".into()));
+            let _ = app.handle_nav(NavButton::Down);
+            let _ = app.handle_nav(NavButton::ActionX);
+            assert_eq!(app.details_game().unwrap().id, id);
+            let _ = app.handle_nav(NavButton::NextTab);
+            assert_eq!(app.details_game().unwrap().id, id);
+            let _ = app.handle_nav(NavButton::Back);
+            let _ = app.update(Message::OpenDownloads);
+            let _ = app.handle_nav(NavButton::Back);
+            assert_eq!(app.current_game().unwrap().id, id);
+            for msg in [
+                Message::OpenInstallConfirm("steam-1245620".into()),
+                Message::StartStoreWebAuth(StoreAuthProvider::Epic),
+                Message::SyncGogLibrary,
+                Message::DownloadsPollTick,
+            ] {
+                let _ = app.update(msg);
+                assert_eq!(app.active_modal, ActiveModal::None);
+            }
+            assert!(!app.store_auth_busy);
+            assert!(!app.downloads.scanning);
+            let _ = app.handle_nav(NavButton::View);
+            let _ = app.update(Message::SearchChanged("Breath".into()));
+            let _ = app.handle_nav(NavButton::Down);
+            // The real launch is deferred until the runtime polls the task.
+            drop(app.handle_nav(NavButton::Confirm));
+            assert_eq!(app.active_modal, ActiveModal::Launching);
+            assert_eq!(app.launching_cover_id.as_deref(), Some(id));
+        });
+    }
+
+    #[test]
     fn feedback_r3_controller_and_inverted_topbar_keys() {
         let mut app = test_app();
 
@@ -9546,7 +12559,7 @@ mod tests {
         assert_eq!(ui::studio::section_wip_count(SettingsSection::Display), 1);
         assert_eq!(ui::studio::section_wip_count(SettingsSection::ShelvesSort), 0);
         assert_eq!(ui::studio::section_wip_count(SettingsSection::Emulators), 0);
-        assert_eq!(ui::studio::section_wip_count(SettingsSection::Downloads), 1);
+        assert_eq!(ui::studio::section_wip_count(SettingsSection::Downloads), 0);
         assert_eq!(ui::studio::section_wip_count(SettingsSection::Audio), 0);
         assert_eq!(ui::studio::section_wip_count(SettingsSection::Language), 0);
         assert_eq!(ui::studio::section_wip_count(SettingsSection::Controller), 0);
@@ -9890,6 +12903,7 @@ mod tests {
             ControllerBrand::Xbox
         );
 
+        let _ = app.update(Message::Gamepad(GamepadMsg::ConnectionChanged(true)));
         let _ = app.update(Message::Gamepad(GamepadMsg::BrandDetected(
             ControllerBrand::PlayStation,
             "DualSense Wireless Controller".to_string(),
@@ -9897,7 +12911,7 @@ mod tests {
         assert_eq!(app.controller_brand, ControllerBrand::PlayStation);
         assert_eq!(i18n::prompts(app.controller_brand).confirm, "✕");
 
-        // Pressing a keyboard key in Auto switches icons to KeyboardMouse
+        // Pressing a keyboard key while controller is connected keeps controller prompts
         let _ = app.update(Message::KeyboardEvent(KeyEvent::KeyPressed {
             key: Key::Named(Named::ArrowRight),
             modified_key: Key::Named(Named::ArrowRight),
@@ -9908,6 +12922,10 @@ mod tests {
             modifiers: iced::keyboard::Modifiers::empty(),
             text: None,
         }));
+        assert_eq!(app.controller_brand, ControllerBrand::PlayStation);
+
+        // When controller disconnects in Auto mode, keyboard press switches to KeyboardMouse
+        let _ = app.update(Message::Gamepad(GamepadMsg::ConnectionChanged(false)));
         assert_eq!(app.controller_brand, ControllerBrand::KeyboardMouse);
 
         // Manual override locks icons regardless of incoming controller/keyboard events
@@ -9990,9 +13008,11 @@ mod tests {
         let _ = app.handle_nav(NavButton::Back);
         assert_eq!(app.active_modal, ActiveModal::None);
 
-        // Settings Categories Down past Setup & Data focuses EXIT GAMESHELF button
+        // Preserve the Exit shortcut after Setup & Data with Advanced directly above it.
         let _ = app.update(Message::SelectTool(StudioTab::Settings));
-        let _ = app.update(Message::SelectSettingsSection(SettingsSection::SetupData));
+        let _ = app.update(Message::SelectSettingsSection(SettingsSection::Advanced));
+        let _ = app.handle_nav(NavButton::Down);
+        assert_eq!(app.studio_section, SettingsSection::SetupData);
         let _ = app.handle_nav(NavButton::Down);
         assert!(app.studio_exit_focused);
         let _ = app.handle_nav(NavButton::Confirm);
@@ -10013,6 +13033,7 @@ mod tests {
             html_url: "https://github.com/Fuocopi/Gameshelf/releases".to_string(),
             asset_url: Some("https://example.com/Gameshelf.exe".to_string()),
             asset_size: Some(1_000_000),
+            digest: None,
         });
         let _ = app.handle_nav(NavButton::UpdateCheck);
         assert_eq!(
@@ -10197,7 +13218,7 @@ mod tests {
     #[test]
     fn pre_push_gate_achievements_studio_and_roadmap_controls() {
         let mut app = test_app();
-        assert_eq!(SettingsSection::ALL.len(), 14);
+        assert_eq!(SettingsSection::ALL.len(), 15);
         assert_eq!(ui::studio::section_wip_count(SettingsSection::Achievements), 0);
 
         let _ = app.update(Message::SetSoundPack(SoundPack::Retro));
@@ -10269,6 +13290,131 @@ mod tests {
             .removed_known_games
             .contains(&"epic-uninstalled-test".to_string()));
     }
+
+    #[test]
+    fn catalog_results_deduplicate_and_merge_ids() {
+        let items = vec![
+            CatalogSearchResult {
+                title: "Alan Wake 2".to_string(),
+                year: None,
+                catalog: "SteamGridDB".to_string(),
+                steam_appid: None,
+                gog_id: None,
+                cover_url: None,
+            },
+            CatalogSearchResult {
+                title: "Alan Wake II".to_string(),
+                year: Some("2023".to_string()),
+                catalog: "GOG".to_string(),
+                steam_appid: None,
+                gog_id: Some("12345".to_string()),
+                cover_url: None,
+            },
+            CatalogSearchResult {
+                title: "alan wake 2!".to_string(),
+                year: Some("2023".to_string()),
+                catalog: "GOG".to_string(),
+                steam_appid: Some("999".to_string()),
+                gog_id: Some("777".to_string()),
+                cover_url: Some("https://example.com/c.jpg".to_string()),
+            },
+        ];
+        let dedup = media::deduplicate_catalog_results(items, 8);
+        assert_eq!(dedup.len(), 2);
+        assert_eq!(dedup[0].title, "Alan Wake 2");
+        assert_eq!(dedup[0].year.as_deref(), Some("2023"));
+        assert_eq!(dedup[0].steam_appid.as_deref(), Some("999"));
+        assert_eq!(dedup[0].gog_id.as_deref(), Some("777"));
+        assert!(dedup[0].cover_url.is_some());
+    }
+
+    #[test]
+    fn store_install_uri_falls_back_when_no_appid() {
+        assert_eq!(
+            launcher::store_install_uri(GameSource::Epic, None, None).as_deref(),
+            Some("com.epicgames.launcher://library")
+        );
+        assert_eq!(
+            launcher::store_install_uri(GameSource::Gog, Some("1207658691"), None).as_deref(),
+            Some("goggalaxy://openGameView/1207658691")
+        );
+        assert_eq!(
+            launcher::store_install_uri(GameSource::Gog, None, None).as_deref(),
+            Some("goggalaxy://")
+        );
+        assert_eq!(
+            launcher::store_install_uri(GameSource::Ubisoft, None, None).as_deref(),
+            Some("uplay://open")
+        );
+        assert!(launcher::store_install_uri(GameSource::Custom, None, None).is_none());
+    }
+
+    #[test]
+    fn custom_game_config_legacy_defaults_and_manual_owned_roundtrip() {
+        let legacy: CustomGameConfig = serde_json::from_str(
+            r#"{"id":"legacy-1","title":"Breath of the Wild","exe":"C:\\botw.exe","args":"","shelf":"sw"}"#,
+        )
+        .expect("legacy custom game parse");
+        assert_eq!(legacy.source, GameSource::Custom);
+        assert!(!legacy.uninstalled);
+
+        let mut app = test_app();
+        let _ = app.update(Message::OpenAddOwnedGame);
+        assert_eq!(app.active_modal, ActiveModal::AddOwnedGame);
+        let _ = app.update(Message::SetAddOwnedStore(GameSource::Epic));
+        let _ = app.update(Message::AddOwnedQueryChanged("Alan Wake 2".to_string()));
+        let _ = app.update(Message::ConfirmAddOwnedGame(None));
+        assert_eq!(app.active_modal, ActiveModal::None);
+
+        let cg = app
+            .config
+            .custom_games
+            .iter()
+            .find(|c| c.id == "manual-owned-epic-alan-wake-2")
+            .expect("saved manual owned game");
+        assert!(cg.uninstalled);
+        assert_eq!(cg.source, GameSource::Epic);
+
+        let built = scanners::stores::build_custom_games(&app.config);
+        let game = built
+            .iter()
+            .find(|g| g.id == "manual-owned-epic-alan-wake-2")
+            .expect("built uninstalled manual game");
+        assert!(!game.installed);
+        assert_eq!(game.shelf_id, "new");
+
+        let _ = app.update(Message::RemoveKnownGame("manual-owned-epic-alan-wake-2".to_string()));
+        assert!(!app
+            .config
+            .custom_games
+            .iter()
+            .any(|c| c.id == "manual-owned-epic-alan-wake-2"));
+    }
+
+    #[test]
+    fn custom_exes_config_roundtrip() {
+        let mut app = test_app();
+        let gid = app.games[0].id.clone();
+        app.details_game_id = Some(gid.clone());
+
+        let _ = app.update(Message::SelectCustomExeForGame(
+            r"D:\Games\MyGame\ModLauncher.exe".to_string(),
+        ));
+        assert_eq!(
+            app.config.ui.custom_exes.get(&gid).map(|s| s.as_str()),
+            Some(r"D:\Games\MyGame\ModLauncher.exe")
+        );
+
+        let json = serde_json::to_string(&app.config).expect("serialize config");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert_eq!(
+            parsed.ui.custom_exes.get(&gid).map(|s| s.as_str()),
+            Some(r"D:\Games\MyGame\ModLauncher.exe")
+        );
+
+        let _ = app.update(Message::ResetCustomExeForGame);
+        assert!(!app.config.ui.custom_exes.contains_key(&gid));
+    }
 }
 
 fn resolve_brand(override_mode: PromptStyleOverride, detected: ControllerBrand) -> ControllerBrand {
@@ -10280,3 +13426,6 @@ fn resolve_brand(override_mode: PromptStyleOverride, detected: ControllerBrand) 
         PromptStyleOverride::KeyboardMouse => ControllerBrand::KeyboardMouse,
     }
 }
+
+#[cfg(test)]
+mod audit_tests;

@@ -283,6 +283,7 @@ pub struct WallpaperSearchConfig {
     #[serde(default = "default_true_bool")]
     pub include_web_wallpaper_search: bool,
     #[serde(default)]
+    #[serde(with = "crate::privacy")]
     pub steamgriddb_api_key: String,
     pub skip_seen_urls: bool,
 }
@@ -344,6 +345,7 @@ pub struct SteamConfig {
     pub enabled: bool,
     pub path: String,
     pub hide_tools: bool,
+    #[serde(with = "crate::privacy")]
     pub web_api_key: String,
 }
 
@@ -366,7 +368,20 @@ pub struct StoresConfig {
     pub ubisoft: bool,
     pub ea: bool,
     pub xbox: bool,
+    #[serde(default = "default_true_bool")]
+    pub minecraft: bool,
+    #[serde(default = "default_true_bool")]
+    pub rockstar: bool,
+    #[serde(default = "default_true_bool")]
+    pub battlenet: bool,
+    #[serde(default = "default_true_bool")]
+    pub riot: bool,
+    #[serde(default = "default_true_bool")]
+    pub hoyoplay: bool,
+    #[serde(default = "default_true_bool")]
+    pub itch: bool,
     #[serde(default)]
+    #[serde(with = "crate::privacy")]
     pub xbox_openxbl_key: String,
 }
 
@@ -378,6 +393,12 @@ impl Default for StoresConfig {
             ubisoft: true,
             ea: false,
             xbox: false,
+            minecraft: true,
+            rockstar: true,
+            battlenet: true,
+            riot: true,
+            hoyoplay: true,
+            itch: true,
             xbox_openxbl_key: String::new(),
         }
     }
@@ -393,6 +414,9 @@ pub struct CustomGameConfig {
     pub shelf: String,
     #[serde(default)]
     pub icon_path: Option<String>,
+    pub source: GameSource,
+    pub appid: Option<String>,
+    pub uninstalled: bool,
 }
 
 impl Default for CustomGameConfig {
@@ -404,8 +428,21 @@ impl Default for CustomGameConfig {
             args: String::new(),
             shelf: "pc".to_string(),
             icon_path: None,
+            source: GameSource::Custom,
+            appid: None,
+            uninstalled: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSearchResult {
+    pub title: String,
+    pub year: Option<String>,
+    pub catalog: String,
+    pub steam_appid: Option<String>,
+    pub gog_id: Option<String>,
+    pub cover_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -444,6 +481,7 @@ pub struct EmulatorSettings {
     #[serde(default)]
     pub retroachievements_user: String,
     #[serde(default)]
+    #[serde(with = "crate::privacy")]
     pub retroachievements_api_key: String,
 }
 
@@ -1007,6 +1045,8 @@ pub struct UiConfig {
     #[serde(default)]
     pub cover_crops: HashMap<String, CoverCrop>,
     pub custom_covers: HashMap<String, String>,
+    #[serde(default)]
+    pub custom_exes: HashMap<String, String>,
     pub sorts: HashMap<String, SortMode>,
     pub filters: HashMap<String, FilterMode>,
     pub last_shelf: String,
@@ -1025,6 +1065,7 @@ pub struct UiConfig {
     #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default)]
+    #[serde(with = "crate::privacy")]
     pub github_token: String,
     #[serde(default)]
     pub default_ach_sort: AchSortMode,
@@ -1039,12 +1080,18 @@ pub struct UiConfig {
     #[serde(default)]
     pub pending_launcher_installs: Vec<PendingLauncherInstall>,
     #[serde(default)]
+    pub epic_handoffs: Vec<PendingLauncherInstall>,
+    #[serde(default)]
     pub removed_known_games: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KnownOwnedGame {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub rom_bytes: Option<u64>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub past_dlc: Vec<(String,String)>,
     pub id: String,
     #[serde(default)]
     pub appid: Option<String>,
@@ -1095,6 +1142,12 @@ pub enum GameSource {
     Ubisoft,
     Ea,
     Xbox,
+    Minecraft,
+    Rockstar,
+    BattleNet,
+    Riot,
+    HoyoPlay,
+    Itch,
     Custom,
     Emulator,
 }
@@ -1102,6 +1155,17 @@ pub enum GameSource {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GameInfo {
+    /// Provider-linked catalog entries. Presence does not imply entitlement.
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub catalog_dlc: Vec<(String,String)>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub installed_dlc: Vec<String>,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub owned_dlc: Vec<String>,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub past_dlc: Vec<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub dlc_checked: Option<i64>,
     pub overview: Option<String>,
     pub release: Option<String>,
     pub year: Option<String>,
@@ -1236,10 +1300,11 @@ pub enum SettingsSection {
     Achievements,
     Performance,
     SetupData,
+    Advanced,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 14] = [
+    pub const ALL: [SettingsSection; 15] = [
         Self::Covers,
         Self::Display,
         Self::Clock,
@@ -1253,6 +1318,7 @@ impl SettingsSection {
         Self::Controller,
         Self::Achievements,
         Self::Performance,
+        Self::Advanced,
         Self::SetupData,
     ];
 }
@@ -1280,6 +1346,35 @@ pub enum ManageSubView {
     ConfirmDeleteWallpapers,
     CoverFrame,
     Categories,
+    PickExe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UninstallStep {
+    #[default]
+    Choose,
+    ConfirmDeleteAll,
+    Running,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StoreAuthProvider {
+    #[default]
+    Epic,
+    Gog,
+    Steam,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum StoreAuthPhase {
+    #[default]
+    SigningIn,
+    Syncing,
+    Done {
+        count: usize,
+    },
+    AccountMenu,
+    Error(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1297,6 +1392,8 @@ pub enum KeyboardTarget {
     RetroAchUser,
     RetroAchApiKey,
     XboxOpenXblKey,
+    AddOwnedGameQuery,
+    StoreAuthCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1335,6 +1432,26 @@ pub struct PcScanCandidate {
     pub selected: bool,
 }
 
+pub use crate::provider_core::DownloadSnapshot;
+
+#[derive(Debug, Clone)]
+pub struct CompletedDownload {
+    pub transferred: Option<u64>,
+    pub peak_bps: Option<u64>,
+    pub game_id: String,
+    pub title: String,
+    pub source: GameSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallDriveOption {
+    pub root: String,
+    pub label: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
@@ -1347,4 +1464,10 @@ pub enum ActiveModal {
     NowPlaying,
     PowerMenu,
     PatchNotes,
+    AddOwnedGame,
+    StoreAuth(StoreAuthProvider),
+    ImportStores,
+    Uninstall,
+    Downloads,
+    InstallConfirm(String),
 }

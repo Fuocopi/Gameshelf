@@ -78,7 +78,14 @@ pub async fn fetch_game_achievements(
             steam::fetch_live_steam_achievements(&cfg.steam, appid, lang).await
         }
         GameSource::Gog => Some(fetch_gog_local_achievements(game, lang)),
-        GameSource::Epic => Some(fetch_epic_local_achievements(game, lang)),
+        GameSource::Epic => {
+            let result = fetch_epic_achievements(game, lang).await;
+            if result.total == 0 {
+                let cached = fetch_epic_local_achievements(game, lang);
+                if cached.total > 0 { return Some(cached); }
+            }
+            Some(result)
+        },
         GameSource::Xbox => Some(fetch_xbox_achievements(cfg, game, lang).await),
         GameSource::Emulator => Some(fetch_retroachievements(cfg, game, lang).await),
         GameSource::Ubisoft => Some(no_achievements(
@@ -91,9 +98,15 @@ pub async fn fetch_game_achievements(
             "EA Desktop non espone una cache locale degli obiettivi per launcher di terze parti.",
             lang,
         )),
-        GameSource::Custom => Some(no_achievements(
-            "Custom executables do not track platform achievements.",
-            "I giochi aggiunti manualmente non hanno obiettivi di piattaforma.",
+        GameSource::Minecraft
+        | GameSource::Rockstar
+        | GameSource::BattleNet
+        | GameSource::Riot
+        | GameSource::HoyoPlay
+        | GameSource::Itch
+        | GameSource::Custom => Some(no_achievements(
+            "Local launcher / custom games do not expose platform achievement caches.",
+            "Questo launcher locale non espone una cache locale degli obiettivi.",
             lang,
         )),
     }
@@ -125,7 +138,8 @@ fn fetch_gog_local_achievements(game: &Game, lang: Lang) -> AchievementSummary {
                         let desc = row.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let unlocked = row.get("date_unlocked").and_then(|v| v.as_str()).is_some()
                             || row.get("unlocked").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let icon = row.get("image_url_unlocked").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        let icon = ["image_url_unlocked", "image_url_locked", "image_url"].iter()
+                            .find_map(|k| row[*k].as_str().filter(|s| !s.is_empty()).map(str::to_owned));
                         let rarity = row.get("rarity").and_then(|v| v.as_f64()).map(|r| r as f32);
                         items.push(Achievement {
                             id: row.get("achievement_id").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| idx.to_string()),
@@ -156,10 +170,18 @@ fn fetch_gog_local_achievements(game: &Game, lang: Lang) -> AchievementSummary {
 }
 
 fn fetch_epic_local_achievements(game: &Game, lang: Lang) -> AchievementSummary {
-    let appid = game.appid.as_deref().unwrap_or_default();
+    let key = game
+        .appid
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&game.id);
+    let safe_key: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
     let candidate = storage::data_dir()
         .join("epic-connection")
-        .join(format!("achievements_{appid}.json"));
+        .join(format!("achievements_{safe_key}.json"));
     if let Ok(raw) = fs::read_to_string(candidate) {
         if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
             let mut items = Vec::new();
@@ -169,8 +191,8 @@ fn fetch_epic_local_achievements(game: &Game, lang: Lang) -> AchievementSummary 
                     name: row.get("displayName").or_else(|| row.get("name")).and_then(|v| v.as_str()).unwrap_or("Achievement").to_string(),
                     description: row.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                     unlocked: row.get("unlocked").and_then(|v| v.as_bool()).unwrap_or(false),
-                    unlock_time: 0,
-                    icon_url: row.get("unlockedIconLink").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    unlock_time: row.get("unlockTime").and_then(|v| v.as_u64()).unwrap_or(0),
+                    icon_url: epic_icon(row, row["unlocked"].as_bool().unwrap_or(false)),
                     rarity_pct: row.get("rarity").and_then(|v| v.as_f64()).map(|n| n as f32),
                 });
             }
@@ -190,6 +212,281 @@ fn fetch_epic_local_achievements(game: &Game, lang: Lang) -> AchievementSummary 
     )
 }
 
+fn epic_icon(row: &serde_json::Value, unlocked: bool) -> Option<String> {
+    let mut keys = ["unlockedIconLink", "lockedIconLink"];
+    if !unlocked { keys.reverse(); }
+    keys.iter().find_map(|key| row[*key].as_str().map(str::trim)
+        .filter(|s| !s.is_empty()).map(str::to_owned))
+}
+
+async fn fetch_epic_achievements(game: &Game, lang: Lang) -> AchievementSummary {
+    if crate::net::offline() { return fetch_epic_local_achievements(game, lang); }
+    let key = game
+        .appid
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&game.id);
+    let safe_key: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let cache_path = storage::data_dir()
+        .join("epic-connection")
+        .join(format!("achievements_{safe_key}.json"));
+
+    if let Ok(meta) = fs::metadata(&cache_path) {
+        if let Ok(mod_t) = meta.modified() {
+            if mod_t.elapsed().map(|d| d < Duration::from_secs(15 * 60)).unwrap_or(false) {
+                let cached = fetch_epic_local_achievements(game, lang);
+                if cached.total > 0 {
+                    return cached;
+                }
+            }
+        }
+    }
+
+    let Some(sandbox_id) = crate::scanners::stores::find_epic_namespace_for_game(
+        game.appid.as_deref(),
+        &game.title,
+    ) else {
+        let cached = fetch_epic_local_achievements(game, lang);
+        if cached.total > 0 {
+            return cached;
+        }
+        return no_achievements(
+            "Could not find Epic sandbox ID for this title. Try syncing Epic Games in Settings.",
+            "ID sandbox Epic non trovato per questo gioco. Sincronizza Epic Games nelle Impostazioni.",
+            lang,
+        );
+    };
+
+    let (access_token, account_id) = match crate::scanners::stores::get_epic_access_token().await {
+        Ok(pair) => pair,
+        Err(_) => {
+            let cached = fetch_epic_local_achievements(game, lang);
+            if cached.total > 0 {
+                return cached;
+            }
+            return no_achievements("Sign in to Epic Games in Settings to sync achievements.", "Accedi prima a Epic Games in Impostazioni › Store.", lang);
+        }
+    };
+
+    let Ok(client) = crate::net::Client::builder("achievements")
+        .user_agent("UELauncher/11.0.1-14907503+++Portal+Release-Live Windows/10.0.19041.1.256.64bit")
+        .timeout(Duration::from_secs(10))
+        .build()
+    else {
+        return fetch_epic_local_achievements(game, lang);
+    };
+
+    let locale = match lang {
+        Lang::It => "it-IT",
+        Lang::En => "en-US",
+    };
+
+    const ACH_DEF_QUERY: &str = "query Achievement($sandboxId: String!, $locale: String!) { \
+        Achievement { productAchievementsRecordBySandbox(sandboxId: $sandboxId, locale: $locale) { \
+            totalAchievements achievements { achievement { \
+                name unlockedDisplayName unlockedDescription lockedDisplayName lockedDescription \
+                unlockedIconLink lockedIconLink hidden rarity { percent } \
+            } } \
+        } } \
+    }";
+    const PLAYER_ACH_QUERY: &str = "query PlayerAchievement($epicAccountId: String!, $sandboxId: String!) { \
+        PlayerAchievement { playerAchievementGameRecordsBySandbox(epicAccountId: $epicAccountId, sandboxId: $sandboxId) { \
+            records { playerAchievements { playerAchievement { achievementName unlocked unlockDate } } } \
+        } } \
+    }";
+
+    let def_payload = serde_json::json!({
+        "query": ACH_DEF_QUERY,
+        "variables": { "sandboxId": sandbox_id, "locale": locale }
+    });
+
+    let mut defs_json: Option<serde_json::Value> = None;
+    for endpoint in [
+        "https://www.epicgames.com/graphql",
+        "https://store-site-backend-static.ak.epicgames.com/graphql",
+    ] {
+        if let Ok(resp) = client
+            .post(endpoint)
+            .bearer_auth(&access_token)
+            .json(&def_payload)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if v.get("data")
+                        .and_then(|d| d.get("Achievement"))
+                        .and_then(|a| a.get("productAchievementsRecordBySandbox"))
+                        .is_some()
+                    {
+                        defs_json = Some(v);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(defs_val) = defs_json else {
+        let cached = fetch_epic_local_achievements(game, lang);
+        if cached.total > 0 {
+            return cached;
+        }
+        return no_achievements(
+            "Epic Games blocked the achievements request or this game has no Epic achievements.",
+            "Epic Games ha bloccato la richiesta o questo gioco non ha obiettivi su Epic.",
+            lang,
+        );
+    };
+
+    let record = &defs_val["data"]["Achievement"]["productAchievementsRecordBySandbox"];
+    let Some(ach_arr) = record.get("achievements").and_then(|v| v.as_array()) else {
+        return no_achievements(
+            "This game does not have Epic Games achievements.",
+            "Questo gioco non supporta gli obiettivi su Epic Games.",
+            lang,
+        );
+    };
+    if ach_arr.is_empty() {
+        return no_achievements(
+            "This game does not have Epic Games achievements.",
+            "Questo gioco non supporta gli obiettivi su Epic Games.",
+            lang,
+        );
+    }
+
+    // Fetch player unlocks
+    let mut unlock_map: std::collections::HashMap<String, (bool, u64)> =
+        std::collections::HashMap::new();
+    let player_payload = serde_json::json!({
+        "query": PLAYER_ACH_QUERY,
+        "variables": { "epicAccountId": account_id, "sandboxId": sandbox_id }
+    });
+    let mut have_player_data = false;
+    if let Ok(resp) = client
+        .post("https://www.epicgames.com/graphql")
+        .bearer_auth(&access_token)
+        .json(&player_payload)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(pval) = resp.json::<serde_json::Value>().await {
+                if let Some(records) = pval["data"]["PlayerAchievement"]["playerAchievementGameRecordsBySandbox"]["records"].as_array() {
+                    have_player_data = true;
+                    for rec in records {
+                        if let Some(pas) = rec.get("playerAchievements").and_then(|v| v.as_array()) {
+                            for pa_wrap in pas {
+                                let pa = pa_wrap.get("playerAchievement").unwrap_or(pa_wrap);
+                                let Some(name) = pa.get("achievementName").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                let unlocked = pa.get("unlocked").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let ts = pa
+                                    .get("unlockDate")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                    .map(|dt| dt.timestamp().max(0) as u64)
+                                    .unwrap_or(0);
+                                unlock_map.insert(name.to_string(), (unlocked, ts));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !have_player_data {
+        let cached = fetch_epic_local_achievements(game, lang);
+        if cached.total > 0 { return cached; }
+        return no_achievements("Could not sync Epic achievement progress.",
+            "Sincronizzazione degli obiettivi Epic non riuscita.", lang);
+    }
+    let mut items = Vec::with_capacity(ach_arr.len());
+    let mut cache_rows = Vec::with_capacity(ach_arr.len());
+    for (idx, wrap) in ach_arr.iter().enumerate() {
+        let a = wrap.get("achievement").unwrap_or(wrap);
+        let id = a
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| idx.to_string());
+        let (unlocked, unlock_time) = unlock_map.get(&id).copied().unwrap_or((false, 0));
+        let display_name = if unlocked {
+            a.get("unlockedDisplayName").or_else(|| a.get("lockedDisplayName"))
+        } else {
+            a.get("lockedDisplayName").or_else(|| a.get("unlockedDisplayName"))
+        }
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&id)
+        .to_string();
+        let hidden = a.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
+        let description = if unlocked {
+            a.get("unlockedDescription")
+                .or_else(|| a.get("lockedDescription"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else if hidden {
+            crate::i18n::t(lang, "Hidden achievement.", "Obiettivo nascosto.").to_string()
+        } else {
+            a.get("lockedDescription")
+                .or_else(|| a.get("unlockedDescription"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let icon_url = epic_icon(a, unlocked);
+        let rarity_pct = a
+            .get("rarity")
+            .and_then(|r| r.get("percent"))
+            .and_then(|v| v.as_f64())
+            .map(|n| n as f32);
+
+        cache_rows.push(serde_json::json!({
+            "id": id,
+            "displayName": display_name,
+            "description": description,
+            "unlocked": unlocked,
+            "unlockTime": unlock_time,
+            "unlockedIconLink": icon_url,
+            "rarity": rarity_pct,
+        }));
+        items.push(Achievement {
+            id,
+            name: display_name,
+            description,
+            unlocked,
+            unlock_time,
+            icon_url,
+            rarity_pct,
+        });
+    }
+
+    if items.is_empty() {
+        return fetch_epic_local_achievements(game, lang);
+    }
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = storage::atomic_write_bytes(
+        &cache_path,
+        serde_json::to_vec(&cache_rows).unwrap_or_default().as_slice(),
+    );
+    let unlocked = items.iter().filter(|a| a.unlocked).count();
+    AchievementSummary {
+        total: items.len(),
+        unlocked,
+        items,
+        unavailable_reason: None,
+    }
+}
+
 async fn fetch_xbox_achievements(cfg: &AppConfig, game: &Game, lang: Lang) -> AchievementSummary {
     let key = cfg.stores.xbox_openxbl_key.trim();
     if key.is_empty() {
@@ -199,7 +496,7 @@ async fn fetch_xbox_achievements(cfg: &AppConfig, game: &Game, lang: Lang) -> Ac
             lang,
         );
     }
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(8)).build() {
+    let client = match crate::net::Client::builder("achievements").timeout(Duration::from_secs(8)).build() {
         Ok(c) => c,
         Err(_) => {
             return no_achievements(
@@ -277,8 +574,7 @@ async fn fetch_xbox_achievements(cfg: &AppConfig, game: &Game, lang: Lang) -> Ac
             let icon_url = row
                 .get("mediaAssets")
                 .and_then(|m| m.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|m| m.get("url").and_then(|u| u.as_str()))
+                .and_then(|arr| arr.iter().find_map(|m| m["url"].as_str().filter(|s| !s.is_empty())))
                 .map(|s| s.to_string());
             let rarity_pct = row
                 .get("rarity")
@@ -342,7 +638,7 @@ async fn fetch_retroachievements(cfg: &AppConfig, game: &Game, lang: Lang) -> Ac
         );
     };
 
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(10)).build() {
+    let client = match crate::net::Client::builder("achievements").timeout(Duration::from_secs(10)).build() {
         Ok(c) => c,
         Err(_) => return no_achievements("HTTP client error.", "Errore di rete.", lang),
     };
@@ -361,10 +657,8 @@ async fn fetch_retroachievements(cfg: &AppConfig, game: &Game, lang: Lang) -> Ac
     let list_json = match list_json {
         Some(v) => v,
         None => {
-            let url = format!(
-                "https://retroachievements.org/API/API_GetGameList.php?i={console_id}&y={api_key}"
-            );
-            let Ok(resp) = client.get(&url).send().await else {
+            let url = "https://retroachievements.org/API/API_GetGameList.php";
+            let Ok(resp) = client.post(url).form(&[("i",console_id.to_string()),("y",api_key.to_owned())]).send().await else {
                 return no_achievements("Failed to contact RetroAchievements.", "Connessione a RetroAchievements non riuscita.", lang);
             };
             let Ok(bytes) = resp.bytes().await else {
@@ -401,10 +695,8 @@ async fn fetch_retroachievements(cfg: &AppConfig, game: &Game, lang: Lang) -> Ac
         );
     };
 
-    let prog_url = format!(
-        "https://retroachievements.org/API/API_GetGameInfoAndUserProgress.php?g={gid}&u={user}&y={api_key}"
-    );
-    let Ok(resp) = client.get(&prog_url).send().await else {
+    let prog_url = "https://retroachievements.org/API/API_GetGameInfoAndUserProgress.php";
+    let Ok(resp) = client.post(prog_url).form(&[("g",gid.to_string()),("u",user.to_owned()),("y",api_key.to_owned())]).send().await else {
         return no_achievements("Failed to fetch RetroAchievements progress.", "Errore nel recupero dei progressi RetroAchievements.", lang);
     };
     let Ok(json) = resp.json::<serde_json::Value>().await else {
@@ -453,4 +745,12 @@ async fn fetch_retroachievements(cfg: &AppConfig, game: &Game, lang: Lang) -> Ac
         items,
         unavailable_reason: None,
     }
+}
+
+#[test]
+fn epic_uses_valid_variant_when_preferred_image_is_missing() {
+    let a = serde_json::json!({"unlockedIconLink":null,"lockedIconLink":"https://example.com/b.png"});
+    assert_eq!(epic_icon(&a,true).as_deref(), Some("https://example.com/b.png"));
+    let b = serde_json::json!({"unlockedIconLink":"https://example.com/a.png","lockedIconLink":" "});
+    assert_eq!(epic_icon(&b,false).as_deref(), Some("https://example.com/a.png"));
 }

@@ -1,7 +1,8 @@
 use crate::i18n;
 use crate::icons;
 use crate::model::{
-    AchFilter, AchSort, CoverFraming, DetailsTab, Game, GameSource, KeyboardTarget,
+    AchFilter, AchSort, CoverFraming, DetailsTab, Game, GameSource, KeyboardTarget, Lang,
+    ManageSubView,
 };
 use crate::scanners;
 use crate::state::{GameshelfApp, Message};
@@ -11,6 +12,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::tree::{State, Tag, Tree};
 use iced::advanced::{mouse, renderer, Clipboard, Shell, Widget};
 use iced::event::{self, Event};
+use iced::widget::text::Wrapping;
 use iced::widget::{
     button, canvas, column, container, image, mouse_area, row, scrollable, stack, svg, text, Space,
 };
@@ -270,11 +272,7 @@ pub fn view(app: &GameshelfApp, tab: DetailsTab) -> Element<'_, Message> {
     let status_text = format!(
         "{} · {}",
         i18n::source_label(lang, game.source),
-        if game.installed {
-            i18n::t(lang, "Installed", "Installato")
-        } else {
-            i18n::t(lang, "Owned · Not installed", "Posseduto · Non installato")
-        }
+        crate::providers::status_text(&game,lang)
     );
 
     // Top-rounded (22px) hero banner with baked anti-aliased top corners so all 4 modal corners are rounded
@@ -527,6 +525,50 @@ pub fn view(app: &GameshelfApp, tab: DetailsTab) -> Element<'_, Message> {
             ));
             items
         }
+    } else if tab == DetailsTab::Info {
+        let mut items = vec![prompts::tab_pair(
+            brand,
+            i18n::t(lang, "Switch tab", "Cambia scheda"),
+            pal.accent_bright,
+            13.0,
+        )];
+        if !game.info.catalog_dlc.is_empty() {
+            items.push(prompts::pair(
+                brand,
+                PromptBtn::Confirm,
+                if app.details_dlc_expanded {
+                    i18n::t(lang, "Hide DLC", "Nascondi DLC")
+                } else {
+                    i18n::t(lang, "View DLC", "Mostra DLC")
+                },
+                pal.accent_bright,
+                13.0,
+            ));
+            if game.source == GameSource::Steam && game.appid.is_some() {
+                items.push(prompts::pair(
+                    brand,
+                    PromptBtn::X,
+                    i18n::t(lang, "Manage DLC in Steam", "Gestisci DLC su Steam"),
+                    pal.accent_bright,
+                    13.0,
+                ));
+            }
+        }
+        items.push(prompts::pair(
+            brand,
+            PromptBtn::Y,
+            i18n::t(lang, "Favorite", "Preferito"),
+            pal.accent_bright,
+            13.0,
+        ));
+        items.push(prompts::pair(
+            brand,
+            PromptBtn::Back,
+            i18n::t(lang, "Back", "Indietro"),
+            pal.accent_bright,
+            13.0,
+        ));
+        items
     } else {
         vec![
             prompts::tab_pair(
@@ -575,16 +617,22 @@ pub fn view(app: &GameshelfApp, tab: DetailsTab) -> Element<'_, Message> {
         let confirm_focused = app.manage_hide_confirm_idx == 1;
 
         let cancel_btn = button(
-            text(i18n::t(lang, "Cancel", "Annulla"))
-                .size(12.5)
-                .font(theme::font_bold())
-                .color(if cancel_focused {
-                    Color::WHITE
-                } else {
-                    Color::from_rgb(0.84, 0.80, 0.90)
-                }),
+            container(
+                text(i18n::t(lang, "CANCEL", "ANNULLA"))
+                    .size(12.0)
+                    .line_height(1.0)
+                    .font(theme::font_bold())
+                    .color(if cancel_focused {
+                        Color::WHITE
+                    } else {
+                        Color::from_rgb(0.84, 0.80, 0.90)
+                    }),
+            )
+            .height(Length::Fixed(36.0))
+            .center_y(36.0),
         )
-        .padding([8, 16])
+        .height(Length::Fixed(36.0))
+        .padding([0, 18])
         .style(move |_, status| {
             let hov = matches!(status, iced::widget::button::Status::Hovered);
             button::Style {
@@ -609,12 +657,18 @@ pub fn view(app: &GameshelfApp, tab: DetailsTab) -> Element<'_, Message> {
         .on_press(Message::CancelHideGame);
 
         let hide_confirm_btn = button(
-            text(i18n::t(lang, "Hide", "Nascondi"))
-                .size(12.5)
-                .font(theme::font_bold())
-                .color(Color::from_rgb(0.992, 0.902, 0.541)),
+            container(
+                text(i18n::t(lang, "HIDE", "NASCONDI"))
+                    .size(12.0)
+                    .line_height(1.0)
+                    .font(theme::font_bold())
+                    .color(Color::from_rgb(0.992, 0.902, 0.541)),
+            )
+            .height(Length::Fixed(36.0))
+            .center_y(36.0),
         )
-        .padding([8, 16])
+        .height(Length::Fixed(36.0))
+        .padding([0, 18])
         .style(move |_, status| {
             let hov = matches!(status, iced::widget::button::Status::Hovered);
             button::Style {
@@ -781,8 +835,19 @@ fn tab_pill<'a>(
     msg: Message,
 ) -> Element<'a, Message> {
     let pal = theme::palette(preset);
-    button(text(label).size(15.5).font(theme::font_bold()))
-        .padding([10, 22])
+    button(
+        container(
+            text(label)
+                .size(15.0)
+                .line_height(1.0)
+                .font(theme::font_bold())
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .height(Length::Fixed(36.0))
+        .center_y(36.0),
+    )
+    .height(Length::Fixed(36.0))
+    .padding([0, 20])
         .style(move |_, _| button::Style {
             background: Some(Background::Color(if selected {
                 pal.pill_fill
@@ -818,11 +883,401 @@ fn view_info<'a>(app: &'a GameshelfApp, game: &'a Game) -> Element<'a, Message> 
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
+            if app.loading_description(game) {
+                return i18n::t(lang, "Loading description...", "Caricamento descrizione...");
+            }
             i18n::t(
                 lang,
                 "No official publisher description is available in the selected language yet.",
                 "Nessuna descrizione ufficiale disponibile nella lingua selezionata.",
             )
+        });
+
+    // D3 — Collapsible DLC Drawer inside Info
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum DlcState {
+        Installed,
+        Owned,
+        Previous,
+        Catalog,
+    }
+    let mut dlc_items: Vec<(DlcState, &str, &str)> = game
+        .info
+        .catalog_dlc
+        .iter()
+        .map(|(id, title)| {
+            let local = game.installed && game.info.installed_dlc.contains(id);
+            let owned = game.info.owned_dlc.contains(id);
+            let state = if local {
+                DlcState::Installed
+            } else if owned {
+                DlcState::Owned
+            } else if game.info.past_dlc.contains(id) {
+                DlcState::Previous
+            } else {
+                DlcState::Catalog
+            };
+            let display = if title.is_empty() { id.as_str() } else { title.as_str() };
+            (state, id.as_str(), display)
+        })
+        .collect();
+    dlc_items.sort_by_key(|(state, _, display)| (*state, display.to_ascii_lowercase()));
+
+    let total_dlc = dlc_items.len();
+    let installed_dlc_count = dlc_items.iter().filter(|(s, _, _)| *s == DlcState::Installed).count();
+    let owned_dlc_count = dlc_items.iter().filter(|(s, _, _)| *s == DlcState::Owned).count();
+    let mint = Color::from_rgb(0.494, 0.886, 0.659);
+    let amber = Color::from_rgb(0.984, 0.827, 0.424);
+
+    let dlc_pill = |label_txt: String, fg: Color, bg_alpha: f32, bd_alpha: f32| -> Element<'a, Message> {
+        container(
+            text(label_txt)
+                .size(10.5)
+                .line_height(1.0)
+                .font(theme::font_bold())
+                .wrapping(iced::widget::text::Wrapping::None)
+                .color(fg),
+        )
+        .padding([4, 9])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(fg.r, fg.g, fg.b, bg_alpha))),
+            border: Border {
+                radius: 999.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(fg.r, fg.g, fg.b, bd_alpha),
+            },
+            ..Default::default()
+        })
+        .into()
+    };
+
+    let dlc_header_text = if total_dlc == 0 {
+        if game.info.dlc_checked.is_some() {
+            i18n::t(lang, "DLC · NONE LISTED", "DLC · NESSUNO ELENCATO").to_string()
+        } else {
+            i18n::t(lang, "DLC · NO VERIFIED DATA", "DLC · DATI NON DISPONIBILI").to_string()
+        }
+    } else {
+        match lang {
+            Lang::En => format!("DLC & EXPANSIONS · {total_dlc} AVAILABLE"),
+            Lang::It => format!("DLC E ESPANSIONI · {total_dlc} DISPONIBILI"),
+        }
+    };
+
+    let mut header_left = row![
+        svg(icons::dlc_box_icon("#c89bff")).width(17).height(17),
+        text(dlc_header_text)
+            .size(12.5)
+            .line_height(1.0)
+            .font(theme::font_bold())
+            .wrapping(iced::widget::text::Wrapping::None)
+            .color(Color::WHITE),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    if installed_dlc_count > 0 {
+        header_left = header_left.push(dlc_pill(
+            match lang {
+                Lang::En => format!("{installed_dlc_count} INSTALLED"),
+                Lang::It => format!("{installed_dlc_count} INSTALLATI"),
+            },
+            mint,
+            0.13,
+            0.34,
+        ));
+    }
+    if owned_dlc_count > 0 {
+        header_left = header_left.push(dlc_pill(
+            match lang {
+                Lang::En => format!("{owned_dlc_count} OWNED"),
+                Lang::It => format!("{owned_dlc_count} POSSEDUTI"),
+            },
+            pal.accent_bright,
+            0.13,
+            0.36,
+        ));
+    }
+
+    let expanded = app.details_dlc_expanded && total_dlc > 0;
+    let dlc_bar_content = if total_dlc > 0 {
+        let toggle_label = if expanded {
+            i18n::t(lang, "HIDE LIST", "NASCONDI")
+        } else {
+            i18n::t(lang, "VIEW LIST", "MOSTRA LISTA")
+        };
+        let toggle_btn = button(prompts::aligned_btn_content(
+            Some((app.controller_brand, PromptBtn::Confirm, mint)),
+            toggle_label,
+            11.0,
+            Color::WHITE,
+            30.0,
+        ))
+        .height(Length::Fixed(30.0))
+        .padding([0, 12])
+        .style(move |_, status| {
+            let hov = matches!(status, iced::widget::button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    1.0,
+                    1.0,
+                    1.0,
+                    if hov { 0.14 } else { 0.08 },
+                ))),
+                text_color: Color::WHITE,
+                border: Border {
+                    radius: 8.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, if hov { 0.36 } else { 0.18 }),
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(Message::ToggleDetailsDlc);
+
+        button(
+            container(
+                row![header_left, Space::with_width(Length::Fill), toggle_btn]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(52.0))
+            .center_y(52.0)
+            .padding([0, 16]),
+        )
+        .width(Length::Fill)
+        .padding(0)
+        .style(move |_, status| {
+            let hov = matches!(status, iced::widget::button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    pal.accent.r,
+                    pal.accent.g,
+                    pal.accent.b,
+                    if hov { 0.16 } else { 0.10 },
+                ))),
+                text_color: Color::WHITE,
+                border: Border::default(),
+                ..Default::default()
+            }
+        })
+        .on_press(Message::ToggleDetailsDlc)
+        .into()
+    } else {
+        Element::from(
+            container(header_left)
+                .width(Length::Fill)
+                .height(Length::Fixed(48.0))
+                .center_y(48.0)
+                .padding([0, 16])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        pal.accent.r,
+                        pal.accent.g,
+                        pal.accent.b,
+                        0.06,
+                    ))),
+                    ..Default::default()
+                }),
+        )
+    };
+
+    let mut dlc_drawer_col = column![dlc_bar_content].width(Length::Fill);
+
+    if expanded {
+        let mut rows_col = column![].width(Length::Fill);
+        for (idx, (state, _id, title)) in dlc_items.into_iter().enumerate() {
+            if idx > 0 {
+                rows_col = rows_col.push(
+                    container(Space::with_height(1))
+                        .width(Length::Fill)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgba(
+                                1.0, 1.0, 1.0, 0.06,
+                            ))),
+                            ..Default::default()
+                        }),
+                );
+            }
+            let (check_border, check_bg, check_el): (Color, Color, Element<'a, Message>) =
+                match state {
+                    DlcState::Installed => (
+                        mint,
+                        Color::from_rgba(mint.r, mint.g, mint.b, 0.16),
+                        svg(icons::check_small_icon("#7ee2a8")).width(12).height(12).into(),
+                    ),
+                    DlcState::Owned => (
+                        pal.accent_bright,
+                        Color::from_rgba(
+                            pal.accent_bright.r,
+                            pal.accent_bright.g,
+                            pal.accent_bright.b,
+                            0.10,
+                        ),
+                        Space::new(0, 0).into(),
+                    ),
+                    _ => (
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.20),
+                        Color::TRANSPARENT,
+                        Space::new(0, 0).into(),
+                    ),
+                };
+            let check_box = container(check_el)
+                .width(20)
+                .height(20)
+                .center_x(20)
+                .center_y(20)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(check_bg)),
+                    border: Border {
+                        radius: 6.0.into(),
+                        width: 1.4,
+                        color: check_border,
+                    },
+                    ..Default::default()
+                });
+            let (pill_label, pill_color) = match state {
+                DlcState::Installed => (i18n::t(lang, "INSTALLED", "INSTALLATO"), mint),
+                DlcState::Owned => (
+                    i18n::t(lang, "OWNED · NOT INSTALLED", "POSSEDUTO · NON INSTALLATO"),
+                    pal.accent_bright,
+                ),
+                DlcState::Previous => (
+                    i18n::t(lang, "PREVIOUSLY INSTALLED", "INSTALLATO IN PRECEDENZA"),
+                    amber,
+                ),
+                DlcState::Catalog => (
+                    i18n::t(lang, "CATALOG ONLY", "SOLO CATALOGO"),
+                    theme::TEXT_MUTED,
+                ),
+            };
+            let row_item = container(
+                row![
+                    check_box,
+                    text(title.to_string())
+                        .size(13.5)
+                        .line_height(1.1)
+                        .font(theme::font_semibold())
+                        .color(Color::WHITE)
+                        .width(Length::Fill),
+                    dlc_pill(pill_label.to_string(), pill_color, 0.12, 0.30),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 16]);
+            rows_col = rows_col.push(row_item);
+        }
+
+        dlc_drawer_col = dlc_drawer_col
+            .push(
+                container(Space::with_height(1))
+                    .width(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(
+                            1.0, 1.0, 1.0, 0.08,
+                        ))),
+                        ..Default::default()
+                    }),
+            )
+            .push(rows_col);
+
+        if game.source == GameSource::Steam {
+            if let Some(appid) = game.appid.clone() {
+                let steam_btn = button(prompts::aligned_btn_content(
+                    Some((
+                        app.controller_brand,
+                        PromptBtn::X,
+                        Color::from_rgb(0.541, 0.722, 0.984),
+                    )),
+                    i18n::t(lang, "OPEN STEAM DLC MANAGER", "GESTISCI DLC SU STEAM"),
+                    11.0,
+                    Color::WHITE,
+                    32.0,
+                ))
+                .height(Length::Fixed(32.0))
+                .padding([0, 13])
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(Color::from_rgba(
+                            pal.accent.r,
+                            pal.accent.g,
+                            pal.accent.b,
+                            if hov { 0.38 } else { 0.24 },
+                        ))),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 8.0.into(),
+                            width: 1.0,
+                            color: if hov { Color::WHITE } else { pal.accent_bright },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::OpenSteamDlcManager(appid));
+
+                let footer_strip = container(
+                    row![
+                        text(i18n::t(
+                            lang,
+                            "Toggle individual DLCs in Steam Properties › DLC",
+                            "Gestisci i singoli DLC da Steam › Proprietà › DLC",
+                        ))
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED)
+                        .width(Length::Fill),
+                        steam_btn,
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([10, 16])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        0.055, 0.043, 0.082, 0.65,
+                    ))),
+                    border: Border {
+                        width: 0.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+
+                dlc_drawer_col = dlc_drawer_col
+                    .push(
+                        container(Space::with_height(1))
+                            .width(Length::Fill)
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(Color::from_rgba(
+                                    1.0, 1.0, 1.0, 0.07,
+                                ))),
+                                ..Default::default()
+                            }),
+                    )
+                    .push(footer_strip);
+            }
+        }
+    }
+
+    let dlc_drawer = container(dlc_drawer_col)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.114, 0.090, 0.157))),
+            border: Border {
+                radius: 14.0.into(),
+                width: 1.2,
+                color: Color::from_rgba(
+                    pal.accent_bright.r,
+                    pal.accent_bright.g,
+                    pal.accent_bright.b,
+                    0.28,
+                ),
+            },
+            ..Default::default()
         });
 
     let total_mins = scanners::effective_playtime_minutes(game, &app.history);
@@ -860,18 +1315,25 @@ fn view_info<'a>(app: &'a GameshelfApp, game: &'a Game) -> Element<'a, Message> 
         i18n::t(lang, "Not downloaded", "Non scaricato").to_string()
     };
 
-    // D5 Architectural Hairline Grid: zero heavy boxes, crisp hairline structure
-    let overview_col = column![
-        text(i18n::t(lang, "SYNOPSIS", "TRAMA"))
-            .size(12)
-            .font(theme::font_bold())
-            .color(pal.accent_bright),
-        text(synopsis)
-            .size(16.5)
-            .line_height(1.45)
-            .color(theme::TEXT_PRIMARY),
-    ]
-    .spacing(10)
+    // D5 Architectural Hairline Grid: zero heavy boxes, hidden scrollbar (controller-first)
+    let overview_col = crate::ui::studio::hidden_vscroll(
+        column![
+            text(i18n::t(lang, "SYNOPSIS", "TRAMA"))
+                .size(12)
+                .font(theme::font_bold())
+                .color(pal.accent_bright),
+            text(synopsis)
+                .size(16.5)
+                .line_height(1.45)
+                .color(theme::TEXT_PRIMARY),
+            Space::with_height(6),
+            dlc_drawer,
+        ]
+        .padding([0, 6])
+        .spacing(12),
+    )
+    .id(scrollable::Id::new("details-overview"))
+    .height(Length::Fill)
     .width(Length::FillPortion(7));
 
     let v_hairline = container(Space::with_width(1).height(Length::Fill)).style(|_| container::Style {
@@ -970,34 +1432,9 @@ fn view_achievements<'a>(app: &'a GameshelfApp, game: &'a Game) -> Element<'a, M
     let preset = app.config.appearance.accent;
     let pal = theme::palette(preset);
 
-    if !game.installed && game.source != GameSource::Steam {
-        return container(
-            text(i18n::t(
-                lang,
-                "This store does not expose achievement data for uninstalled games.",
-                "Questo store non espone dati sugli obiettivi per i giochi non installati.",
-            ))
-            .size(15)
-            .color(theme::TEXT_MUTED),
-        )
-        .padding(20)
-        .into();
-    }
-
-    let Some(summary) = app.active_achievements.as_ref().filter(|s| s.total > 0) else {
-        let msg = if game.source != GameSource::Steam {
-            i18n::t(
-                lang,
-                "Achievement data is unavailable for this platform.",
-                "Nessun dato obiettivi disponibile per questa piattaforma.",
-            )
-        } else {
-            i18n::t(
-                lang,
-                "No achievement schema found locally for this game yet. Launch it once via Steam or add a Steam Web API key in Settings.",
-                "Nessun obiettivo locale trovato per questo gioco. Avvialo una volta su Steam o aggiungi una chiave Steam Web API nelle Impostazioni.",
-            )
-        };
+    let Some(summary) = app.active_achievements.as_ref()
+        .filter(|s| app.achievements_match(&game.id) && s.total > 0) else {
+        let msg = app.achievement_status(game);
         return container(text(msg).size(15).color(theme::TEXT_MUTED))
             .padding(20)
             .into();
@@ -1353,7 +1790,7 @@ fn view_achievements<'a>(app: &'a GameshelfApp, game: &'a Game) -> Element<'a, M
 
     for (idx, ach) in rows.into_iter().enumerate() {
         let focused = !app.ach_sort_focused && app.ach_focus_idx == idx;
-        let icon_key = format!("{}:{}:{}", game.id, ach.id, !ach.unlocked);
+        let icon_key = crate::achievement_icons::key(&game.id, ach);
         let icon_el: Element<'_, Message> = if let Some(h) = app.ach_icons.get(&icon_key) {
             container(image(h.clone()).width(50).height(50).content_fit(ContentFit::Cover))
                 .style(|_| container::Style {
@@ -1603,19 +2040,20 @@ impl<Message> iced::widget::canvas::Program<Message> for AchFilterCapsule {
         let pill_w = bounds.width / 3.0;
         let x = p * pill_w;
 
-        // Smooth wash transition matching Boxshelf (#56415e -> #34514a -> #42495b)
+        // Green channel of the middle stop (#34514a).
+        const MID_GREEN:f32 = 81.0 / 255.0;
         let color = if p <= 1.0 {
             let t = p;
             Color::from_rgb(
                 0.337 + (0.204 - 0.337) * t,
-                0.255 + (0.318 - 0.255) * t,
+                0.255 + (MID_GREEN - 0.255) * t,
                 0.369 + (0.290 - 0.369) * t,
             )
         } else {
             let t = p - 1.0;
             Color::from_rgb(
                 0.204 + (0.259 - 0.204) * t,
-                0.318 + (0.286 - 0.318) * t,
+                MID_GREEN + (0.286 - MID_GREEN) * t,
                 0.290 + (0.357 - 0.290) * t,
             )
         };
@@ -1691,11 +2129,7 @@ fn view_manage_m2<'a>(
     let hidden = app.config.ui.hidden.contains(&game.id);
     let has_custom_cover = app.config.ui.custom_covers.contains_key(&game.id);
     let active_card_idx = app.manage_card_idx.min(3);
-    let open_tray_h: f32 = match active_card_idx {
-        1 => 174.0,
-        2 | 3 => 132.0,
-        _ => 118.0,
-    };
+    let open_tray_h: f32 = 178.0;
 
     // 1. Top Calm Single-Canvas Gallery (zero interactive buttons cluttering artwork)
     let active_wp_idx = app
@@ -1729,7 +2163,7 @@ fn view_manage_m2<'a>(
         .height(Length::Fill);
 
     let hero_h = (modal_h * 0.26).clamp(190.0, 275.0);
-    let dock_h = if app.manage_card_open { open_tray_h } else { 92.0 };
+    let dock_h = open_tray_h;
     let gallery_h = (modal_h - hero_h - 1.0 - 46.0 - 44.0 - 16.0 - dock_h).max(160.0);
     let cov_h = (gallery_h - 44.0).clamp(140.0, 360.0);
     let ratio = ((app.config.appearance.aspect as f32 / 100.0) / 1.10).clamp(0.52, 1.15);
@@ -2115,7 +2549,8 @@ fn view_manage_m2<'a>(
 
         container(cards_row)
             .width(Length::Fill)
-            .height(Length::Fixed(92.0))
+            .height(Length::Fixed(dock_h))
+            .center_y(dock_h)
             .into()
     } else {
         let tray_header = row![
@@ -2177,13 +2612,68 @@ fn view_manage_m2<'a>(
                 })
                 .on_press(Message::ImportCoverDialog);
 
+                let find_focused = app.manage_focus_idx == 1;
+                let searching_cov = app.cover_searching;
+                let find_cover_btn = button(
+                    row![
+                        svg(icons::search_icon_col(if find_focused && !searching_cov {
+                            "#1a1423"
+                        } else {
+                            "#ffffff"
+                        }))
+                        .width(14)
+                        .height(14),
+                        text(if searching_cov {
+                            i18n::t(lang, "Searching…", "Ricerca…")
+                        } else {
+                            i18n::t(lang, "FIND NEW", "CERCA NUOVA")
+                        })
+                        .size(12.5)
+                        .font(theme::font_bold())
+                        .color(if find_focused && !searching_cov {
+                            Color::from_rgb(0.10, 0.08, 0.14)
+                        } else {
+                            Color::WHITE
+                        }),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 15])
+                .style(move |_, status| {
+                    let hov = matches!(status, iced::widget::button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if searching_cov {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                        } else if find_focused {
+                            pal.accent_bright
+                        } else if hov {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                        })),
+                        text_color: Color::WHITE,
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: if find_focused { 1.8 } else { 1.1 },
+                            color: if find_focused {
+                                Color::WHITE
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                            },
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press_maybe((!searching_cov).then_some(Message::DiscoverCover));
+
                 let crop_dial = container(
                     row![
                         c3_crop_seg_btn(
                             i18n::framing_label(lang, CoverFraming::Cover),
                             CoverFraming::Cover,
                             framing == CoverFraming::Cover,
-                            app.manage_focus_idx == 1,
+                            app.manage_focus_idx == 2,
                             preset,
                             Message::SetCoverFraming(CoverFraming::Cover),
                         ),
@@ -2191,7 +2681,7 @@ fn view_manage_m2<'a>(
                             i18n::framing_label(lang, CoverFraming::Top),
                             CoverFraming::Top,
                             framing == CoverFraming::Top,
-                            app.manage_focus_idx == 2,
+                            app.manage_focus_idx == 3,
                             preset,
                             Message::SetCoverFraming(CoverFraming::Top),
                         ),
@@ -2199,7 +2689,7 @@ fn view_manage_m2<'a>(
                             i18n::framing_label(lang, CoverFraming::Contain),
                             CoverFraming::Contain,
                             framing == CoverFraming::Contain,
-                            app.manage_focus_idx == 3,
+                            app.manage_focus_idx == 4,
                             preset,
                             Message::SetCoverFraming(CoverFraming::Contain),
                         ),
@@ -2218,12 +2708,12 @@ fn view_manage_m2<'a>(
                     ..Default::default()
                 });
 
-                let mut cover_row = row![import_btn, crop_dial]
-                    .spacing(12)
+                let mut cover_row = row![import_btn, find_cover_btn, crop_dial]
+                    .spacing(10)
                     .align_y(Alignment::Center);
 
                 // C1 Minimal Crop Editor toggle (X key · Stick Zoom + Arrow Pan) & Reset Crop
-                let crop_focused = app.manage_focus_idx == 4;
+                let crop_focused = app.manage_focus_idx == 5;
                 let crop_active = app.cover_crop_editing;
                 let crop_zoom_pct = (crop.zoom * 100.0).round() as u32;
                 let crop_btn_lbl = if crop_active {
@@ -2290,7 +2780,7 @@ fn view_manage_m2<'a>(
                 .on_press(Message::ToggleCoverCropEdit);
 
                 let has_crop = !crop.is_default();
-                let rst_crop_focused = has_crop && app.manage_focus_idx == 5;
+                let rst_crop_focused = has_crop && app.manage_focus_idx == 6;
                 let reset_crop_btn = button(
                     text(i18n::t(lang, "Reset Crop", "Centra"))
                         .size(12.5)
@@ -2328,7 +2818,7 @@ fn view_manage_m2<'a>(
 
                 cover_row = cover_row.push(crop_edit_btn).push(reset_crop_btn);
 
-                let rst_focused = has_custom_cover && app.manage_focus_idx == 6;
+                let rst_focused = has_custom_cover && app.manage_focus_idx == 7;
                 let reset_icon_hex = if !has_custom_cover {
                     "#6d6678"
                 } else if rst_focused {
@@ -2908,8 +3398,196 @@ fn view_manage_m2<'a>(
                     .into()
             }
 
-            // Card 3: Game & Files — R3 Two-Line Compact Action Tiles + Subtle Danger Hide Tile
+            // Card 3: Game & Files — R3 Two-Line Compact Action Tiles + Choose .exe + Subtle Danger Hide Tile
             _ => {
+                if app.manage_sub == ManageSubView::PickExe {
+                    let browse_focused =
+                        app.exe_picker_focus >= app.exe_picker_candidates.len();
+                    let browse_btn = button(
+                        container(
+                            text(i18n::t(lang, "BROWSE OTHER…", "SFOGLIA…"))
+                                .size(12)
+                                .font(theme::font_bold())
+                                .wrapping(Wrapping::None)
+                                .color(Color::WHITE),
+                        )
+                        .height(Length::Fixed(30.0))
+                        .center_y(30.0),
+                    )
+                    .height(Length::Fixed(30.0))
+                    .padding([0, 12])
+                    .style(move |_, status| {
+                        let hov = matches!(status, iced::widget::button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if browse_focused || hov {
+                                Color::from_rgb(0.24, 0.19, 0.33)
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                            })),
+                            text_color: Color::WHITE,
+                            border: Border {
+                                radius: 999.0.into(),
+                                width: if browse_focused { 1.8 } else { 1.0 },
+                                color: if browse_focused || hov {
+                                    Color::WHITE
+                                } else {
+                                    Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+                                },
+                            },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(Message::BrowseCustomExeForGame);
+
+                    let cancel_btn = button(
+                        container(
+                            text(i18n::t(lang, "CANCEL", "ANNULLA"))
+                                .size(12)
+                                .font(theme::font_bold())
+                                .wrapping(Wrapping::None)
+                                .color(Color::WHITE),
+                        )
+                        .height(Length::Fixed(30.0))
+                        .center_y(30.0),
+                    )
+                    .height(Length::Fixed(30.0))
+                    .padding([0, 12])
+                    .style(|_, status| {
+                        let hov = matches!(status, iced::widget::button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(Color::from_rgba(
+                                1.0,
+                                1.0,
+                                1.0,
+                                if hov { 0.14 } else { 0.07 },
+                            ))),
+                            text_color: Color::WHITE,
+                            border: Border {
+                                radius: 999.0.into(),
+                                width: 1.0,
+                                color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                            },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(Message::CloseExePicker);
+
+                    let mut list_col = column![].spacing(5).width(Length::Fill);
+                    if app.exe_picker_candidates.is_empty() {
+                        list_col = list_col.push(
+                            text(i18n::t(
+                                lang,
+                                "No executables found inside the install folder — click BROWSE OTHER… to pick any .exe.",
+                                "Nessun eseguibile trovato nella cartella — premi SFOGLIA… per sceglierne uno.",
+                            ))
+                            .size(12.5)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        for (idx, (fname, full, sz)) in
+                            app.exe_picker_candidates.iter().enumerate()
+                        {
+                            let row_focused = app.exe_picker_focus == idx;
+                            let is_active_override = app
+                                .config
+                                .ui
+                                .custom_exes
+                                .get(&game.id)
+                                .map(|p| p.eq_ignore_ascii_case(full))
+                                .unwrap_or(false);
+                            let sz_label = crate::storage::format_bytes(*sz);
+                            let full_clone = full.clone();
+                            let opt_btn = button(
+                                row![
+                                    text(fname.clone())
+                                        .size(12.5)
+                                        .font(theme::font_bold())
+                                        .wrapping(Wrapping::None)
+                                        .color(if is_active_override {
+                                            pal.accent_bright
+                                        } else {
+                                            Color::WHITE
+                                        }),
+                                    text(full.clone())
+                                        .size(11)
+                                        .wrapping(Wrapping::None)
+                                        .color(theme::TEXT_MUTED)
+                                        .width(Length::Fill),
+                                    text(sz_label)
+                                        .size(11.5)
+                                        .wrapping(Wrapping::None)
+                                        .color(theme::TEXT_MUTED),
+                                ]
+                                .spacing(10)
+                                .align_y(Alignment::Center),
+                            )
+                            .width(Length::Fill)
+                            .height(Length::Fixed(30.0))
+                            .padding([0, 12])
+                            .style(move |_, status| {
+                                let hov =
+                                    matches!(status, iced::widget::button::Status::Hovered);
+                                button::Style {
+                                    background: Some(Background::Color(if row_focused || hov {
+                                        Color::from_rgb(0.20, 0.16, 0.28)
+                                    } else {
+                                        Color::from_rgba(1.0, 1.0, 1.0, 0.04)
+                                    })),
+                                    text_color: Color::WHITE,
+                                    border: Border {
+                                        radius: 9.0.into(),
+                                        width: if row_focused { 1.6 } else { 1.0 },
+                                        color: if row_focused || hov {
+                                            Color::WHITE
+                                        } else {
+                                            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+                                        },
+                                    },
+                                    ..Default::default()
+                                }
+                            })
+                            .on_press(Message::SelectCustomExeForGame(full_clone));
+                            list_col = list_col.push(opt_btn);
+                        }
+                    }
+
+                    let vscroll = scrollable(list_col)
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            iced::widget::scrollable::Scrollbar::new()
+                                .width(0)
+                                .margin(0)
+                                .scroller_width(0),
+                        ))
+                        .height(Length::Fill)
+                        .width(Length::Fill)
+                        .style(|_, _| theme::invisible_scrollable_style());
+
+                    return column![
+                        row![
+                            text(i18n::t(
+                                lang,
+                                "PICK LAUNCH .EXE",
+                                "SCEGLI ESEGUIBILE",
+                            ))
+                            .size(12)
+                            .font(theme::font_bold())
+                            .color(pal.accent_bright)
+                            .width(Length::Fill),
+                            browse_btn,
+                            cancel_btn,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        vscroll,
+                    ]
+                    .spacing(8)
+                    .height(Length::Fill)
+                    .into();
+                }
+
+                let custom_exe_opt = app.config.ui.custom_exes.get(&game.id);
+                let has_custom_exe = custom_exe_opt.is_some();
+
                 let rename_focused = app.manage_focus_idx == 0;
                 let rename_btn = button(
                     row![
@@ -3031,8 +3709,157 @@ fn view_manage_m2<'a>(
                     ..Default::default()
                 });
 
+                let exe_tile: Option<Element<'_, Message>> = if game.installed {
+                    let exe_focused = app.manage_focus_idx == 2;
+                    let exe_sub = if let Some(p) = custom_exe_opt {
+                        std::path::Path::new(p)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Custom .exe")
+                            .to_string()
+                    } else {
+                        i18n::t(lang, "Pick .exe ▾", "Scegli .exe ▾").to_string()
+                    };
+                    let exe_btn = button(
+                        row![
+                            svg(icons::sliders_icon(if has_custom_exe {
+                                "#d8bcf7"
+                            } else {
+                                "#ffffff"
+                            }))
+                            .width(16)
+                            .height(16),
+                            column![
+                                text(i18n::t(lang, "CHANGE .EXE", "CAMBIA .EXE"))
+                                    .size(13)
+                                    .font(theme::font_bold())
+                                    .wrapping(Wrapping::None)
+                                    .color(Color::WHITE),
+                                text(exe_sub)
+                                    .size(11.5)
+                                    .wrapping(Wrapping::None)
+                                    .color(if has_custom_exe {
+                                        pal.accent_bright
+                                    } else {
+                                        Color::from_rgb(0.68, 0.63, 0.76)
+                                    }),
+                            ]
+                            .spacing(2),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .height(Length::Fixed(60.0))
+                    .padding([10, 18])
+                    .style(move |_, status| {
+                        let hov = matches!(status, iced::widget::button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if exe_focused {
+                                Color::from_rgb(0.173, 0.137, 0.231)
+                            } else if has_custom_exe {
+                                Color::from_rgba(pal.accent.r, pal.accent.g, pal.accent.b, 0.14)
+                            } else if hov {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.04)
+                            })),
+                            text_color: Color::WHITE,
+                            border: Border {
+                                radius: 13.0.into(),
+                                width: 1.0,
+                                color: if has_custom_exe || hov {
+                                    pal.accent_bright
+                                } else {
+                                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                                },
+                            },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(Message::OpenExePicker);
+                    Some(
+                        container(exe_btn)
+                            .padding(3)
+                            .style(move |_| container::Style {
+                                border: Border {
+                                    radius: 16.0.into(),
+                                    width: 2.0,
+                                    color: if exe_focused {
+                                        Color::WHITE
+                                    } else {
+                                        Color::TRANSPARENT
+                                    },
+                                },
+                                ..Default::default()
+                            })
+                            .into(),
+                    )
+                } else {
+                    None
+                };
+
+                let reset_exe_tile: Option<Element<'_, Message>> =
+                    if game.installed && has_custom_exe {
+                        let rst_focused = app.manage_focus_idx == 3;
+                        let rst_btn = button(
+                            container(
+                                text(i18n::t(lang, "RESET .EXE", "RIPRISTINA .EXE"))
+                                    .size(12)
+                                    .font(theme::font_bold())
+                                    .wrapping(Wrapping::None)
+                                    .color(Color::from_rgb(0.992, 0.831, 0.302)),
+                            )
+                            .height(Length::Fixed(34.0))
+                            .center_y(34.0),
+                        )
+                        .height(Length::Fixed(34.0))
+                        .padding([0, 14])
+                        .style(move |_, status| {
+                            let hov = matches!(status, iced::widget::button::Status::Hovered);
+                            button::Style {
+                                background: Some(Background::Color(if rst_focused || hov {
+                                    Color::from_rgba(0.961, 0.620, 0.043, 0.22)
+                                } else {
+                                    Color::from_rgba(0.961, 0.620, 0.043, 0.10)
+                                })),
+                                text_color: Color::from_rgb(0.992, 0.831, 0.302),
+                                border: Border {
+                                    radius: 999.0.into(),
+                                    width: 1.0,
+                                    color: Color::from_rgba(0.984, 0.749, 0.141, 0.42),
+                                },
+                                ..Default::default()
+                            }
+                        })
+                        .on_press(Message::ResetCustomExeForGame);
+                        Some(
+                            container(rst_btn)
+                                .padding(3)
+                                .style(move |_| container::Style {
+                                    border: Border {
+                                        radius: 999.0.into(),
+                                        width: 2.0,
+                                        color: if rst_focused {
+                                            Color::WHITE
+                                        } else {
+                                            Color::TRANSPARENT
+                                        },
+                                    },
+                                    ..Default::default()
+                                })
+                                .into(),
+                        )
+                    } else {
+                        None
+                    };
+
+                let hide_idx = if game.installed {
+                    if has_custom_exe { 4 } else { 3 }
+                } else {
+                    2
+                };
                 // Smaller subtle orange/amber Hide pill on the far right
-                let hide_focused = app.manage_focus_idx == 2;
+                let hide_focused = app.manage_focus_idx == hide_idx;
                 let hide_btn = button(
                     row![
                         svg(icons::eye_off_icon("#fcd34d")).width(14).height(14),
@@ -3081,17 +3908,82 @@ fn view_manage_m2<'a>(
                     ..Default::default()
                 });
 
-                let mut root_row = row![
-                    rename_tile,
-                    folder_tile,
-                    Space::with_width(Length::Fill),
-                    hide_tile,
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center);
+                let mut root_row = row![rename_tile, folder_tile]
+                    .spacing(10)
+                    .align_y(Alignment::Center);
+                if let Some(et) = exe_tile {
+                    root_row = root_row.push(et);
+                }
+                if let Some(rt) = reset_exe_tile {
+                    root_row = root_row.push(rt);
+                }
+                root_row = root_row.push(Space::with_width(Length::Fill)).push(hide_tile);
 
-                if !game.installed {
-                    let remove_focused = app.manage_focus_idx == 3;
+                if crate::providers::for_game(&game).remove!=crate::provider_core::Support::Unavailable {
+                    let uninstall_idx = hide_idx + 1;
+                    let uninstall_focused = app.manage_focus_idx == uninstall_idx;
+                    let busy = app.uninstall_in_progress.as_deref() == Some(game.id.as_str());
+                    let u_gid = game.id.clone();
+                    let uninstall_lbl = if busy {
+                        i18n::t(lang, "UNINSTALLING…", "DISINSTALLO…")
+                    } else {
+                        i18n::t(lang, "UNINSTALL", "DISINSTALLA")
+                    };
+                    let mut uninstall_btn = button(
+                        row![
+                            svg(icons::warning_icon("#fda4af")).width(14).height(14),
+                            text(uninstall_lbl)
+                                .size(12.5)
+                                .font(theme::font_bold())
+                                .wrapping(Wrapping::None)
+                                .color(Color::from_rgb(0.996, 0.72, 0.76)),
+                        ]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([9, 15])
+                    .style(move |_, status| {
+                        let hov = matches!(status, iced::widget::button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if uninstall_focused || hov {
+                                Color::from_rgba(0.863, 0.149, 0.267, 0.26)
+                            } else {
+                                Color::from_rgba(0.863, 0.149, 0.267, 0.12)
+                            })),
+                            text_color: Color::from_rgb(0.996, 0.72, 0.76),
+                            border: Border {
+                                radius: 999.0.into(),
+                                width: 1.0,
+                                color: Color::from_rgba(
+                                    0.984,
+                                    0.443,
+                                    0.522,
+                                    if uninstall_focused || hov { 0.75 } else { 0.38 },
+                                ),
+                            },
+                            ..Default::default()
+                        }
+                    });
+                    if !busy {
+                        uninstall_btn = uninstall_btn.on_press(Message::RequestUninstallGame(u_gid));
+                    }
+                    let uninstall_tile = container(uninstall_btn).padding(3).style(move |_| container::Style {
+                        border: Border {
+                            radius: 999.0.into(),
+                            width: 2.0,
+                            color: if uninstall_focused {
+                                Color::WHITE
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        },
+                        ..Default::default()
+                    });
+                    root_row = root_row.push(uninstall_tile);
+                }
+
+                if !game.installed || game.source==GameSource::Custom {
+                    let remove_focused = app.manage_focus_idx == if game.installed {hide_idx+1}else{3};
                     let rm_game_id = game.id.clone();
                     let rm_btn = button(
                         text(i18n::t(lang, "REMOVE FROM LIBRARY", "RIMUOVI DALLA LIBRERIA"))
@@ -3138,11 +4030,45 @@ fn view_manage_m2<'a>(
                     root_row = root_row.push(rm_tile);
                 }
 
-                container(root_row)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_y(Length::Fill)
-                    .into()
+                let active_exe_line = if let Some(ov) = custom_exe_opt {
+                    let fname = std::path::Path::new(ov)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(ov);
+                    match lang {
+                        Lang::En => format!("Launch executable: {fname} (Custom override)"),
+                        Lang::It => format!("Eseguibile: {fname} (Personalizzato)"),
+                    }
+                } else if let Some(ex) = game.exe_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let fname = std::path::Path::new(ex)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(ex);
+                    match lang {
+                        Lang::En => format!("Launch executable: {fname} (Auto-detected)"),
+                        Lang::It => format!("Eseguibile: {fname} (Rilevato automaticamente)"),
+                    }
+                } else {
+                    i18n::t(
+                        lang,
+                        "Launch executable: managed by store launcher",
+                        "Eseguibile: gestito dal launcher dello store",
+                    )
+                    .to_string()
+                };
+
+                column![
+                    container(root_row)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .center_y(Length::Fill),
+                    text(active_exe_line)
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(4)
+                .height(Length::Fill)
+                .into()
             }
         };
 

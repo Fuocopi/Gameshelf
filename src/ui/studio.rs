@@ -4,9 +4,9 @@ use crate::model::{
     AccentPreset, AchFilterMode, AchSortMode, AppearanceConfig, AppearanceResetScope,
     BackdropMode, ClockDateMode, ClockPosition, ClockSize, ClockStyle, ControllerBrand,
     ControllerRemapPreset, CoverPreloadDepth, DisplayConfig, FeedbackFilter, FilterMode,
-    InGameMode, KeyboardTarget, Lang, PopupCorner, PopupGlowLevel, PromptStyleOverride,
-    ScanSchedule, SettingsSection, SortMode, SoundPack, SteamLaunchMode, StudioTab,
-    WallpaperAspect, WallpaperMinRes,
+    InGameMode, KeyboardTarget, Lang, PopupCorner, PopupGlowLevel,
+    PromptStyleOverride, ScanSchedule, SettingsSection, SortMode, SoundPack, SteamLaunchMode,
+    StoreAuthPhase, StoreAuthProvider, StudioTab, WallpaperAspect, WallpaperMinRes,
 };
 use crate::overlay::{rarity_label, rarity_rgb, rarity_tier, RarityTier};
 use crate::scanners;
@@ -48,11 +48,22 @@ pub enum StudioItem {
     StartupShelf,
     // Game Stores (Library)
     SteamSetup,
-    OtherPcStores,
-    ScanAndManualExe,
+    EpicStore,
+    GogStore,
+    XboxStore,
+    UbisoftStore,
+    EaStore,
+    MinecraftStore,
+    RockstarStore,
+    BattleNetStore,
+    RiotStore,
+    HoyoPlayStore,
+    ItchStore,
+    RescanLibrary,
     RestoreHiddenGames,
     // Emulators & Scan
     EmulatorsAndScan,
+    ScanAndManualExe,
     CustomRomFolders,
     AutoScanSchedule,
     // Downloads
@@ -83,6 +94,8 @@ pub enum StudioItem {
     SetupAndBackup,
     FeedbackManager,
     LibraryBackupPlanned,
+    Troubleshooting,
+    Developer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,15 +133,26 @@ const SHELVES_ITEMS: [StudioItem; 3] = [
     StudioItem::StartupShelf,
 ];
 
-const LIBRARY_ITEMS: [StudioItem; 4] = [
+const LIBRARY_ITEMS: [StudioItem; 14] = [
     StudioItem::SteamSetup,
-    StudioItem::OtherPcStores,
-    StudioItem::ScanAndManualExe,
+    StudioItem::EpicStore,
+    StudioItem::GogStore,
+    StudioItem::XboxStore,
+    StudioItem::UbisoftStore,
+    StudioItem::EaStore,
+    StudioItem::MinecraftStore,
+    StudioItem::RockstarStore,
+    StudioItem::BattleNetStore,
+    StudioItem::RiotStore,
+    StudioItem::HoyoPlayStore,
+    StudioItem::ItchStore,
+    StudioItem::RescanLibrary,
     StudioItem::RestoreHiddenGames,
 ];
 
-const EMULATORS_ITEMS: [StudioItem; 3] = [
+const EMULATORS_ITEMS: [StudioItem; 4] = [
     StudioItem::EmulatorsAndScan,
+    StudioItem::ScanAndManualExe,
     StudioItem::CustomRomFolders,
     StudioItem::AutoScanSchedule,
 ];
@@ -185,6 +209,7 @@ pub fn section_items(sec: SettingsSection) -> &'static [StudioItem] {
         SettingsSection::Controller => &CONTROLLER_ITEMS,
         SettingsSection::Achievements => &ACHIEVEMENTS_ITEMS,
         SettingsSection::Performance => &PERFORMANCE_ITEMS,
+        SettingsSection::Advanced=>&[StudioItem::Troubleshooting, StudioItem::Developer],
         SettingsSection::SetupData => &SETUP_ITEMS,
     }
 }
@@ -223,9 +248,7 @@ pub fn muted_reminder_entries(app: &GameshelfApp) -> Vec<(String, String, bool)>
 pub fn is_planned_item(item: StudioItem) -> bool {
     matches!(
         item,
-        StudioItem::Library3dEnvironment
-            | StudioItem::DownloadsTrackerPlanned
-            | StudioItem::LibraryBackupPlanned
+        StudioItem::Library3dEnvironment | StudioItem::LibraryBackupPlanned
     )
 }
 
@@ -275,14 +298,30 @@ pub fn stage_control_count(app: &GameshelfApp, item: StudioItem) -> usize {
             }
         }
         StudioItem::ClockTimeFormat
-        | StudioItem::SteamSetup
         | StudioItem::AchPopupElements
-        | StudioItem::AchTracking
-        | StudioItem::SetupAndBackup => 4,
+        | StudioItem::AchTracking => 4,
+        StudioItem::MinecraftStore
+        | StudioItem::RockstarStore
+        | StudioItem::BattleNetStore
+        | StudioItem::RiotStore
+        | StudioItem::HoyoPlayStore
+        | StudioItem::ItchStore => 2,
+        StudioItem::RescanLibrary => 3,
+        StudioItem::SteamSetup => 4,
+        StudioItem::EpicStore
+        | StudioItem::GogStore
+        | StudioItem::XboxStore
+        | StudioItem::UbisoftStore
+        | StudioItem::EaStore => 3,
+        StudioItem::Troubleshooting=>1,
+        #[cfg(feature="developer")]
+        StudioItem::Developer=>2,
+        #[cfg(not(feature="developer"))]
+        StudioItem::Developer=>1,
+        StudioItem::SetupAndBackup => 6,
         StudioItem::ControllerPrompts | StudioItem::WallpaperSources => 5,
-        StudioItem::OtherPcStores
-        | StudioItem::ScanAndManualExe
-        | StudioItem::AchPopupStyle
+        StudioItem::ScanAndManualExe => 7,
+        StudioItem::AchPopupStyle
         | StudioItem::PauseWhilePlaying => 6,
         StudioItem::FeedbackManager => 4 + app.feedback_issues.len().min(30),
         StudioItem::ManageShelves => {
@@ -447,6 +486,7 @@ fn section_label(sec: SettingsSection, lang: Lang) -> &'static str {
         SettingsSection::Controller => i18n::t(lang, "Controller & In-Game", "Controller e In-Gioco"),
         SettingsSection::Achievements => i18n::t(lang, "Achievements", "Obiettivi"),
         SettingsSection::Performance => i18n::t(lang, "Performance & Launch", "Prestazioni e Avvio"),
+        SettingsSection::Advanced=>i18n::t(lang,"Advanced","Avanzate"),
         SettingsSection::SetupData => i18n::t(lang, "Setup & Data", "Configurazione e Dati"),
     }
 }
@@ -466,6 +506,7 @@ fn section_icon(sec: SettingsSection, hex: &str) -> svg::Handle {
         SettingsSection::Controller => icons::gamepad_icon(),
         SettingsSection::Achievements => icons::trophy_icon(hex),
         SettingsSection::Performance => icons::moon_icon(hex),
+        SettingsSection::Advanced=>icons::sliders_icon(hex),
         SettingsSection::SetupData => icons::folder_icon(),
     }
 }
@@ -501,9 +542,20 @@ fn item_title(item: StudioItem, lang: Lang) -> &'static str {
         StudioItem::StartupShelf => {
             i18n::t(lang, "Default Startup Shelf", "Scaffale all'avvio")
         }
-        StudioItem::SteamSetup => i18n::t(lang, "Steam & Web API Key", "Steam e Chiave Web API"),
-        StudioItem::OtherPcStores => {
-            i18n::t(lang, "Other PC Stores (Local)", "Altri Store PC (Locali)")
+        StudioItem::SteamSetup => "Steam",
+        StudioItem::EpicStore => "Epic Games",
+        StudioItem::GogStore => "GOG Galaxy",
+        StudioItem::XboxStore => i18n::t(lang, "Xbox / Game Pass", "Xbox / Game Pass"),
+        StudioItem::UbisoftStore => "Ubisoft Connect",
+        StudioItem::EaStore => "EA App",
+        StudioItem::MinecraftStore => "Minecraft",
+        StudioItem::RockstarStore => "Rockstar Games",
+        StudioItem::BattleNetStore => "Battle.net",
+        StudioItem::RiotStore => "Riot Client",
+        StudioItem::HoyoPlayStore => "HoYoPlay",
+        StudioItem::ItchStore => "itch.io",
+        StudioItem::RescanLibrary => {
+            i18n::t(lang, "Rescan & Covers", "Scansione e Copertine")
         }
         StudioItem::ScanAndManualExe => {
             i18n::t(lang, "PC Scan & Custom .exe", "Scansione PC e .exe")
@@ -559,6 +611,8 @@ fn item_title(item: StudioItem, lang: Lang) -> &'static str {
         StudioItem::PerformanceImpact => {
             i18n::t(lang, "Performance Impact Labels", "Etichette Impatto Prestazioni")
         }
+        StudioItem::Troubleshooting=>i18n::t(lang,"Troubleshooting","Diagnostica"),
+        StudioItem::Developer=>i18n::t(lang,"Developer Mode","Modalità sviluppatore"),
         StudioItem::SetupAndBackup => {
             i18n::t(lang, "Setup Wizard & Data Folder", "Configurazione e Cartella Dati")
         }
@@ -646,8 +700,17 @@ fn item_value(app: &GameshelfApp, item: StudioItem) -> String {
         },
         StudioItem::SteamSetup => {
             if app.config.steam.enabled {
-                if app.steam_owned_count > 0 {
-                    format!("{} {}", app.steam_owned_count, i18n::t(lang, "games", "giochi"))
+                let detected = app
+                    .games
+                    .iter()
+                    .filter(|g| {
+                        g.source == crate::model::GameSource::Steam
+                            && !app.config.ui.hidden.contains(&g.id)
+                    })
+                    .count()
+                    .max(app.steam_owned_count);
+                if detected > 0 {
+                    format!("{detected} {}", i18n::t(lang, "games", "giochi"))
                 } else {
                     i18n::t(lang, "On", "Attivo").to_string()
                 }
@@ -655,20 +718,93 @@ fn item_value(app: &GameshelfApp, item: StudioItem) -> String {
                 i18n::t(lang, "Off", "Disattivo").to_string()
             }
         }
-        StudioItem::OtherPcStores => {
-            let st = &app.config.stores;
-            let n = [st.epic, st.gog, st.ubisoft, st.ea, st.xbox]
-                .into_iter()
-                .filter(|&b| b)
+        StudioItem::EpicStore => {
+            if !app.config.stores.epic {
+                i18n::t(lang, "Off", "Disattivo").to_string()
+            } else if app.epic_connected {
+                format!("{} · {}", i18n::t(lang, "Linked", "Collegato"), app.epic_owned_count)
+            } else {
+                i18n::t(lang, "Not linked", "Non collegato").to_string()
+            }
+        }
+        StudioItem::GogStore => {
+            if !app.config.stores.gog {
+                i18n::t(lang, "Off", "Disattivo").to_string()
+            } else if app.gog_connected {
+                format!("{} · {}", i18n::t(lang, "Linked", "Collegato"), app.gog_owned_count)
+            } else {
+                i18n::t(lang, "Not linked", "Non collegato").to_string()
+            }
+        }
+        StudioItem::XboxStore => {
+            if !app.config.stores.xbox {
+                i18n::t(lang, "Off", "Disattivo").to_string()
+            } else if app.xbox_owned_count > 0 {
+                format!("{}", app.xbox_owned_count)
+            } else if app.config.stores.xbox_openxbl_key.trim().is_empty() {
+                i18n::t(lang, "Local", "Locale").to_string()
+            } else {
+                i18n::t(lang, "Key set", "Chiave OK").to_string()
+            }
+        }
+        StudioItem::UbisoftStore => {
+            if !app.config.stores.ubisoft {
+                i18n::t(lang, "Off", "Disattivo").to_string()
+            } else if app.ubisoft_owned_count > 0 {
+                format!("{}", app.ubisoft_owned_count)
+            } else {
+                i18n::t(lang, "Local", "Locale").to_string()
+            }
+        }
+        StudioItem::EaStore => {
+            if !app.config.stores.ea {
+                i18n::t(lang, "Off", "Disattivo").to_string()
+            } else if app.ea_owned_count > 0 {
+                format!("{}", app.ea_owned_count)
+            } else {
+                i18n::t(lang, "Local", "Locale").to_string()
+            }
+        }
+        StudioItem::MinecraftStore => {
+            simple_launcher_badge(app, app.config.stores.minecraft, crate::model::GameSource::Minecraft, lang)
+        }
+        StudioItem::RockstarStore => {
+            simple_launcher_badge(app, app.config.stores.rockstar, crate::model::GameSource::Rockstar, lang)
+        }
+        StudioItem::BattleNetStore => {
+            simple_launcher_badge(app, app.config.stores.battlenet, crate::model::GameSource::BattleNet, lang)
+        }
+        StudioItem::RiotStore => {
+            simple_launcher_badge(app, app.config.stores.riot, crate::model::GameSource::Riot, lang)
+        }
+        StudioItem::HoyoPlayStore => {
+            simple_launcher_badge(app, app.config.stores.hoyoplay, crate::model::GameSource::HoyoPlay, lang)
+        }
+        StudioItem::ItchStore => {
+            simple_launcher_badge(app, app.config.stores.itch, crate::model::GameSource::Itch, lang)
+        }
+        StudioItem::RescanLibrary => {
+            let n = app
+                .games
+                .iter()
+                .filter(|g| !app.config.ui.hidden.contains(&g.id))
                 .count();
-            format!("{n}/5")
+            format!("{n} {}", i18n::t(lang, "games", "giochi"))
         }
         StudioItem::EmulatorsAndScan => on_off(app.config.emulators.auto_detect),
         StudioItem::CustomRomFolders => format!("{}", app.config.emulators.custom_emulators.len()),
         StudioItem::AutoScanSchedule => app.config.ui.auto_scan_schedule.label(lang).to_string(),
         StudioItem::ScanAndManualExe => i18n::t(lang, "Tools", "Strumenti").to_string(),
         StudioItem::RestoreHiddenGames => format!("{}", app.config.ui.hidden.len()),
-        StudioItem::DownloadsTrackerPlanned => tbd(),
+        StudioItem::DownloadsTrackerPlanned => {
+            let n = app.config.ui.pending_launcher_installs.len()
+                + app.active_downloads.len();
+            if n > 0 {
+                format!("{n} active")
+            } else {
+                i18n::t(lang, "Ready", "Pronto").to_string()
+            }
+        }
         StudioItem::WallpaperQuality => wp.min_resolution.short_label(lang).to_string(),
         StudioItem::WallpaperSources => {
             if wp.include_web_wallpaper_search {
@@ -699,9 +835,9 @@ fn item_value(app: &GameshelfApp, item: StudioItem) -> String {
         StudioItem::SoundPacks => app.config.audio.sound_pack.label(lang).to_string(),
         StudioItem::ControllerAndInGame => on_off(app.config.launch.quit_combo_l3_r3),
         StudioItem::ControllerPrompts => match app.config.launch.prompt_override {
-            PromptStyleOverride::Auto => i18n::t(lang, "Auto", "Auto").to_string(),
+            PromptStyleOverride::Auto => i18n::t(lang, "Auto (Pad)", "Auto (Pad)").to_string(),
             PromptStyleOverride::Xbox => "Xbox".to_string(),
-            PromptStyleOverride::PlayStation => "PlayStation".to_string(),
+            PromptStyleOverride::PlayStation => "PS5 / PS".to_string(),
             PromptStyleOverride::Nintendo => "Nintendo".to_string(),
             PromptStyleOverride::KeyboardMouse => i18n::t(lang, "KB / Mouse", "Tastiera").to_string(),
         },
@@ -729,6 +865,11 @@ fn item_value(app: &GameshelfApp, item: StudioItem) -> String {
             SteamLaunchMode::Normal => i18n::t(lang, "Normal", "Normale").to_string(),
         },
         StudioItem::PerformanceImpact => on_off(app.config.launch.show_perf_impact),
+        StudioItem::Troubleshooting=>i18n::t(lang,"Local checks","Verifiche locali").to_owned(),
+        #[cfg(feature="developer")]
+        StudioItem::Developer=>on_off(app.tools.enabled),
+        #[cfg(not(feature="developer"))]
+        StudioItem::Developer=>i18n::t(lang,"Developer build","Edizione Dev").to_owned(),
         StudioItem::SetupAndBackup => i18n::t(lang, "Open", "Apri").to_string(),
         StudioItem::FeedbackManager => format!("{}", app.feedback_issues.len()),
         StudioItem::LibraryBackupPlanned => tbd(),
@@ -880,6 +1021,7 @@ pub fn view(app: &GameshelfApp, _tab: StudioTab) -> Element<'_, Message> {
                 SettingsSection::Controller,
                 SettingsSection::Achievements,
                 SettingsSection::Performance,
+                SettingsSection::Advanced,
                 SettingsSection::SetupData,
             ],
         ),
@@ -1108,36 +1250,48 @@ pub fn view(app: &GameshelfApp, _tab: StudioTab) -> Element<'_, Message> {
             })
             .into()
         } else {
+            let is_dimmed = !selected && it == StudioItem::RestoreHiddenGames;
             container(
                 text(val)
                     .size(13)
                     .font(theme::font_bold())
-                    .color(if selected { Color::WHITE } else { pal.accent_bright })
+                    .color(if selected {
+                        Color::WHITE
+                    } else if is_dimmed {
+                        Color::from_rgba(0.68, 0.64, 0.76, 0.68)
+                    } else {
+                        pal.accent_bright
+                    })
                     .wrapping(Wrapping::None),
             )
             .padding([5, 11])
             .style(move |_| container::Style {
                 background: Some(Background::Color(if selected {
                     Color::from_rgb(0.28, 0.21, 0.40)
+                } else if is_dimmed {
+                    Color::from_rgb(0.125, 0.098, 0.175)
                 } else {
                     Color::from_rgb(0.16, 0.125, 0.23)
                 })),
                 border: Border {
                     radius: 9.0.into(),
                     width: 1.0,
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.11),
+                    color: Color::from_rgba(1.0, 1.0, 1.0, if is_dimmed { 0.06 } else { 0.11 }),
                 },
                 ..Default::default()
             })
             .into()
         };
 
+        let is_dimmed_title = !selected && it == StudioItem::RestoreHiddenGames;
         let mut item_row = row![
             text(item_title(it, lang))
                 .size(15.5)
                 .font(theme::font_bold())
                 .color(if selected {
                     Color::WHITE
+                } else if is_dimmed_title {
+                    Color::from_rgba(0.66, 0.62, 0.74, 0.70)
                 } else {
                     Color::from_rgb(0.86, 0.81, 0.92)
                 })
@@ -1660,7 +1814,7 @@ fn action_tactile_button<'a>(
     let pal = theme::palette(preset);
     if app.settings_busy.contains_key(&action_id) {
         let spinner = canvas::Canvas::new(SpinnerCanvas {
-            phase: (app.wave_time * 7.5) % 6.283,
+            phase: (app.wave_time * 7.5) % std::f32::consts::TAU,
             color: pal.accent_bright,
         })
         .width(15)
@@ -1698,10 +1852,17 @@ fn action_tactile_button<'a>(
     if let Some((done_txt, _)) = app.settings_done.get(&action_id) {
         let mint = Color::from_rgb(0.49, 0.89, 0.77);
         return button(
-            text(format!("✓ {done_txt}"))
-                .size(14)
-                .font(theme::font_bold())
-                .color(mint),
+            row![
+                svg(icons::check_small_icon("#7de3c4"))
+                    .width(14)
+                    .height(14),
+                text(done_txt.clone())
+                    .size(14)
+                    .font(theme::font_bold())
+                    .color(mint),
+            ]
+            .spacing(7)
+            .align_y(Alignment::Center),
         )
         .padding([9, 16])
         .style(move |_, _| button::Style {
@@ -3320,8 +3481,6 @@ fn stage_box<'a>(app: &GameshelfApp, body: Element<'a, Message>) -> Element<'a, 
         .into()
 }
 
-// Removed inline_reset_row in favor of per-submenu scoped_reset_row.
-
 fn perf_impact_badge(item: StudioItem, enabled: bool, lang: Lang) -> Option<Element<'static, Message>> {
     if !enabled {
         return None;
@@ -3336,7 +3495,17 @@ fn perf_impact_badge(item: StudioItem, enabled: bool, lang: Lang) -> Option<Elem
         StudioItem::WallpaperQuality
         | StudioItem::WallpaperSources
         | StudioItem::SteamSetup
-        | StudioItem::OtherPcStores
+        | StudioItem::EpicStore
+        | StudioItem::GogStore
+        | StudioItem::XboxStore
+        | StudioItem::UbisoftStore
+        | StudioItem::EaStore
+        | StudioItem::MinecraftStore
+        | StudioItem::RockstarStore
+        | StudioItem::BattleNetStore
+        | StudioItem::RiotStore
+        | StudioItem::HoyoPlayStore
+        | StudioItem::ItchStore
         | StudioItem::EmulatorsAndScan
         | StudioItem::AchPopupStyle
         | StudioItem::AchTracking
@@ -3371,7 +3540,7 @@ fn perf_impact_badge(item: StudioItem, enabled: bool, lang: Lang) -> Option<Elem
     )
 }
 
-fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
+fn view_stage<'a>(app: &'a GameshelfApp, item: StudioItem) -> Element<'a, Message> {
     let lang = app.config.language;
     let preset = app.config.appearance.accent;
     let pal = theme::palette(preset);
@@ -3629,8 +3798,8 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
         StudioItem::SteamSetup => match lang {
             Lang::En => action_rich_text(
                 &[
-                    ("Configure your Steam folder and optional Web API key so installed and owned games sync when you open the app or press ", false),
-                    ("RESCAN LIBRARY", true),
+                    ("Installed and cached Steam games are detected automatically offline — no API key needed. Installs use the Steam desktop client. Sign in to sync your cloud list, or press ", false),
+                    ("SYNC NOW", true),
                     (".", false),
                 ],
                 15.5,
@@ -3639,8 +3808,8 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             ),
             Lang::It => action_rich_text(
                 &[
-                    ("Configura la cartella di Steam e l'eventuale chiave Web API per sincronizzare i giochi installati o posseduti all'avvio o premendo ", false),
-                    ("SCANSIONA ORA", true),
+                    ("I giochi Steam installati e presenti nella cache locale vengono rilevati automaticamente offline, senza chiave API. Per installare i giochi serve il client Steam. Accedi per sincronizzare la libreria online, oppure premi ", false),
+                    ("SINCRONIZZA", true),
                     (".", false),
                 ],
                 15.5,
@@ -3648,19 +3817,177 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 theme::TEXT_MUTED,
             ),
         },
-        StudioItem::OtherPcStores => action_rich_text(
-            &[(
-                i18n::t(
-                    lang,
-                    "Choose which other PC launchers Gameshelf checks for locally installed games. Cloud sync for uninstalled games on these stores is partial or planned.",
-                    "Scegli da quali altri launcher PC rilevare i giochi installati sul computer. La libreria cloud non installata per questi store non è ancora completa.",
-                ),
-                false,
-            )],
-            15.5,
-            1.5,
-            theme::TEXT_MUTED,
-        ),
+        StudioItem::EpicStore => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Sync installed Epic Games and your owned cloud library through Gameshelf's built-in sign-in window. Press ", false),
+                    ("CONNECT", true),
+                    (" once, then ", false),
+                    ("SYNC NOW", true),
+                    (" anytime.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Sincronizza i giochi Epic installati e la libreria cloud tramite la finestra integrata. Premi ", false),
+                    ("COLLEGA", true),
+                    (" una volta, poi ", false),
+                    ("SINCRONIZZA", true),
+                    (" quando vuoi.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::GogStore => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Sync installed GOG Galaxy titles and owned cloud games via Gameshelf's built-in sign-in window. Press ", false),
+                    ("CONNECT", true),
+                    (" and sign in seamlessly.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Sincronizza i titoli GOG Galaxy installati e la libreria cloud con l'accesso integrato. Premi ", false),
+                    ("COLLEGA", true),
+                    (" ed effettua il login.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::XboxStore => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Detect installed Xbox / Microsoft Store PC games automatically, and optionally sync your Xbox Live played history using a free ", false),
+                    ("OPENXBL KEY", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Rileva automaticamente i giochi Xbox / Microsoft Store installati e sincronizza lo storico Xbox Live con una ", false),
+                    ("CHIAVE OPENXBL", true),
+                    (" gratuita.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::UbisoftStore => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Scan installed Ubisoft Connect titles automatically and pull owned cloud games from Playnite or GOG Galaxy via ", false),
+                    ("IMPORT LIBRARIES", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Rileva automaticamente i giochi Ubisoft Connect installati e importa i titoli posseduti da Playnite o GOG Galaxy con ", false),
+                    ("IMPORTA LIBRERIE", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::EaStore => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Scan installed EA App / Origin games and local caches, or import owned games via ", false),
+                    ("IMPORT LIBRARIES", true),
+                    (" and ", false),
+                    ("ADD MANUALLY", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Scansiona i giochi EA App / Origin installati e le cache locali, oppure importa titoli posseduti con ", false),
+                    ("IMPORTA LIBRERIE", true),
+                    (" e ", false),
+                    ("AGGIUNGI A MANO", true),
+                    (".", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::MinecraftStore
+        | StudioItem::RockstarStore
+        | StudioItem::BattleNetStore
+        | StudioItem::RiotStore
+        | StudioItem::HoyoPlayStore
+        | StudioItem::ItchStore => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Automatically detects installed games locally on every scan. Toggle scanning on/off or press ", false),
+                    ("RESCAN LIBRARY", true),
+                    (" to refresh.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Rileva automaticamente in locale i giochi installati ad ogni scansione. Attiva o disattiva il launcher oppure premi ", false),
+                    ("SCANSIONA ORA", true),
+                    (" per aggiornare.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
+        StudioItem::RescanLibrary => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Run ", false),
+                    ("RESCAN LIBRARY", true),
+                    (" to detect games across all enabled launchers, or ", false),
+                    ("REFRESH COVERS", true),
+                    (" to clear auto-fetched covers and download cleaner artwork.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Premi ", false),
+                    ("SCANSIONA ORA", true),
+                    (" per aggiornare tutti i launcher attivi, oppure ", false),
+                    ("AGGIORNA COPERTINE", true),
+                    (" per svuotare le copertine automatiche in cache e riscaricarle meglio.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
         StudioItem::ScanAndManualExe => match lang {
             Lang::En => action_rich_text(
                 &[
@@ -3782,19 +4109,32 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 theme::TEXT_MUTED,
             ),
         },
-        StudioItem::DownloadsTrackerPlanned => action_rich_text(
-            &[(
-                i18n::t(
-                    lang,
-                    "Upcoming Downloads Hub: monitor active installs and updates with real-time download speed and progress bars on New Games covers.",
-                    "Funzione in arrivo: segui installazioni e aggiornamenti in tempo reale con velocità e barre di avanzamento direttamente sulle copertine.",
-                ),
-                false,
-            )],
-            15.5,
-            1.5,
-            theme::TEXT_MUTED,
-        ),
+        StudioItem::DownloadsTrackerPlanned => match lang {
+            Lang::En => action_rich_text(
+                &[
+                    ("Monitor live Steam downloads and queued store launcher installs in one place. Press ", false),
+                    ("OPEN DOWNLOADS HUB", true),
+                    (" or use the top-right ", false),
+                    ("DOWNLOADS", true),
+                    (" button anytime.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+            Lang::It => action_rich_text(
+                &[
+                    ("Segui i download Steam in corso e i launcher in coda da un'unica schermata. Premi ", false),
+                    ("APRI HUB DOWNLOAD", true),
+                    (" oppure il pulsante ", false),
+                    ("DOWNLOAD", true),
+                    (" in alto a destra.", false),
+                ],
+                15.5,
+                1.5,
+                theme::TEXT_MUTED,
+            ),
+        },
         StudioItem::WallpaperQuality => match lang {
             Lang::En => action_rich_text(
                 &[
@@ -4092,6 +4432,11 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 theme::TEXT_MUTED,
             ),
         },
+        StudioItem::Troubleshooting=>action_rich_text(&[(i18n::t(lang,"Review the local report before saving it. No names, paths, or account details are included.","Controlla il rapporto prima di salvarlo. Non contiene nomi, percorsi o dati degli account."),false)],15.5,1.5,theme::TEXT_MUTED),
+        #[cfg(feature="developer")]
+        StudioItem::Developer=>action_rich_text(&[(i18n::t(lang,"Press Ctrl+Shift+D anywhere to open Developer Tools immediately, or launch with --developer (or a Gameshelf.developer file beside the exe).","Premi Ctrl+Maiusc+D ovunque per aprire subito gli Strumenti sviluppatore, oppure avvia con --developer (o un file Gameshelf.developer accanto all'eseguibile)."),false)],15.5,1.5,theme::TEXT_MUTED),
+        #[cfg(not(feature="developer"))]
+        StudioItem::Developer=>action_rich_text(&[(i18n::t(lang,"Developer Tools (Event Console, Steam Trace, Test Explorer, Performance & Simulation) are included in Gameshelf-Developer.exe on GitHub Releases — no compiling required.","Gli Strumenti sviluppatore (Console Eventi, Traccia Steam, Test, Prestazioni e Simulazione) sono pronti in Gameshelf-Developer.exe su GitHub Releases — senza compilare nulla."),false)],15.5,1.5,theme::TEXT_MUTED),
         StudioItem::SetupAndBackup => match lang {
             Lang::En => action_rich_text(
                 &[
@@ -5144,18 +5489,38 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 .unwrap_or_else(|| {
                     i18n::t(lang, "Not found automatically", "Non trovata").to_string()
                 });
+            let detected_steam = app
+                .games
+                .iter()
+                .filter(|g| {
+                    g.source == crate::model::GameSource::Steam
+                        && !app.config.ui.hidden.contains(&g.id)
+                })
+                .count();
+            let status_sub = if !app.config.steam.enabled {
+                i18n::t(lang, "Disabled", "Disattivo").to_string()
+            } else if app.steam_owned_count > 0 {
+                let total = detected_steam.max(app.steam_owned_count);
+                match lang {
+                    Lang::En => format!("Linked · {total} games"),
+                    Lang::It => format!("Collegato · {total} giochi"),
+                }
+            } else if detected_steam > 0 {
+                match lang {
+                    Lang::En => format!("{detected_steam} games detected offline"),
+                    Lang::It => format!("{detected_steam} giochi rilevati offline"),
+                }
+            } else {
+                path_sub.clone()
+            };
             stage_box(
                 app,
                 column![
                     stage_row(
                         app,
                         0,
-                        i18n::t(lang, "Scan Steam Games", "Attiva libreria Steam"),
-                        Some(if app.steam_owned_count > 0 {
-                            format!("{} owned titles", app.steam_owned_count)
-                        } else {
-                            path_sub.clone()
-                        }),
+                        i18n::t(lang, "Enable Steam", "Attiva Steam"),
+                        Some(status_sub),
                         toggle_switch(
                             app.config.steam.enabled,
                             Message::ToggleSteam(!app.config.steam.enabled),
@@ -5164,142 +5529,233 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                     stage_row(
                         app,
                         1,
-                        i18n::t(lang, "Steam Install Folder", "Cartella Steam"),
-                        Some(path_sub),
+                        i18n::t(lang, "Steam Account", "Account Steam"),
+                        Some(i18n::t(
+                            lang,
+                            "Installed and cached Steam games are detected automatically offline with no API key required. Optional sign-in links your full cloud list.",
+                            "I giochi Steam installati e nella cache locale vengono rilevati automaticamente offline senza chiave API. L'accesso è facoltativo per l'intera libreria cloud.",
+                        )
+                        .to_string()),
                         tactile_button(
-                            Some(icons::folder_icon()),
-                            i18n::t(lang, "Browse Folder", "Sfoglia"),
-                            BtnVariant::Normal,
+                            None,
+                            if app.steam_owned_count > 0 {
+                                i18n::t(lang, "ACCOUNT", "ACCOUNT")
+                            } else {
+                                i18n::t(lang, "CONNECT", "COLLEGA")
+                            },
+                            BtnVariant::Primary,
                             preset,
-                            Some(Message::BrowseSteamFolder),
+                            Some(Message::OpenStoreAuth(StoreAuthProvider::Steam)),
                         ),
                     ),
                     stage_row(
                         app,
                         2,
-                        i18n::t(lang, "Steam Web API Key", "Chiave Steam Web API"),
+                        i18n::t(lang, "Sync Steam Library", "Sincronizza Libreria Steam"),
                         Some(
                             i18n::t(
                                 lang,
-                                "Lists uninstalled Steam games inside New Games",
-                                "Mostra giochi Steam non installati in Nuovi giochi",
-                            )
-                            .to_string(),
-                        ),
-                        tactile_button(
-                            Some(icons::key_icon("#ffffff")),
-                            if app.config.steam.web_api_key.trim().is_empty() {
-                                i18n::t(lang, "Set API Key", "Imposta chiave")
-                            } else {
-                                i18n::t(lang, "API Key Set", "API configurata")
-                            },
-                            if !app.config.steam.web_api_key.trim().is_empty() {
-                                BtnVariant::Primary
-                            } else {
-                                BtnVariant::Normal
-                            },
-                            preset,
-                            Some(Message::OpenKeyboard(KeyboardTarget::SteamApiKey)),
-                        ),
-                    ),
-                    stage_row(
-                        app,
-                        3,
-                        i18n::t(lang, "Browser Sign-In", "Accesso via Browser"),
-                        Some(
-                            i18n::t(
-                                lang,
-                                "Incomplete: Web API key above is recommended instead",
-                                "Incompleto: consigliata la chiave Web API sopra",
+                                "Refresh installed games and local Steam cache right now.",
+                                "Aggiorna subito i giochi Steam installati e dalla cache locale.",
                             )
                             .to_string(),
                         ),
                         action_tactile_button(
                             app,
-                            crate::state::SettingsActionId::ConnectSteam,
-                            None,
-                            i18n::t(lang, "Open Browser", "Apri browser"),
-                            i18n::t(lang, "Opening Steam…", "Apertura Steam…"),
+                            crate::state::SettingsActionId::RescanLibrary,
+                            Some(icons::refresh_icon("#ffffff")),
+                            i18n::t(lang, "SYNC NOW", "SINCRONIZZA"),
+                            i18n::t(lang, "Syncing…", "Sincronizzo…"),
                             BtnVariant::Normal,
                             preset,
-                            Some(Message::ConnectSteamBrowser),
-                        ),
-                    ),
-                ]
-                .spacing(10)
-                .into(),
-            )
-        }
-        StudioItem::OtherPcStores => {
-            let epic_ctrl: Element<'_, Message> = if app.config.stores.epic {
-                row![
-                    action_tactile_button(
-                        app,
-                        crate::state::SettingsActionId::ConnectEpic,
-                        None,
-                        if app.epic_connected {
-                            i18n::t(lang, "Legendary Linked", "Legendary OK")
-                        } else {
-                            i18n::t(lang, "Legendary (Beta)", "Legendary (Beta)")
-                        },
-                        i18n::t(lang, "Connecting Epic…", "Collegamento Epic…"),
-                        if app.epic_connected { BtnVariant::Primary } else { BtnVariant::Normal },
-                        preset,
-                        Some(Message::ConnectEpicLegendary),
-                    ),
-                    toggle_switch(true, Message::ToggleEpic(false)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .into()
-            } else {
-                toggle_switch(false, Message::ToggleEpic(true))
-            };
-            stage_box(
-                app,
-                column![
-                    stage_row(app, 0, "Epic Games (Installed)", None, epic_ctrl),
-                    stage_row(
-                        app,
-                        1,
-                        "GOG Galaxy (Installed)",
-                        None,
-                        toggle_switch(app.config.stores.gog, Message::ToggleGog(!app.config.stores.gog)),
-                    ),
-                    stage_row(
-                        app,
-                        2,
-                        "Ubisoft Connect (Installed)",
-                        None,
-                        toggle_switch(
-                            app.config.stores.ubisoft,
-                            Message::ToggleUbisoft(!app.config.stores.ubisoft),
+                            Some(Message::RescanLibrary),
                         ),
                     ),
                     stage_row(
                         app,
                         3,
-                        "EA App (Installed)",
-                        None,
-                        toggle_switch(app.config.stores.ea, Message::ToggleEa(!app.config.stores.ea)),
+                        i18n::t(lang, "Steam Install Folder", "Cartella Steam"),
+                        Some(path_sub),
+                        tactile_button(
+                            Some(icons::folder_icon()),
+                            i18n::t(lang, "BROWSE", "SFOGLIA"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::BrowseSteamFolder),
+                        ),
+                    ),
+                    if app.store_auth_inline == Some(StoreAuthProvider::Steam) {
+                        render_inline_store_auth_dock(app, StoreAuthProvider::Steam)
+                    } else {
+                        Space::with_height(0).into()
+                    },
+                ]
+                .spacing(10)
+                .into(),
+            )
+        }
+        StudioItem::EpicStore => {
+            let st = &app.config.stores;
+            let status_txt = if !st.epic {
+                i18n::t(lang, "Disabled", "Disattivo").to_string()
+            } else if app.epic_connected {
+                format!("{} · {} {}", i18n::t(lang, "Linked", "Collegato"), app.epic_owned_count, i18n::t(lang, "games", "giochi"))
+            } else {
+                i18n::t(lang, "Not linked", "Non collegato").to_string()
+            };
+            stage_box(
+                app,
+                column![
+                    stage_row(
+                        app,
+                        0,
+                        i18n::t(lang, "Enable Epic Games", "Attiva Epic Games"),
+                        Some(status_txt),
+                        toggle_switch(st.epic, Message::ToggleEpic(!st.epic)),
                     ),
                     stage_row(
                         app,
-                        4,
-                        "Xbox App / PC Game Pass (Installed + Owned Cache)",
-                        None,
-                        toggle_switch(
-                            app.config.stores.xbox,
-                            Message::ToggleXbox(!app.config.stores.xbox),
+                        1,
+                        i18n::t(lang, "Epic Account (Built-In Sign-In)", "Account Epic (Accesso Integrato)"),
+                        Some(i18n::t(
+                            lang,
+                            "Opens Gameshelf's embedded Epic sign-in window and captures login automatically.",
+                            "Apre la finestra integrata di Epic e completa l'accesso automaticamente.",
+                        ).to_string()),
+                        tactile_button(
+                            None,
+                            if app.epic_connected {
+                                i18n::t(lang, "ACCOUNT", "ACCOUNT")
+                            } else {
+                                i18n::t(lang, "CONNECT", "COLLEGA")
+                            },
+                            BtnVariant::Primary,
+                            preset,
+                            Some(Message::OpenStoreAuth(StoreAuthProvider::Epic)),
                         ),
                     ),
                     stage_row(
                         app,
-                        5,
-                        i18n::t(lang, "Xbox OpenXBL API Key (Optional)", "Chiave OpenXBL Xbox (Opzionale)"),
-                        Some(if app.config.stores.xbox_openxbl_key.trim().is_empty() {
-                            i18n::t(lang, "Needed to load live Xbox Live achievements", "Serve per leggere gli obiettivi Xbox Live")
-                                .to_string()
+                        2,
+                        i18n::t(lang, "Sync Owned Cloud Library", "Sincronizza Libreria Cloud"),
+                        Some(i18n::t(
+                            lang,
+                            "Fetch owned Epic titles (installed & uninstalled) into your library.",
+                            "Scarica tutti i titoli Epic posseduti (installati e non installati).",
+                        ).to_string()),
+                        action_tactile_button(
+                            app,
+                            crate::state::SettingsActionId::ConnectEpic,
+                            None,
+                            i18n::t(lang, "SYNC NOW", "SINCRONIZZA"),
+                            i18n::t(lang, "SYNCING…", "SINCRONIZZO…"),
+                            if app.epic_connected { BtnVariant::Primary } else { BtnVariant::Normal },
+                            preset,
+                            Some(Message::ConnectEpicLegendary),
+                        ),
+                    ),
+                    if app.store_auth_inline == Some(StoreAuthProvider::Epic) {
+                        render_inline_store_auth_dock(app, StoreAuthProvider::Epic)
+                    } else {
+                        Space::with_height(0).into()
+                    },
+                ]
+                .spacing(12)
+                .into(),
+            )
+        }
+        StudioItem::GogStore => {
+            let st = &app.config.stores;
+            let status_txt = if !st.gog {
+                i18n::t(lang, "Disabled", "Disattivo").to_string()
+            } else if app.gog_connected {
+                format!("{} · {} {}", i18n::t(lang, "Linked", "Collegato"), app.gog_owned_count, i18n::t(lang, "games", "giochi"))
+            } else {
+                i18n::t(lang, "Not linked", "Non collegato").to_string()
+            };
+            stage_box(
+                app,
+                column![
+                    stage_row(
+                        app,
+                        0,
+                        i18n::t(lang, "Enable GOG Galaxy", "Attiva GOG Galaxy"),
+                        Some(status_txt),
+                        toggle_switch(st.gog, Message::ToggleGog(!st.gog)),
+                    ),
+                    stage_row(
+                        app,
+                        1,
+                        i18n::t(lang, "GOG Account (Built-In Sign-In)", "Account GOG (Accesso Integrato)"),
+                        Some(i18n::t(
+                            lang,
+                            "Opens Gameshelf's embedded GOG sign-in window with zero manual copy-paste.",
+                            "Apre la finestra integrata di GOG senza copia-incolla manuale.",
+                        ).to_string()),
+                        tactile_button(
+                            None,
+                            if app.gog_connected {
+                                i18n::t(lang, "ACCOUNT", "ACCOUNT")
+                            } else {
+                                i18n::t(lang, "CONNECT", "COLLEGA")
+                            },
+                            BtnVariant::Primary,
+                            preset,
+                            Some(Message::OpenStoreAuth(StoreAuthProvider::Gog)),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        2,
+                        i18n::t(lang, "Sync Owned Cloud Library", "Sincronizza Libreria Cloud"),
+                        Some(i18n::t(
+                            lang,
+                            "Refresh owned GOG games and DRM-free installers.",
+                            "Aggiorna i titoli GOG posseduti e gli installer.",
+                        ).to_string()),
+                        action_tactile_button(
+                            app,
+                            crate::state::SettingsActionId::ConnectGog,
+                            None,
+                            i18n::t(lang, "SYNC NOW", "SINCRONIZZA"),
+                            i18n::t(lang, "SYNCING…", "SINCRONIZZO…"),
+                            if app.gog_connected { BtnVariant::Primary } else { BtnVariant::Normal },
+                            preset,
+                            Some(Message::SyncGogLibrary),
+                        ),
+                    ),
+                    if app.store_auth_inline == Some(StoreAuthProvider::Gog) {
+                        render_inline_store_auth_dock(app, StoreAuthProvider::Gog)
+                    } else {
+                        Space::with_height(0).into()
+                    },
+                ]
+                .spacing(12)
+                .into(),
+            )
+        }
+        StudioItem::XboxStore => {
+            let st = &app.config.stores;
+            stage_box(
+                app,
+                column![
+                    stage_row(
+                        app,
+                        0,
+                        i18n::t(lang, "Enable Xbox / Game Pass", "Attiva Xbox / Game Pass"),
+                        Some(format!("{} {}", app.xbox_owned_count, i18n::t(lang, "titles synced", "titoli sincronizzati"))),
+                        toggle_switch(st.xbox, Message::ToggleXbox(!st.xbox)),
+                    ),
+                    stage_row(
+                        app,
+                        1,
+                        i18n::t(lang, "OpenXBL API Key (xbl.io)", "Chiave API OpenXBL (xbl.io)"),
+                        Some(if st.xbox_openxbl_key.trim().is_empty() {
+                            i18n::t(
+                                lang,
+                                "Free key from xbl.io — unlocks Xbox played history & achievements.",
+                                "Chiave gratuita da xbl.io — abilita storico titoli Xbox e obiettivi.",
+                            ).to_string()
                         } else {
                             i18n::t(lang, "Configured (hidden)", "Configurata (nascosta)").to_string()
                         }),
@@ -5311,11 +5767,235 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                             Some(Message::OpenKeyboard(KeyboardTarget::XboxOpenXblKey)),
                         ),
                     ),
+                    stage_row(
+                        app,
+                        2,
+                        i18n::t(lang, "Sync Xbox Live History", "Sincronizza Storico Xbox Live"),
+                        None,
+                        action_tactile_button(
+                            app,
+                            crate::state::SettingsActionId::SyncXbox,
+                            None,
+                            i18n::t(lang, "SYNC HISTORY", "SINCRONIZZA"),
+                            i18n::t(lang, "SYNCING…", "SINCRONIZZO…"),
+                            if st.xbox_openxbl_key.trim().is_empty() { BtnVariant::Normal } else { BtnVariant::Primary },
+                            preset,
+                            Some(Message::SyncXboxLibrary),
+                        ),
+                    ),
                 ]
-                .spacing(10)
+                .spacing(12)
                 .into(),
             )
         }
+        StudioItem::UbisoftStore => {
+            let st = &app.config.stores;
+            stage_box(
+                app,
+                column![
+                    stage_row(
+                        app,
+                        0,
+                        i18n::t(lang, "Enable Ubisoft Connect", "Attiva Ubisoft Connect"),
+                        Some(format!("{} {}", app.ubisoft_owned_count, i18n::t(lang, "imported / local", "importati / locali"))),
+                        toggle_switch(st.ubisoft, Message::ToggleUbisoft(!st.ubisoft)),
+                    ),
+                    stage_row(
+                        app,
+                        1,
+                        i18n::t(lang, "Import from Playnite / GOG DB", "Importa da DB Playnite / GOG"),
+                        Some(i18n::t(
+                            lang,
+                            "No public cloud API — auto-reads local cache, Playnite, or GOG Galaxy DB.",
+                            "Nessuna API cloud pubblica — legge cache locali, Playnite o GOG Galaxy.",
+                        ).to_string()),
+                        tactile_button(
+                            None,
+                            i18n::t(lang, "IMPORT LIBRARIES", "IMPORTA LIBRERIE"),
+                            BtnVariant::Primary,
+                            preset,
+                            Some(Message::OpenImportStores),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        2,
+                        i18n::t(lang, "Add Owned Title Manually", "Aggiungi Titolo a Mano"),
+                        None,
+                        tactile_button(
+                            None,
+                            i18n::t(lang, "ADD MANUALLY", "AGGIUNGI A MANO"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::OpenAddOwnedGame),
+                        ),
+                    ),
+                ]
+                .spacing(12)
+                .into(),
+            )
+        }
+        StudioItem::EaStore => {
+            let st = &app.config.stores;
+            stage_box(
+                app,
+                column![
+                    stage_row(
+                        app,
+                        0,
+                        i18n::t(lang, "Enable EA App / Origin", "Attiva EA App / Origin"),
+                        Some(format!("{} {}", app.ea_owned_count, i18n::t(lang, "imported / local", "importati / locali"))),
+                        toggle_switch(st.ea, Message::ToggleEa(!st.ea)),
+                    ),
+                    stage_row(
+                        app,
+                        1,
+                        i18n::t(lang, "Import from Playnite / GOG DB", "Importa da DB Playnite / GOG"),
+                        Some(i18n::t(
+                            lang,
+                            "No public cloud API — auto-reads local cache, Playnite, or GOG Galaxy DB.",
+                            "Nessuna API cloud pubblica — legge cache locali, Playnite o GOG Galaxy.",
+                        ).to_string()),
+                        tactile_button(
+                            None,
+                            i18n::t(lang, "IMPORT LIBRARIES", "IMPORTA LIBRERIE"),
+                            BtnVariant::Primary,
+                            preset,
+                            Some(Message::OpenImportStores),
+                        ),
+                    ),
+                    stage_row(
+                        app,
+                        2,
+                        i18n::t(lang, "Add Owned Title Manually", "Aggiungi Titolo a Mano"),
+                        None,
+                        tactile_button(
+                            None,
+                            i18n::t(lang, "ADD MANUALLY", "AGGIUNGI A MANO"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::OpenAddOwnedGame),
+                        ),
+                    ),
+                ]
+                .spacing(12)
+                .into(),
+            )
+        }
+        StudioItem::MinecraftStore => render_simple_launcher_stage(
+            app,
+            crate::model::GameSource::Minecraft,
+            "Enable Minecraft Launchers",
+            "Attiva Minecraft",
+            "Detects Minecraft Launcher, Dungeons, Legends, Prism, Modrinth & CurseForge.",
+            "Rileva Minecraft Launcher, Dungeons, Legends, Prism, Modrinth e CurseForge.",
+            app.config.stores.minecraft,
+        ),
+        StudioItem::RockstarStore => render_simple_launcher_stage(
+            app,
+            crate::model::GameSource::Rockstar,
+            "Enable Rockstar Games",
+            "Attiva Rockstar Games",
+            "Detects GTA V, RDR2, L.A. Noire, Max Payne 3 and other installed Rockstar titles.",
+            "Rileva GTA V, RDR2, L.A. Noire, Max Payne 3 e gli altri titoli Rockstar installati.",
+            app.config.stores.rockstar,
+        ),
+        StudioItem::BattleNetStore => render_simple_launcher_stage(
+            app,
+            crate::model::GameSource::BattleNet,
+            "Enable Battle.net",
+            "Attiva Battle.net",
+            "Detects installed Blizzard & Battle.net games automatically.",
+            "Rileva automaticamente i giochi Blizzard e Battle.net installati.",
+            app.config.stores.battlenet,
+        ),
+        StudioItem::RiotStore => render_simple_launcher_stage(
+            app,
+            crate::model::GameSource::Riot,
+            "Enable Riot Client",
+            "Attiva Riot Client",
+            "Detects VALORANT, League of Legends, Legends of Runeterra & 2XKO across any drive.",
+            "Rileva VALORANT, League of Legends, Legends of Runeterra e 2XKO su qualsiasi disco.",
+            app.config.stores.riot,
+        ),
+        StudioItem::HoyoPlayStore => render_simple_launcher_stage(
+            app,
+            crate::model::GameSource::HoyoPlay,
+            "Enable HoYoPlay",
+            "Attiva HoYoPlay",
+            "Detects Genshin Impact, Honkai: Star Rail, Zenless Zone Zero & Honkai Impact 3rd.",
+            "Rileva Genshin Impact, Honkai: Star Rail, Zenless Zone Zero e Honkai Impact 3rd.",
+            app.config.stores.hoyoplay,
+        ),
+        StudioItem::ItchStore => render_simple_launcher_stage(
+            app,
+            crate::model::GameSource::Itch,
+            "Enable itch.io",
+            "Attiva itch.io",
+            "Reads local itch app installations (butler.db) automatically.",
+            "Legge automaticamente i giochi installati tramite l'app di itch.io.",
+            app.config.stores.itch,
+        ),
+        StudioItem::RescanLibrary => stage_box(
+            app,
+            column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang, "Rescan Full Library", "Scansiona Tutta la Libreria"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Detect newly installed or removed games across all enabled launchers.",
+                            "Rileva subito giochi aggiunti o rimossi su tutti i launcher attivi.",
+                        )
+                        .to_string(),
+                    ),
+                    action_tactile_button(
+                        app,
+                        crate::state::SettingsActionId::RescanLibrary,
+                        Some(icons::refresh_icon("#ffffff")),
+                        i18n::t(lang, "RESCAN LIBRARY", "SCANSIONA ORA"),
+                        i18n::t(lang, "Rescanning…", "Scansione…"),
+                        BtnVariant::Primary,
+                        preset,
+                        Some(Message::RescanLibrary),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang, "Refresh Auto-Fetched Covers", "Aggiorna Copertine Automatiche"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Clears wrong/blurry auto-downloaded covers and re-fetches better matches (keeps custom imported covers).",
+                            "Rimuove le copertine automatiche errate e scarica versioni migliori (mantiene quelle importate a mano).",
+                        )
+                        .to_string(),
+                    ),
+                    tactile_button(
+                        Some(icons::reset_icon("#ffffff")),
+                        i18n::t(lang, "REFRESH COVERS", "AGGIORNA COPERTINE"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::ClearAutoCoverCache),
+                    ),
+                ),
+                stage_row(
+                    app,2,i18n::t(lang,"DLC for all games","DLC per tutti i giochi"),
+                    Some(i18n::t(lang,"Check installed and uninstalled games using local records and the public Steam catalog. Offline uses saved data.",
+                        "Verifica giochi installati e non installati con dati locali e catalogo Steam. Offline usa i dati salvati.").to_owned()),
+                    action_tactile_button(
+                        app,crate::state::SettingsActionId::RefreshDlc,Some(icons::refresh_icon("#ffffff")),
+                        i18n::t(lang,"REFRESH DLC","AGGIORNA DLC"),i18n::t(lang,"Checking DLC...","Verifica DLC..."),
+                        BtnVariant::Normal,preset,Some(Message::RefreshDlc),
+                    ),
+                ),
+            ]
+            .spacing(12)
+            .into(),
+        ),
         StudioItem::EmulatorsAndScan => {
             let sub = if app.detected_emulators.is_empty() {
                 "Dolphin, Cemu, PCSX2, RPCS3, Eden".to_string()
@@ -5492,9 +6172,12 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                         )
                         .to_string(),
                     ),
-                    tactile_button(
-                        None,
+                    action_tactile_button(
+                        app,
+                        crate::state::SettingsActionId::RescanLibrary,
+                        Some(icons::refresh_icon("#ffffff")),
                         i18n::t(lang, "RESCAN NOW", "SCANSIONA ORA"),
+                        i18n::t(lang, "Rescanning…", "Scansione…"),
                         BtnVariant::Primary,
                         preset,
                         Some(Message::RescanLibrary),
@@ -5668,6 +6351,30 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                             Some(Message::SaveNewCustomGame),
                         ),
                     ),
+                    stage_row(
+                        app,
+                        6,
+                        i18n::t(
+                            lang,
+                            "Add Owned Uninstalled Game (No .exe)",
+                            "Aggiungi Gioco Non Installato (Senza .exe)",
+                        ),
+                        Some(
+                            i18n::t(
+                                lang,
+                                "Search online catalogs and add a launcher game to New Games without installing it first.",
+                                "Cerca nei cataloghi online e aggiungi un titolo del tuo account senza installarlo prima.",
+                            )
+                            .to_string(),
+                        ),
+                        tactile_button(
+                            None,
+                            i18n::t(lang, "ADD UNINSTALLED GAME", "AGGIUNGI NON INSTALLATO"),
+                            BtnVariant::Primary,
+                            preset,
+                            Some(Message::OpenAddOwnedGame),
+                        ),
+                    ),
                 ]
                 .spacing(10)
                 .into(),
@@ -5711,18 +6418,29 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
         ),
         StudioItem::DownloadsTrackerPlanned => stage_box(
             app,
-            planned_feature_card(
+            stage_row(
+                app,
+                0,
                 i18n::t(
                     lang,
-                    "Real-Time Downloads & Install Progress",
-                    "Download e Installazioni in Tempo Reale",
+                    "Downloads & Installs Hub",
+                    "Hub Download e Installazioni",
                 ),
-                i18n::t(
-                    lang,
-                    "Watch live Steam download speed, MB downloaded, and updating game progress bars right inside Gameshelf.",
-                    "Segui velocità di download Steam, avanzamento e barre di aggiornamento in tempo reale dentro Gameshelf.",
+                Some(
+                    i18n::t(
+                        lang,
+                        "Track Steam progress, transfer speed and time remaining. Manage queued installs here.",
+                        "Segui avanzamento, velocità e tempo residuo su Steam. Gestisci le installazioni in coda.",
+                    )
+                    .to_string(),
                 ),
-                lang,
+                tactile_button(
+                    Some(icons::download_icon()),
+                    i18n::t(lang, "OPEN DOWNLOADS HUB", "APRI HUB DOWNLOAD"),
+                    BtnVariant::Primary,
+                    preset,
+                    Some(Message::OpenDownloads),
+                ),
             ),
         ),
         StudioItem::WallpaperQuality => stage_box(
@@ -6371,11 +7089,14 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                     .as_deref()
                     .unwrap_or("Controller");
                 match lang {
-                    Lang::En => format!("Detected: {dev} ({brand_lbl})"),
-                    Lang::It => format!("Rilevato: {dev} ({brand_lbl})"),
+                    Lang::En => format!("Detected: {dev} ({brand_lbl}) · Pad icons prioritized when connected. Pick PS5/Xbox/Nintendo to force."),
+                    Lang::It => format!("Rilevato: {dev} ({brand_lbl}) · Priorità icone pad quando connesso. Scegli PS5/Xbox/Nintendo per forzare."),
                 }
             } else {
-                format!("{brand_lbl}")
+                match lang {
+                    Lang::En => format!("{brand_lbl} · Pick PS5, Xbox, or Nintendo anytime to force controller icons."),
+                    Lang::It => format!("{brand_lbl} · Scegli PS5, Xbox o Nintendo per forzare le icone pad."),
+                }
             };
             stage_box(
                 app,
@@ -6398,7 +7119,7 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                                     Message::SetPromptOverride(PromptStyleOverride::Xbox),
                                 ),
                                 (
-                                    "PS".to_string(),
+                                    "PS5".to_string(),
                                     app.config.launch.prompt_override == PromptStyleOverride::PlayStation,
                                     Message::SetPromptOverride(PromptStyleOverride::PlayStation),
                                 ),
@@ -6697,15 +7418,27 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                     Some(
                         i18n::t(
                             lang,
-                            "Mutes Steam (localconfig.vdf backed up) and Xbox Game Bar achievement notifications to avoid overlaps.",
-                            "Disattiva le notifiche obiettivi di Steam (con backup automatico) e Xbox Game Bar per evitare sovrapposizioni.",
+                            "Mutes Steam (Notification_* + NotifyAchievement, backed up) and Xbox Game Bar. Restart Steam once so Steam reloads the setting.",
+                            "Disattiva le notifiche obiettivi di Steam (con backup automatico) e Xbox Game Bar. Riavvia Steam una volta per applicare subito.",
                         )
                         .to_string(),
                     ),
-                    toggle_switch(
-                        app.config.launch.ach_suppress_other_popups,
-                        Message::ToggleSuppressOtherPopups,
-                    ),
+                    row![
+                        tactile_button(
+                            None,
+                            i18n::t(lang, "APPLY & RESTART STEAM", "APPLICA E RIAVVIA STEAM"),
+                            BtnVariant::Normal,
+                            preset,
+                            Some(Message::RestartSteamAndApplySuppression),
+                        ),
+                        toggle_switch(
+                            app.config.launch.ach_suppress_other_popups,
+                            Message::ToggleSuppressOtherPopups,
+                        ),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .into(),
                 ),
                 stage_row_stacked(
                     app,
@@ -6905,6 +7638,49 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
             .spacing(12)
             .into(),
         ),
+        StudioItem::Troubleshooting=>stage_box(app,column![
+            text(crate::support::summary(app)).size(16).color(theme::TEXT_PRIMARY),
+            stage_row(app,0,i18n::t(lang,"Save this report","Salva questo rapporto"),None,
+                tactile_button(None,i18n::t(lang,"SAVE AS","SALVA CON NOME"),BtnVariant::Primary,preset,Some(Message::ExportSummary)))
+        ].spacing(18).into()),
+        #[cfg(feature="developer")]
+        StudioItem::Developer=>{
+            use crate::developer::Action;
+            let rows=column![
+                stage_row(
+                    app,
+                    0,
+                    i18n::t(lang,"Open Developer Tools","Apri strumenti sviluppatore"),
+                    Some("Ctrl+Shift+D".into()),
+                    tactile_button(None,i18n::t(lang,"OPEN","APRI"),BtnVariant::Primary,preset,Some(Message::Tools(Action::EnableAndOpen))),
+                ),
+                stage_row(
+                    app,
+                    1,
+                    i18n::t(lang,"Developer Mode","Modalità sviluppatore"),
+                    Some(i18n::t(lang,"Keep active for this session","Attiva per questa sessione").to_owned()),
+                    tactile_button(None,if app.tools.enabled{i18n::t(lang,"DISABLE","DISATTIVA")}else{i18n::t(lang,"ENABLE","ATTIVA")},BtnVariant::Normal,preset,Some(Message::Tools(Action::Enable))),
+                ),
+            ].spacing(16);
+            stage_box(app,rows.into())
+        }
+        #[cfg(not(feature="developer"))]
+        StudioItem::Developer=>{
+            let rows=column![stage_row(
+                app,
+                0,
+                i18n::t(lang,"Download Gameshelf-Developer.exe","Scarica Gameshelf-Developer.exe"),
+                Some(i18n::t(lang,"Ready-to-run build on GitHub Releases","Build pronta all'uso su GitHub Releases").to_owned()),
+                tactile_button(
+                    None,
+                    i18n::t(lang,"OPEN RELEASES","APRI RELEASES"),
+                    BtnVariant::Primary,
+                    preset,
+                    Some(Message::OpenFeedbackUrl("https://github.com/Fuocopi/Gameshelf/releases/latest".to_string())),
+                ),
+            )].spacing(16);
+            stage_box(app,rows.into())
+        }
         StudioItem::SetupAndBackup => stage_box(
             app,
             column![
@@ -6922,7 +7698,7 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                     ),
                     tactile_button(
                         Some(icons::sliders_icon("#ffffff")),
-                        i18n::t(lang, "Run Setup Wizard", "Avvia guida"),
+                        i18n::t(lang, "OPEN SETUP", "AVVIA GUIDA"),
                         BtnVariant::Primary,
                         preset,
                         Some(Message::OpenOnboarding),
@@ -6931,18 +7707,19 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                 stage_row(
                     app,
                     1,
-                    i18n::t(lang, "Portable Data Folder", "Cartella dati locale"),
-                    Some(
-                        i18n::t(
-                            lang,
-                            "Opens local covers, wallpapers, and config.json",
-                            "Apre copertine, sfondi salvati e config.json",
-                        )
-                        .to_string(),
-                    ),
+                    i18n::t(lang, "User Data Folder", "Cartella Dati Utente"),
+                    Some(format!(
+                        "{}{}",
+                        crate::storage::data_dir().to_string_lossy(),
+                        if crate::storage::is_portable_mode() {
+                            i18n::t(lang, " (Portable)", " (Portatile)")
+                        } else {
+                            ""
+                        }
+                    )),
                     tactile_button(
                         Some(icons::folder_icon()),
-                        i18n::t(lang, "Open Folder", "Apri cartella"),
+                        i18n::t(lang, "OPEN FOLDER", "APRI CARTELLA"),
                         BtnVariant::Normal,
                         preset,
                         Some(Message::OpenDataFolder),
@@ -6980,8 +7757,8 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                         tactile_button(
                             Some(icons::update_icon("#ffffff")),
                             &match lang {
-                                Lang::En => format!("Update to {}", upd.tag),
-                                Lang::It => format!("Aggiorna a {}", upd.tag),
+                                Lang::En => format!("UPDATE {}", upd.tag),
+                                Lang::It => format!("AGGIORNA {}", upd.tag),
                             },
                             BtnVariant::Primary,
                             preset,
@@ -6992,8 +7769,8 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                             app,
                             crate::state::SettingsActionId::CheckUpdates,
                             Some(icons::update_icon("#ffffff")),
-                            i18n::t(lang, "Check for Updates", "Cerca aggiornamenti"),
-                            i18n::t(lang, "Checking…", "Controllo…"),
+                            i18n::t(lang, "CHECK UPDATES", "CERCA AGGIORNAMENTI"),
+                            i18n::t(lang, "CHECKING…", "CONTROLLO…"),
                             BtnVariant::Normal,
                             preset,
                             Some(Message::CheckForUpdates),
@@ -7018,6 +7795,49 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
                         BtnVariant::Normal,
                         preset,
                         Some(Message::OpenPatchNotes),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    4,
+                    i18n::t(lang, "Rescan Library", "Scansiona libreria"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Refresh games across all enabled stores, local Steam cache, and emulators.",
+                            "Aggiorna i giochi da tutti gli store attivi, dalla cache Steam e dagli emulatori.",
+                        )
+                        .to_string(),
+                    ),
+                    action_tactile_button(
+                        app,
+                        crate::state::SettingsActionId::RescanLibrary,
+                        Some(icons::refresh_icon("#ffffff")),
+                        i18n::t(lang, "RESCAN LIBRARY", "SCANSIONA ORA"),
+                        i18n::t(lang, "Rescanning…", "Scansione…"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::RescanLibrary),
+                    ),
+                ),
+                stage_row(
+                    app,
+                    5,
+                    i18n::t(lang, "Uninstall Gameshelf", "Disinstalla Gameshelf"),
+                    Some(
+                        i18n::t(
+                            lang,
+                            "Cleanly removes Gameshelf.exe & shortcuts, with a choice to keep or delete GameshelfData.",
+                            "Rimuove Gameshelf.exe e collegamenti, scegliendo se mantenere o eliminare GameshelfData.",
+                        )
+                        .to_string(),
+                    ),
+                    tactile_button(
+                        Some(icons::power_icon("#ffb8c4")),
+                        i18n::t(lang, "UNINSTALL", "DISINSTALLA"),
+                        BtnVariant::Danger,
+                        preset,
+                        Some(Message::OpenUninstallModal),
                     ),
                 ),
             ]
@@ -7510,4 +8330,380 @@ fn view_stage(app: &GameshelfApp, item: StudioItem) -> Element<'_, Message> {
         stage_col = stage_col.push(prev);
     }
     stage_col.into()
+}
+
+fn render_inline_store_auth_dock<'a>(
+    app: &'a GameshelfApp,
+    provider: StoreAuthProvider,
+) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let preset = app.config.appearance.accent;
+    let pal = theme::palette(preset);
+    let mint = Color::from_rgb(0.663, 0.863, 0.800);
+    let amber = Color::from_rgb(0.992, 0.831, 0.302);
+
+    let store_name = match provider {
+        StoreAuthProvider::Steam => "STEAM",
+        StoreAuthProvider::Epic => "EPIC GAMES",
+        StoreAuthProvider::Gog => "GOG GALAXY",
+    };
+
+    let (strip_col, eyebrow, title, sub, actions_row): (Color, String, String, String, Element<'a, Message>) = match &app.store_auth_phase {
+        StoreAuthPhase::SigningIn => (
+            pal.accent_bright,
+            format!("{store_name} · {}", i18n::t(lang, "SIGN IN", "ACCESSO")),
+            i18n::t(
+                lang,
+                "Waiting for sign-in in the floating window…",
+                "In attesa di accesso nella finestra dedicata…",
+            )
+            .to_string(),
+            i18n::t(
+                lang,
+                "Settings stays open behind. Complete sign-in and Gameshelf links automatically.",
+                "Le Impostazioni restano aperte dietro. Completa l'accesso e collegheremo tutto in automatico.",
+            )
+            .to_string(),
+            {
+                let mut btns = row![tactile_button(
+                    None,
+                    i18n::t(lang, "REOPEN", "RIAPRI"),
+                    BtnVariant::Primary,
+                    preset,
+                    Some(Message::StartStoreWebAuth(provider)),
+                )];
+                if provider != StoreAuthProvider::Steam {
+                    btns = btns.push(tactile_button(
+                        None,
+                        i18n::t(lang, "MANUAL CODE", "CODICE MANUALE"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::ToggleStoreAuthManualFallback),
+                    ));
+                }
+                btns.push(tactile_button(
+                    None,
+                    i18n::t(lang, "CANCEL", "ANNULLA"),
+                    BtnVariant::Normal,
+                    preset,
+                    Some(Message::CloseStoreAuth),
+                ))
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+            }
+        ),
+        StoreAuthPhase::Syncing => (
+            pal.accent_bright,
+            format!("{store_name} · {}", i18n::t(lang, "SYNCING", "SINCRONIZZAZIONE")),
+            i18n::t(
+                lang,
+                "Account verified — fetching owned games…",
+                "Account verificato — scarico i giochi posseduti…",
+            )
+            .to_string(),
+            i18n::t(
+                lang,
+                "Pulling titles & artwork natively in Rust.",
+                "Importazione diretta di titoli e copertine.",
+            )
+            .to_string(),
+            tactile_button(
+                None,
+                i18n::t(lang, "HIDE", "NASCONDI"),
+                BtnVariant::Normal,
+                preset,
+                Some(Message::CloseStoreAuth),
+            ),
+        ),
+        StoreAuthPhase::Done { count } => (
+            mint,
+            format!("{store_name} · {}", i18n::t(lang, "CONNECTED", "COLLEGATO")),
+            match lang {
+                Lang::En => format!("Account linked — {count} owned titles synced"),
+                Lang::It => format!("Account collegato — {count} titoli sincronizzati"),
+            },
+            i18n::t(
+                lang,
+                "Owned installed and uninstalled games now appear across your library.",
+                "I giochi posseduti (installati e non) sono ora visibili in libreria.",
+            )
+            .to_string(),
+            tactile_button(
+                None,
+                i18n::t(lang, "DONE", "FATTO"),
+                BtnVariant::Primary,
+                preset,
+                Some(Message::CloseStoreAuth),
+            ),
+        ),
+        StoreAuthPhase::AccountMenu => {
+            let count = match provider {
+                StoreAuthProvider::Epic => app.epic_owned_count,
+                StoreAuthProvider::Gog => app.gog_owned_count,
+                StoreAuthProvider::Steam => app.steam_owned_count,
+            };
+            let sync_msg = match provider {
+                StoreAuthProvider::Epic => Message::ConnectEpicLegendary,
+                StoreAuthProvider::Gog => Message::SyncGogLibrary,
+                StoreAuthProvider::Steam => Message::StartStoreWebAuth(StoreAuthProvider::Steam),
+            };
+            (
+                mint,
+                format!("{store_name} · {}", i18n::t(lang, "CONNECTED", "COLLEGATO")),
+                match lang {
+                    Lang::En => format!("Linked ({count} owned titles)"),
+                    Lang::It => format!("Collegato ({count} titoli posseduti)"),
+                },
+                i18n::t(
+                    lang,
+                    "Refresh your owned library, switch account, or unlink.",
+                    "Aggiorna la libreria posseduta, cambia account o scollega.",
+                )
+                .to_string(),
+                row![
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "SYNC NOW", "SINCRONIZZA"),
+                        BtnVariant::Primary,
+                        preset,
+                        Some(sync_msg),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "SIGN IN AGAIN", "CAMBIA ACCOUNT"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::StartStoreWebAuth(provider)),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "DISCONNECT", "SCOLLEGA"),
+                        BtnVariant::Danger,
+                        preset,
+                        Some(Message::UnlinkStoreAccount(provider)),
+                    ),
+                    tactile_button(
+                        None,
+                        i18n::t(lang, "CLOSE", "CHIUDI"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::CloseStoreAuth),
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
+            )
+        }
+        StoreAuthPhase::Error(err_msg) => (
+            amber,
+            format!("{store_name} · {}", i18n::t(lang, "ACTION NEEDED", "ATTENZIONE")),
+            i18n::t(
+                lang,
+                "Sign-in interrupted before completing",
+                "Accesso interrotto prima del completamento",
+            )
+            .to_string(),
+            err_msg.clone(),
+            {
+                let mut btns = row![tactile_button(
+                    None,
+                    i18n::t(lang, "RETRY", "RIPROVA"),
+                    BtnVariant::Primary,
+                    preset,
+                    Some(Message::StartStoreWebAuth(provider)),
+                )];
+                if provider != StoreAuthProvider::Steam {
+                    btns = btns.push(tactile_button(
+                        None,
+                        i18n::t(lang, "MANUAL CODE", "CODICE MANUALE"),
+                        BtnVariant::Normal,
+                        preset,
+                        Some(Message::ToggleStoreAuthManualFallback),
+                    ));
+                }
+                btns.push(tactile_button(
+                    None,
+                    i18n::t(lang, "CLOSE", "CHIUDI"),
+                    BtnVariant::Normal,
+                    preset,
+                    Some(Message::CloseStoreAuth),
+                ))
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+            }
+        ),
+    };
+
+    let mut inner = column![row![
+        column![
+            text(eyebrow).size(10.5).font(theme::font_bold()).color(strip_col),
+            text(title).size(15.5).font(theme::font_bold()).color(Color::WHITE),
+            text(sub).size(12.5).color(theme::TEXT_MUTED),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        actions_row,
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center)]
+    .spacing(10);
+
+    if app.store_auth_show_manual {
+        let placeholder = match provider {
+            StoreAuthProvider::Steam => i18n::t(
+                lang,
+                "Paste Steam Web API key (32 chars) or games JSON…",
+                "Incolla chiave Steam Web API (32 caratteri)…",
+            ),
+            StoreAuthProvider::Epic => i18n::t(
+                lang,
+                "Paste authorizationCode or Epic redirect JSON…",
+                "Incolla authorizationCode o JSON Epic…",
+            ),
+            StoreAuthProvider::Gog => i18n::t(
+                lang,
+                "Paste GOG redirect URL or ?code=…",
+                "Incolla URL di ritorno GOG o codice…",
+            ),
+        };
+        inner = inner.push(
+            row![
+                text_input(placeholder, &app.store_auth_code).secure(true)
+                    .on_input(Message::StoreAuthCodeChanged)
+                    .on_submit(Message::SubmitStoreAuth)
+                    .padding([9, 12])
+                    .size(13)
+                    .style(move |_, st| theme::purple_text_input_style(
+                        preset,
+                        matches!(st, text_input::Status::Focused { .. })
+                    ))
+                    .width(Length::Fill),
+                tactile_button(
+                    None,
+                    i18n::t(lang, "SUBMIT", "INVIA"),
+                    BtnVariant::Primary,
+                    preset,
+                    Some(Message::SubmitStoreAuth),
+                ),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    container(
+        row![
+            container(Space::with_width(4).height(64)).style(move |_| container::Style {
+                background: Some(Background::Color(strip_col)),
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            container(inner).width(Length::Fill).padding([14, 16]),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.082, 0.062, 0.129))),
+        border: Border {
+            radius: 13.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn simple_launcher_badge(
+    app: &GameshelfApp,
+    enabled: bool,
+    source: crate::model::GameSource,
+    lang: Lang,
+) -> String {
+    if !enabled {
+        return i18n::t(lang, "Off", "Disattivo").to_string();
+    }
+    let count = app
+        .games
+        .iter()
+        .filter(|g| g.source == source && !app.config.ui.hidden.contains(&g.id))
+        .count();
+    if count > 0 {
+        format!("{count} {}", i18n::t(lang, "games", "giochi"))
+    } else {
+        i18n::t(lang, "On", "Attivo").to_string()
+    }
+}
+
+fn render_simple_launcher_stage<'a>(
+    app: &'a GameshelfApp,
+    source: crate::model::GameSource,
+    title_en: &'static str,
+    title_it: &'static str,
+    sub_en: &'static str,
+    sub_it: &'static str,
+    enabled: bool,
+) -> Element<'a, Message> {
+    let lang = app.config.language;
+    let preset = app.config.appearance.accent;
+    let count = app
+        .games
+        .iter()
+        .filter(|g| g.source == source && !app.config.ui.hidden.contains(&g.id))
+        .count();
+    let status_sub = if !enabled {
+        i18n::t(lang, "Disabled", "Disattivo").to_string()
+    } else if count > 0 {
+        match lang {
+            Lang::En => format!("{count} installed games detected · {sub_en}"),
+            Lang::It => format!("{count} giochi installati rilevati · {sub_it}"),
+        }
+    } else {
+        i18n::t(lang, sub_en, sub_it).to_string()
+    };
+
+    stage_box(
+        app,
+        column![
+            stage_row(
+                app,
+                0,
+                i18n::t(lang, title_en, title_it),
+                Some(status_sub),
+                toggle_switch(enabled, Message::ToggleStore(source, !enabled)),
+            ),
+            stage_row(
+                app,
+                1,
+                i18n::t(lang, "Rescan Library", "Scansiona libreria"),
+                Some(
+                    i18n::t(
+                        lang,
+                        "Refresh installed games from this launcher right now.",
+                        "Aggiorna subito i giochi installati da questo launcher.",
+                    )
+                    .to_string(),
+                ),
+                action_tactile_button(
+                    app,
+                    crate::state::SettingsActionId::RescanLibrary,
+                    Some(icons::refresh_icon("#ffffff")),
+                    i18n::t(lang, "RESCAN LIBRARY", "SCANSIONA ORA"),
+                    i18n::t(lang, "Rescanning…", "Scansione…"),
+                    BtnVariant::Normal,
+                    preset,
+                    Some(Message::RescanLibrary),
+                ),
+            ),
+        ]
+        .spacing(12)
+        .into(),
+    )
 }

@@ -1,15 +1,25 @@
-use crate::model::{AppConfig, CachedGameMeta, Game, GameInfo, HistoryEntry, KnownOwnedGame, Lang};
+use crate::model::{AppConfig, CachedGameMeta, Game, GameInfo, GameSource, HistoryEntry, KnownOwnedGame, Lang};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
+static PORTABLE_MODE: OnceLock<bool> = OnceLock::new();
+static RESOLVED_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-pub fn data_dir() -> PathBuf {
+pub fn is_portable_mode() -> bool {
+    *PORTABLE_MODE.get().unwrap_or(&false)
+}
+
+fn local_appdata_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|v| PathBuf::from(v).join("GameshelfData"))
+}
+
+fn portable_data_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let candidate = dir.join("data");
@@ -22,6 +32,7 @@ pub fn data_dir() -> PathBuf {
                     return root_data;
                 }
             }
+            return dir.join("data");
         }
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -30,7 +41,156 @@ pub fn data_dir() -> PathBuf {
     cwd_data
 }
 
+fn find_legacy_data_dir() -> Option<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return None;
+    };
+    let dir = exe.parent()?;
+    let mut candidates = vec![dir.join("data")];
+    if let Some(root) = dir.parent().and_then(|p| p.parent()) {
+        candidates.push(root.join("data"));
+    }
+    for cand in candidates {
+        if cand.is_dir() {
+            if let Ok(mut rd) = fs::read_dir(&cand) {
+                if rd.next().is_some() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.0} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn rewrite_data_dir_paths(raw: &str, old_dir: &Path, new_dir: &Path) -> String {
+    let old_s = old_dir.to_string_lossy();
+    let new_s = new_dir.to_string_lossy();
+    let old_escaped = old_s.replace('\\', "\\\\");
+    let new_escaped = new_s.replace('\\', "\\\\");
+    let step1 = raw.replace(old_escaped.as_str(), new_escaped.as_str());
+    step1.replace(old_s.as_ref(), new_s.as_ref())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    fs::create_dir_all(dst)?;
+    let mut count = 0usize;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            count += copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+pub fn init_data_dir(portable_flag: bool) -> Option<String> {
+    let marker = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|p| p.join("portable.txt").is_file()))
+        .unwrap_or(false);
+    let portable = portable_flag || marker;
+    let _ = PORTABLE_MODE.set(portable);
+
+    if portable || cfg!(test) {
+        let p = portable_data_dir();
+        let _ = fs::create_dir_all(&p);
+        let _ = RESOLVED_DATA_DIR.set(p);
+        return None;
+    }
+
+    let target = local_appdata_data_dir().unwrap_or_else(portable_data_dir);
+    let _ = fs::create_dir_all(&target);
+    let _ = RESOLVED_DATA_DIR.set(target.clone());
+
+    if !target.join("config.json").is_file() {
+        if let Some(legacy) = find_legacy_data_dir() {
+            if legacy != target {
+                if let Ok(copied) = copy_dir_recursive(&legacy, &target) {
+                    if copied > 0 {
+                        for fname in ["config.json", "known-owned.json"] {
+                            let fpath = target.join(fname);
+                            if let Ok(raw) = fs::read_to_string(&fpath) {
+                                let rewritten = rewrite_data_dir_paths(&raw, &legacy, &target);
+                                if rewritten != raw {
+                                    let _ = atomic_write_bytes(&fpath, rewritten.as_bytes());
+                                }
+                            }
+                        }
+                        let backup_base = legacy.with_file_name("data.old");
+                        let backup_path = if backup_base.exists() {
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            legacy.with_file_name(format!("data.old.{ts}"))
+                        } else {
+                            backup_base
+                        };
+                        let _ = fs::rename(&legacy, &backup_path);
+                        return Some(format!(
+                            "Migrated {copied} files to GameshelfData (backup saved as data.old)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Some(p) = RESOLVED_DATA_DIR.get() {
+        return p.clone();
+    }
+    if cfg!(test) {
+        return portable_data_dir();
+    }
+    let p = local_appdata_data_dir().unwrap_or_else(portable_data_dir);
+    let _ = fs::create_dir_all(&p);
+    p
+}
+
 pub fn log_line(msg: &str) {
+    let msg = crate::privacy::diagnostic(msg);
     let _guard = LOG_LOCK.lock();
     let path = data_dir().join("gameshelf.log");
     let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f");
@@ -51,22 +211,39 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .unwrap_or(0)
     ));
     fs::write(&tmp, bytes)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path)
+    // Windows rename replaces the destination atomically. Keep the original on error.
+    let result = fs::rename(&tmp, path);
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result
 }
 
 pub fn config_exists() -> bool {
     data_dir().join("config.json").is_file()
 }
 
+static SETTINGS_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn settings_locked() -> bool {
+    SETTINGS_LOCKED.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub fn load_config() -> AppConfig {
     let path = data_dir().join("config.json");
-    if let Ok(raw) = fs::read_to_string(&path) {
+    let raw = fs::read_to_string(&path);
+    if raw.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+        SETTINGS_LOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Ok(raw) = raw {
         if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
             return cfg;
         }
+        // Keep local shelves available if DPAPI cannot decrypt a moved profile.
+        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+            for path in ["/steam/webApiKey","/stores/xboxOpenxblKey","/emulators/retroachievementsApiKey","/wallpaperSearch/steamgriddbApiKey","/ui/githubToken"] {
+                if let Some(value) = doc.pointer_mut(path) { *value = "".into(); }
+            }
+            SETTINGS_LOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+            return serde_json::from_value(doc).unwrap_or_default();
+        }
+        SETTINGS_LOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     AppConfig::default()
 }
@@ -80,6 +257,7 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     #[cfg(not(test))]
     {
         let path = data_dir().join("config.json");
+        if settings_locked() { return Err("Settings are read-only on this Windows profile.".into()); }
         let json = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
         atomic_write_bytes(&path, &json).map_err(|e| e.to_string())
     }
@@ -354,6 +532,8 @@ pub fn merge_known_owned_with_scan(scanned: &mut Vec<Game>, removed_known_games:
         known.insert(
             g.id.clone(),
             KnownOwnedGame {
+                past_dlc: crate::scanners::dlc::remember(&g.info,prev.map(|p|p.past_dlc.as_slice()).unwrap_or_default()),
+                rom_bytes: (g.source==GameSource::Emulator && g.size_bytes>0).then_some(g.size_bytes),
                 id: g.id.clone(),
                 appid: g.appid.clone(),
                 title: g.title.clone(),
@@ -361,7 +541,7 @@ pub fn merge_known_owned_with_scan(scanned: &mut Vec<Game>, removed_known_games:
                 install_dir: g.install_dir.clone(),
                 exe_path: g.exe_path.clone(),
                 launch_args: g.launch_args.clone(),
-                console_id: prev.and_then(|p| p.console_id.clone()),
+                console_id: if g.source==GameSource::Emulator {Some(g.shelf_id.clone())} else {prev.and_then(|p|p.console_id.clone())},
                 emulator_id: prev.and_then(|p| p.emulator_id.clone()),
                 cover_path,
                 cover_url,
@@ -373,28 +553,17 @@ pub fn merge_known_owned_with_scan(scanned: &mut Vec<Game>, removed_known_games:
         );
     }
 
-    // Purge explicitly forgotten uninstalled entries unless currently installed.
-    known.retain(|id, _| {
-        let is_installed_now = scanned.iter().any(|g| &g.id == id && g.installed);
-        is_installed_now || !removed_known_games.iter().any(|r| r == id)
-    });
-
-    // Re-add any remembered owned game absent from the live scan as uninstalled.
-    let existing_ids: std::collections::HashSet<String> =
-        scanned.iter().map(|g| g.id.clone()).collect();
+    // Resolve each previous identity once, including large offline libraries.
+    let positions: std::collections::HashMap<_,_> = scanned.iter().enumerate()
+        .map(|(i,g)|(g.id.clone(), i)).collect();
+    let removed: std::collections::HashSet<_> = removed_known_games.iter().collect();
+    known.retain(|id, _| !removed.contains(id) || positions.get(id).is_some_and(|&i| scanned[i].installed));
     for entry in known.values() {
-        if let Some(pos) = scanned.iter().position(|g| g.id == entry.id) {
-            if !scanned[pos].installed {
-                if scanned[pos].cover_path.is_none() {
-                    scanned[pos].cover_path = entry.cover_path.clone();
-                }
-                if scanned[pos].hero_path.is_none() {
-                    scanned[pos].hero_path = entry.hero_path.clone();
-                }
-            }
-            continue;
-        }
-        if existing_ids.contains(&entry.id) {
+        if let Some(&pos) = positions.get(&entry.id) {
+            let game = &mut scanned[pos];
+            crate::scanners::dlc::restore(&mut game.info,&entry.past_dlc);
+            if game.cover_path.is_none() { game.cover_path=entry.cover_path.clone(); }
+            if game.hero_path.is_none() { game.hero_path=entry.hero_path.clone(); }
             continue;
         }
         scanned.push(Game {
@@ -414,9 +583,42 @@ pub fn merge_known_owned_with_scan(scanned: &mut Vec<Game>, removed_known_games:
             cover_url: entry.cover_url.clone(),
             hero_path: entry.hero_path.clone(),
             hero_url: entry.hero_url.clone(),
-            info: GameInfo::default(),
+            info: {
+                let mut info=GameInfo::default();
+                crate::scanners::dlc::restore(&mut info,&entry.past_dlc);
+                info
+            },
         });
     }
 
     save_known_owned(&known);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_data_dir_paths_updates_plain_and_json_escaped() {
+        let old = Path::new(r"C:\Games\Gameshelf\data");
+        let new = Path::new(r"C:\Users\Nic\AppData\Local\GameshelfData");
+        let sample = r#"{"cover":"C:\\Games\\Gameshelf\\data\\pc-covers\\elden.jpg","raw":"C:\Games\Gameshelf\data\wp.png"}"#;
+        let out = rewrite_data_dir_paths(sample, old, new);
+        assert!(out.contains(r"C:\\Users\\Nic\\AppData\\Local\\GameshelfData\\pc-covers\\elden.jpg"));
+        assert!(out.contains(r"C:\Users\Nic\AppData\Local\GameshelfData\wp.png"));
+        assert!(!out.contains(r"C:\Games\Gameshelf\data"));
+    }
+
+    #[test]
+    fn format_bytes_formats_kb_mb_gb() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5 MB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
+    }
+}
+
+#[cfg(test)]
+pub fn set_audit_profile(dir: PathBuf) {
+    RESOLVED_DATA_DIR.set(dir).unwrap();
 }

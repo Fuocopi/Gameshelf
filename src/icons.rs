@@ -33,9 +33,13 @@ pub fn download_icon() -> svg::Handle {
 }
 
 pub fn search_icon() -> svg::Handle {
-    svg::Handle::from_memory(
-        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#e4d9ee" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>"##,
-    )
+    search_icon_col("#e4d9ee")
+}
+
+pub fn search_icon_col(hex: &str) -> svg::Handle {
+    svg::Handle::from_memory(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>"##,
+    ).into_bytes())
 }
 
 pub fn view_toggle_icon() -> svg::Handle {
@@ -342,6 +346,13 @@ pub fn update_icon(hex: &str) -> svg::Handle {
 pub fn pin_icon(hex: &str) -> svg::Handle {
     let xml = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3-1-6z"/></svg>"##
+    );
+    svg::Handle::from_memory(xml.into_bytes())
+}
+
+pub fn dlc_box_icon(hex: &str) -> svg::Handle {
+    let xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{hex}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>"##
     );
     svg::Handle::from_memory(xml.into_bytes())
 }

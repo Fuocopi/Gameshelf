@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Media::Audio::{
     waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
-    CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_FORMAT_PCM, WAVE_MAPPER, WHDR_DONE,
+    CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVERR_STILLPLAYING,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -349,12 +349,13 @@ fn spawn_audio_worker() -> AudioController {
             for i in 0..3 {
                 hdrs[i].lpData = bufs[i].as_mut_ptr() as *mut u8;
                 hdrs[i].dwBufferLength = (BLOCK_FRAMES * 4) as u32;
-                hdrs[i].dwFlags = WHDR_DONE;
+
             }
 
             let mut reverb = PlateReverb::new();
             let (lock, cvar) = &*pair_bg;
             let mut cur_buf = 0usize;
+            let mut prepared = [false; 3];
 
             loop {
                 {
@@ -364,19 +365,23 @@ fn spawn_audio_worker() -> AudioController {
                     }
                 }
 
-                // Wait if this ring buffer slot is still playing
-                while (hdrs[cur_buf].dwFlags & WHDR_DONE) == 0
-                    && hdrs[cur_buf].dwFlags != 0
-                {
-                    std::thread::sleep(Duration::from_millis(4));
-                }
-                if hdrs[cur_buf].dwFlags != 0 {
-                    unsafe {
-                        waveOutUnprepareHeader(
-                            hwo,
-                            &mut hdrs[cur_buf],
-                            std::mem::size_of::<WAVEHDR>() as u32,
-                        );
+                // Ask the driver before reusing a buffer. Reading dwFlags in a
+                // tight loop can reuse a stale value while WinMM owns the header.
+                if prepared[cur_buf] {
+                    loop {
+                        let status = unsafe {
+                            waveOutUnprepareHeader(
+                                hwo, std::ptr::addr_of_mut!(hdrs[cur_buf]),
+                                std::mem::size_of::<WAVEHDR>() as u32,
+                            )
+                        };
+                        if status == 0 { break; }
+                        if status != WAVERR_STILLPLAYING {
+                            // Fail closed without freeing buffers still held by WinMM.
+                            unsafe { windows_sys::Win32::Media::Audio::waveOutReset(hwo); }
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(4));
                     }
                 }
 
@@ -419,11 +424,15 @@ fn spawn_audio_worker() -> AudioController {
 
                 hdrs[cur_buf].dwFlags = 0;
                 unsafe {
-                    waveOutPrepareHeader(
+                    prepared[cur_buf] = waveOutPrepareHeader(
                         hwo,
                         &mut hdrs[cur_buf],
                         std::mem::size_of::<WAVEHDR>() as u32,
-                    );
+                    ) == 0;
+                    if !prepared[cur_buf] {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
                     waveOutWrite(
                         hwo,
                         &mut hdrs[cur_buf],

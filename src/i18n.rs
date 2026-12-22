@@ -15,6 +15,7 @@ pub struct Prompts {
     pub l3: &'static str,
     pub r3: &'static str,
     pub l3_r3: &'static str,
+    pub downloads: &'static str,
 }
 
 pub fn prompts(brand: ControllerBrand) -> Prompts {
@@ -35,6 +36,7 @@ pub fn prompts_for(brand: ControllerBrand, nintendo_swap_ab: bool) -> Prompts {
             l3: "L3",
             r3: "R3",
             l3_r3: "L3+R3",
+            downloads: "L2",
         },
         ControllerBrand::Nintendo => Prompts {
             confirm: if nintendo_swap_ab { "A" } else { "B" },
@@ -48,6 +50,7 @@ pub fn prompts_for(brand: ControllerBrand, nintendo_swap_ab: bool) -> Prompts {
             l3: "LS",
             r3: "RS",
             l3_r3: "LS+RS",
+            downloads: "ZL",
         },
         ControllerBrand::KeyboardMouse => Prompts {
             confirm: "Enter",
@@ -61,6 +64,7 @@ pub fn prompts_for(brand: ControllerBrand, nintendo_swap_ab: bool) -> Prompts {
             l3: "F2",
             r3: "F1",
             l3_r3: "L3+R3",
+            downloads: "F3",
         },
         ControllerBrand::Xbox | ControllerBrand::Generic => Prompts {
             confirm: "A",
@@ -74,6 +78,7 @@ pub fn prompts_for(brand: ControllerBrand, nintendo_swap_ab: bool) -> Prompts {
             l3: "L3",
             r3: "R3",
             l3_r3: "L3+R3",
+            downloads: "LT",
         },
     }
 }
@@ -93,6 +98,12 @@ pub fn source_label(lang: Lang, src: GameSource) -> &'static str {
         GameSource::Ubisoft => "Ubisoft",
         GameSource::Ea => "EA App",
         GameSource::Xbox => "Xbox",
+        GameSource::Minecraft => "Minecraft",
+        GameSource::Rockstar => "Rockstar Games",
+        GameSource::BattleNet => "Battle.net",
+        GameSource::Riot => "Riot Client",
+        GameSource::HoyoPlay => "HoYoPlay",
+        GameSource::Itch => "itch.io",
         GameSource::Custom => t(lang, "Switch / Custom", "Switch / Personalizzato"),
         GameSource::Emulator => t(lang, "Emulator", "Emulatore"),
     }

@@ -821,3 +821,154 @@ impl<Message> canvas::Program<Message> for LaunchPulseBar {
         vec![frame.into_geometry()]
     }
 }
+
+/// Builds a pill segment with strictly positive arc radii only on requested ends.
+/// Avoids iced_graphics 0.13's `Path::rounded_rectangle` bug where `0.0` corner radii
+/// generate degenerate lyon arcs that tessellate across neighboring text.
+fn pill_segment(x: f32, y: f32, w: f32, h: f32, round_left: bool, round_right: bool) -> Path {
+    if w <= 0.1 || h <= 0.1 {
+        return Path::new(|_| {});
+    }
+    let r = (h * 0.5).min(w * 0.5);
+    match (round_left, round_right) {
+        (true, true) => {
+            Path::rounded_rectangle(Point::new(x, y), iced::Size::new(w, h), r.into())
+        }
+        (false, false) => Path::rectangle(Point::new(x, y), iced::Size::new(w, h)),
+        (true, false) => Path::new(|b| {
+            b.move_to(Point::new(x + r, y));
+            b.line_to(Point::new(x + w, y));
+            b.line_to(Point::new(x + w, y + h));
+            b.line_to(Point::new(x + r, y + h));
+            b.arc_to(Point::new(x, y + h), Point::new(x, y + h - r), r);
+            b.line_to(Point::new(x, y + r));
+            b.arc_to(Point::new(x, y), Point::new(x + r, y), r);
+            b.close();
+        }),
+        (false, true) => Path::new(|b| {
+            b.move_to(Point::new(x, y));
+            b.line_to(Point::new(x + w - r, y));
+            b.arc_to(Point::new(x + w, y), Point::new(x + w, y + r), r);
+            b.line_to(Point::new(x + w, y + h - r));
+            b.arc_to(Point::new(x + w, y + h), Point::new(x + w - r, y + h), r);
+            b.line_to(Point::new(x, y + h));
+            b.close();
+        }),
+    }
+}
+
+/// S2 — Breathing Aurora Glow + subtle internal capacity ticks pill bar.
+/// Uses clean positive-radius pill geometry on both ends and NO vertical divider line.
+pub struct StorageAllocationBar {
+    pub used_ratio: f32,
+    pub alloc_ratio: f32,
+    pub phase: f32,
+    pub preset: AccentPreset,
+}
+
+impl<Message> canvas::Program<Message> for StorageAllocationBar {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        if bounds.width <= 4.0 || bounds.height <= 4.0 {
+            return vec![frame.into_geometry()];
+        }
+
+        let h = bounds.height.min(20.0);
+        let y = (bounds.height - h) * 0.5;
+        let r = h * 0.5;
+
+        // Outer pill track + subtle border
+        let track = Path::rounded_rectangle(
+            Point::new(0.0, y),
+            iced::Size::new(bounds.width, h),
+            r.into(),
+        );
+        frame.fill(&track, Color::from_rgba(0.055, 0.043, 0.086, 0.85));
+        frame.stroke(
+            &track,
+            canvas::Stroke::default()
+                .with_width(1.0)
+                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.16)),
+        );
+
+        let ix = 1.0;
+        let iy = y + 1.0;
+        let iw = (bounds.width - 2.0).max(0.0);
+        let ih = (h - 2.0).max(0.0);
+
+        let used_clamped = self.used_ratio.clamp(0.0, 1.0);
+        let alloc_clamped = self.alloc_ratio.clamp(0.0, 1.0 - used_clamped);
+        let mut alloc_w = iw * alloc_clamped;
+        if self.alloc_ratio > 0.0005 && iw > 0.0 {
+            alloc_w = alloc_w.max(ih.min(iw));
+        }
+        let used_w = (iw * used_clamped).min((iw - alloc_w).max(0.0));
+
+        // Currently used space (twilight purple, truly rounded left cap only)
+        if used_w > 0.5 {
+            let round_right = alloc_w <= 0.5 && used_w >= iw - 1.0;
+            let used_path = pill_segment(ix, iy, used_w, ih, true, round_right);
+            frame.fill(&used_path, Color::from_rgb(0.208, 0.169, 0.290));
+        }
+
+        // New game allocation slice (breathing themed aurora gradient, NO vertical separator line)
+        if alloc_w > 0.5 {
+            let pal = palette(self.preset);
+            let breath = 0.5 + 0.5 * (self.phase * std::f32::consts::TAU).sin();
+            let boost = 0.94 + 0.16 * breath;
+            let brighten = |c: Color, lift: f32| {
+                Color::from_rgba(
+                    (c.r * boost + lift).clamp(0.0, 1.0),
+                    (c.g * boost + lift).clamp(0.0, 1.0),
+                    (c.b * boost + lift).clamp(0.0, 1.0),
+                    1.0,
+                )
+            };
+
+            let ax0 = ix + used_w;
+            let ax1 = (ax0 + alloc_w).min(ix + iw);
+            let aw = (ax1 - ax0).max(0.0);
+            let round_left = used_w < 1.0;
+            let alloc_path = pill_segment(ax0, iy, aw, ih, round_left, true);
+
+            let grad = gradient::Linear::new(Point::new(ax0, iy), Point::new(ax1, iy))
+                .add_stop(0.0, brighten(pal.accent, 0.0))
+                .add_stop(0.55, brighten(pal.accent_bright, 0.03 * breath))
+                .add_stop(1.0, brighten(Color::from_rgb(0.882, 0.769, 1.0), 0.05 * breath));
+            frame.fill(&alloc_path, grad);
+
+            // Soft luminous aurora glow at the leading (right) rounded edge
+            let glow_w = aw.min(28.0);
+            if glow_w > 2.0 {
+                let gx0 = ax1 - glow_w;
+                let glow_round_left = round_left && gx0 <= ax0 + 0.5;
+                let glow_path = pill_segment(gx0, iy, glow_w, ih, glow_round_left, true);
+                let glow_grad = gradient::Linear::new(Point::new(gx0, iy), Point::new(ax1, iy))
+                    .add_stop(0.0, Color::from_rgba(1.0, 1.0, 1.0, 0.0))
+                    .add_stop(1.0, Color::from_rgba(1.0, 1.0, 1.0, 0.24 + 0.30 * breath));
+                frame.fill(&glow_path, glow_grad);
+            }
+        }
+
+        // Subtle internal 25% / 50% / 75% capacity tick marks (no axis labels below)
+        for frac in [0.25_f32, 0.50, 0.75] {
+            let tx = (bounds.width * frac).round();
+            let tick = Path::rectangle(
+                Point::new(tx, y + 3.0),
+                iced::Size::new(1.0, (h - 6.0).max(0.0)),
+            );
+            frame.fill(&tick, Color::from_rgba(1.0, 1.0, 1.0, 0.13));
+        }
+
+        vec![frame.into_geometry()]
+    }
+}

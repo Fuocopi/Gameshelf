@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs;
 use std::io::Write;
@@ -16,6 +17,7 @@ pub struct ReleaseInfo {
     pub html_url: String,
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
+    pub digest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,8 +33,6 @@ struct GhRelease {
     #[serde(default)]
     body: String,
     #[serde(default)]
-    html_url: String,
-    #[serde(default)]
     assets: Vec<GhAsset>,
 }
 
@@ -40,6 +40,8 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
     size: u64,
 }
 
@@ -133,7 +135,7 @@ pub fn cleanup_old_exe_on_startup() {
 }
 
 pub async fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::Client::builder("github")
         .user_agent(format!("Gameshelf/{APP_VERSION}"))
         .timeout(Duration::from_secs(10))
         .build()
@@ -147,40 +149,113 @@ pub async fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
     if !is_newer_version(APP_VERSION, &rel.tag_name) {
         return Ok(None);
     }
-    let exe_asset = rel
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("gameshelf.exe"))
-        .or_else(|| {
-            rel.assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        });
+    let exe_asset = rel.assets.iter().find(|asset| {
+        asset.name.eq_ignore_ascii_case("gameshelf.exe")
+            && trusted_release(
+                &rel.tag_name,
+                &asset.browser_download_url,
+                asset.size,
+                asset.digest.as_deref(),
+            )
+            .is_some()
+    });
     Ok(Some(ReleaseInfo {
         version: rel.tag_name.trim_start_matches(['v', 'V']).to_string(),
         tag: rel.tag_name,
         notes: rel.body,
-        html_url: if rel.html_url.is_empty() {
-            format!("https://github.com/{GITHUB_REPO}/releases/latest")
-        } else {
-            rel.html_url
-        },
+        html_url: format!("https://github.com/{GITHUB_REPO}/releases/latest"),
         asset_url: exe_asset.map(|a| a.browser_download_url.clone()),
         asset_size: exe_asset.map(|a| a.size),
+        digest: exe_asset.and_then(|a| a.digest.clone()),
     }))
 }
 
-pub async fn download_and_apply_update<F: FnMut(UpdateProgress)>(asset_url: String, mut emit: F) {
-    let Ok(cur_exe) = std::env::current_exe() else {
-        emit(UpdateProgress::Failed("Could not locate running executable.".to_string()));
+pub(crate) fn trusted_release(tag: &str, url: &str, size: u64, digest: Option<&str>) -> Option<[u8; 32]> {
+    if !(500_000..=128 * 1024 * 1024).contains(&size)
+        || tag.is_empty()
+        || tag.len() > 96
+        || !tag
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        || matches!(tag, "." | "..")
+    {
+        return None;
+    }
+    let path = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/");
+    if !url
+        .strip_prefix(&path)?
+        .eq_ignore_ascii_case("gameshelf.exe")
+    {
+        return None;
+    }
+    hex::decode(digest?.strip_prefix("sha256:")?)
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+// This is the only route from downloaded bytes to executable replacement.
+// Staging reads back the file, so an incomplete write cannot pass.
+fn with_verified_update<T>(
+    release: &ReleaseInfo,
+    bytes: &[u8],
+    run: impl FnOnce() -> T,
+) -> Option<T> {
+    let size = release.asset_size?;
+    let expected = trusted_release(
+        &release.tag,
+        release.asset_url.as_deref()?,
+        size,
+        release.digest.as_deref(),
+    )?;
+    if bytes.len() as u64 != size
+        || !bytes.starts_with(b"MZ")
+        || Sha256::digest(bytes)[..] != expected
+    {
+        return None;
+    }
+    Some(run())
+}
+
+pub async fn download_and_apply_update<F: FnMut(UpdateProgress)>(
+    release: ReleaseInfo,
+    mut emit: F,
+) {
+    let Some(asset_url) = release.asset_url.as_deref() else {
         return;
     };
-    if cur_exe.to_string_lossy().to_ascii_lowercase().contains("\\deps\\") {
-        emit(UpdateProgress::Failed("Self-update disabled in test binaries.".to_string()));
+    let total_hint = release.asset_size.unwrap_or_default();
+    if trusted_release(
+        &release.tag,
+        asset_url,
+        total_hint,
+        release.digest.as_deref(),
+    )
+    .is_none()
+    {
+        emit(UpdateProgress::Failed(
+            "Unverified release metadata.".into(),
+        ));
+        return;
+    }
+    let Ok(cur_exe) = std::env::current_exe() else {
+        emit(UpdateProgress::Failed(
+            "Could not locate running executable.".to_string(),
+        ));
+        return;
+    };
+    if cur_exe
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("\\deps\\")
+    {
+        emit(UpdateProgress::Failed(
+            "Self-update disabled in test binaries.".to_string(),
+        ));
         return;
     }
 
-    let client = match reqwest::Client::builder()
+    let client = match crate::net::Client::builder("github")
         .user_agent(format!("Gameshelf/{APP_VERSION}"))
         .timeout(Duration::from_secs(120))
         .build()
@@ -192,7 +267,7 @@ pub async fn download_and_apply_update<F: FnMut(UpdateProgress)>(asset_url: Stri
         }
     };
 
-    let mut resp = match client.get(&asset_url).send().await {
+    let mut resp = match client.get(asset_url).send().await {
         Ok(r) => r,
         Err(e) => {
             emit(UpdateProgress::Failed(e.to_string()));
@@ -207,9 +282,12 @@ pub async fn download_and_apply_update<F: FnMut(UpdateProgress)>(asset_url: Stri
         return;
     }
 
-    let total_hint = resp.content_length().unwrap_or(0);
     let new_exe = cur_exe.with_extension("exe.new");
-    let mut file = match fs::File::create(&new_exe) {
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&new_exe)
+    {
         Ok(f) => f,
         Err(e) => {
             emit(UpdateProgress::Failed(format!("Cannot stage update: {e}")));
@@ -218,25 +296,25 @@ pub async fn download_and_apply_update<F: FnMut(UpdateProgress)>(asset_url: Stri
     };
 
     let mut downloaded: u64 = 0;
-    let mut header = [0u8; 2];
-    let mut header_len = 0usize;
     let mut last_pct: Option<u8> = None;
 
     while let Some(chunk) = match resp.chunk().await {
         Ok(c) => c,
         Err(e) => {
+            drop(file);
             let _ = fs::remove_file(&new_exe);
             emit(UpdateProgress::Failed(format!("Download interrupted: {e}")));
             return;
         }
     } {
-        if header_len < 2 {
-            for &b in chunk.iter().take(2 - header_len) {
-                header[header_len] = b;
-                header_len += 1;
-            }
+        if downloaded + chunk.len() as u64 > total_hint {
+            drop(file);
+            let _ = fs::remove_file(&new_exe);
+            emit(UpdateProgress::Failed("Unexpected update size.".into()));
+            return;
         }
         if let Err(e) = file.write_all(&chunk) {
+            drop(file);
             let _ = fs::remove_file(&new_exe);
             emit(UpdateProgress::Failed(format!("Disk write error: {e}")));
             return;
@@ -253,17 +331,29 @@ pub async fn download_and_apply_update<F: FnMut(UpdateProgress)>(asset_url: Stri
             }
         }
     }
-    let _ = file.flush();
+    let synced = file.sync_all().is_ok();
     drop(file);
-
-    if downloaded < 500_000 || header_len < 2 || &header != b"MZ" {
-        let _ = fs::remove_file(&new_exe);
-        emit(UpdateProgress::Failed(
-            "Downloaded file is not a valid Windows executable.".to_string(),
-        ));
-        return;
+    if synced && downloaded == total_hint {
+        if let Ok(bytes) = fs::read(&new_exe) {
+            if with_verified_update(&release, &bytes, || {
+                swap_and_start(&cur_exe, &new_exe, &mut emit)
+            })
+            .is_some()
+            {
+                return;
+            }
+        }
     }
-
+    let _ = fs::remove_file(&new_exe);
+    emit(UpdateProgress::Failed(
+        "Update integrity check failed. The current version was kept.".into(),
+    ));
+}
+fn swap_and_start(
+    cur_exe: &std::path::Path,
+    new_exe: &std::path::Path,
+    emit: &mut impl FnMut(UpdateProgress),
+) {
     let old_exe = cur_exe.with_extension("exe.old");
     let _ = fs::remove_file(&old_exe);
     if let Err(e) = fs::rename(&cur_exe, &old_exe) {
@@ -283,8 +373,17 @@ pub async fn download_and_apply_update<F: FnMut(UpdateProgress)>(asset_url: Stri
     }
 
     if let Err(e) = Command::new(&cur_exe).spawn() {
+        let restored = fs::rename(cur_exe, new_exe)
+            .and_then(|_| fs::rename(&old_exe, cur_exe))
+            .is_ok();
+        let status = if restored {
+            let _ = fs::remove_file(new_exe);
+            "Previous executable restored."
+        } else {
+            "Previous executable retained with the .old suffix."
+        };
         emit(UpdateProgress::Failed(format!(
-            "Updated on disk, but relaunch failed: {e}"
+            "Could not relaunch: {e}. {status}"
         )));
         return;
     }
@@ -320,8 +419,6 @@ struct GhIssueApi {
     #[serde(default)]
     comments: u64,
     #[serde(default)]
-    html_url: String,
-    #[serde(default)]
     pull_request: Option<serde_json::Value>,
 }
 
@@ -346,13 +443,13 @@ impl From<GhIssueApi> for GithubIssue {
             author: raw.user.map(|u| u.login).unwrap_or_else(|| "user".into()),
             created_at: raw.created_at,
             comments: raw.comments,
-            html_url: raw.html_url,
+            html_url: format!("https://github.com/{GITHUB_REPO}/issues/{}", raw.number),
         }
     }
 }
 
 pub async fn fetch_github_issues(token: Option<&str>) -> Result<Vec<GithubIssue>, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::Client::builder("github")
         .user_agent(format!("Gameshelf/{APP_VERSION}"))
         .timeout(Duration::from_secs(12))
         .build()
@@ -385,7 +482,7 @@ pub async fn update_github_issue_state(
     if tok.is_empty() {
         return Err("GitHub token is required to close or reopen issues.".to_string());
     }
-    let client = reqwest::Client::builder()
+    let client = crate::net::Client::builder("github")
         .user_agent(format!("Gameshelf/{APP_VERSION}"))
         .timeout(Duration::from_secs(12))
         .build()
@@ -405,4 +502,45 @@ pub async fn update_github_issue_state(
     }
     let updated: GhIssueApi = resp.json().await.map_err(|e| e.to_string())?;
     Ok(GithubIssue::from(updated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn s02_only_verified_repository_release_can_reach_fake_runner() {
+        let mut bytes = vec![0u8; 500_000];
+        bytes[..2].copy_from_slice(b"MZ");
+        let good = ReleaseInfo {
+            tag: "v1".into(),
+            version: "1".into(),
+            notes: String::new(),
+            html_url: String::new(),
+            asset_url: Some(format!(
+                "https://github.com/{GITHUB_REPO}/releases/download/v1/Gameshelf.exe"
+            )),
+            asset_size: Some(bytes.len() as u64),
+            digest: Some(format!("sha256:{:x}", Sha256::digest(&bytes))),
+        };
+        let mut calls = 0;
+        for uri in [
+            "https://example.test/Gameshelf.exe",
+            "https://github.com/Fuocopi/Gameshelf/releases/download/v1/other.exe",
+            "https://github.com/Fuocopi/Gameshelf/releases/download/v1/Gameshelf.exe?key=fake",
+        ] {
+            let mut bad = good.clone();
+            bad.asset_url = Some(uri.into());
+            assert!(with_verified_update(&bad, &bytes, || calls += 1).is_none());
+        }
+        let mut bad = good.clone();
+        bad.digest = None;
+        assert!(with_verified_update(&bad, &bytes, || calls += 1).is_none());
+        assert!(with_verified_update(&good, &bytes[..499999], || calls += 1).is_none());
+        bytes[40] ^= 1;
+        assert!(with_verified_update(&good, &bytes, || calls += 1).is_none());
+        assert_eq!(calls, 0);
+        bytes[40] ^= 1;
+        assert!(with_verified_update(&good, &bytes, || calls += 1).is_some());
+        assert_eq!(calls, 1);
+    }
 }

@@ -32,12 +32,7 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
                     border: Border {
                         radius: (card_radius + collar).into(),
                         width: 2.2,
-                        color: Color::from_rgba(
-                            0.94,
-                            0.88,
-                            1.0,
-                            0.94,
-                        ),
+                        color: Color::from_rgba(0.94, 0.88, 1.0, 0.94),
                     },
                     shadow: Shadow {
                         color: Color::from_rgba(
@@ -53,17 +48,13 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
                 })
                 .into()
         } else {
-            container(
-                text(&app.launching_title)
-                    .size(26)
-                    .font(theme::font_bold()),
-            )
-            .width(cover_w)
-            .height(cover_h)
-            .center_x(cover_w)
-            .center_y(cover_h)
-            .style(|_| theme::subtle_card_style())
-            .into()
+            container(text(&app.launching_title).size(26).font(theme::font_bold()))
+                .width(cover_w)
+                .height(cover_h)
+                .center_x(cover_w)
+                .center_y(cover_h)
+                .style(|_| theme::subtle_card_style())
+                .into()
         }
     } else {
         container(iced::widget::Space::with_width(0)).into()
@@ -81,11 +72,21 @@ pub fn view(app: &GameshelfApp) -> Element<'_, Message> {
     .width(bar_w)
     .height(11);
 
-    let subtitle = text(i18n::t(
-        lang,
-        "Launching game… Gameshelf will sleep once the game window opens.",
-        "Avvio del gioco… Gameshelf andrà in sospensione all'apertura della finestra.",
-    ))
+    let subtitle = text(
+        if app.playing_game_id.is_some() && app.playing_game_id == app.launching_cover_id {
+            i18n::t(
+                lang,
+                "Running - waiting for the game window",
+                "In esecuzione - attendo la finestra del gioco",
+            )
+        } else {
+            i18n::t(
+                lang,
+                "Launching game… Gameshelf will sleep once the game window opens.",
+                "Avvio del gioco… Gameshelf andrà in sospensione all'apertura della finestra.",
+            )
+        },
+    )
     .size(20)
     .font(theme::font_semibold())
     .color(theme::TEXT_MUTED);

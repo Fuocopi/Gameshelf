@@ -1,10 +1,12 @@
 pub mod achievements_multi;
 pub mod emulators;
+pub mod dlc;
 pub mod pc_scan;
 pub mod steam;
+pub mod store_auth;
 pub mod stores;
 
-use crate::model::{AppConfig, DetectedEmulator, Game, HistoryEntry, Shelf};
+use crate::model::{AppConfig, DetectedEmulator, Game, GameSource, HistoryEntry, Shelf};
 use crate::storage;
 use std::collections::{HashMap, HashSet};
 
@@ -14,86 +16,130 @@ pub struct ScanResult {
     pub detected_emulators: Vec<DetectedEmulator>,
 }
 
-pub fn scan_all(cfg: &AppConfig) -> ScanResult {
-    let mut games = Vec::new();
-    let mut installed_steam_ids = HashSet::new();
-    let mut installed_titles = HashSet::new();
+pub(crate) fn path_tag(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(value.as_bytes())[..8])
+}
 
-    // 1. Custom games (Switch Zelda launchers & user-added shortcuts)
-    for cg in stores::build_custom_games(cfg) {
-        installed_titles.insert(cg.title.to_ascii_lowercase());
-        games.push(cg);
-    }
-
-    // 2. Installed Steam games
-    for sg in steam::scan_installed_steam(&cfg.steam) {
-        if let Some(appid) = &sg.appid {
-            installed_steam_ids.insert(appid.clone());
+pub(crate) fn normalize_library(games: &mut Vec<Game>, cfg: &AppConfig) {
+    use crate::model::GameSource::*;
+    let st = &cfg.stores;
+    let mut found = HashMap::new();
+    let mut normalized: Vec<Game> = Vec::with_capacity(games.len());
+    for mut game in games.drain(..) {
+        let enabled = match game.source {
+            Steam => cfg.steam.enabled,
+            Epic => st.epic,
+            Gog => st.gog,
+            Ubisoft => st.ubisoft,
+            Ea => st.ea,
+            Xbox => st.xbox,
+            Minecraft => st.minecraft,
+            Rockstar => st.rockstar,
+            BattleNet => st.battlenet,
+            Riot => st.riot,
+            HoyoPlay => st.hoyoplay,
+            Itch => st.itch,
+            Custom | Emulator => true,
+        };
+        if !enabled && !game.id.starts_with("manual-owned-") {
+            continue;
         }
-        installed_titles.insert(sg.title.to_ascii_lowercase());
-        games.push(sg);
+        if game.source == Custom
+            && !game.installed
+            && !cfg
+                .custom_games
+                .iter()
+                .any(|g| stores::custom_id(&g.id) == game.id)
+        {
+            continue;
+        }
+        if !game.installed && cfg.ui.removed_known_games.contains(&game.id) {
+            continue;
+        }
+        let key = crate::providers::application(&game);
+        let pos = found.entry(key).or_insert(normalized.len());
+        if let Some(current) = normalized.get_mut(*pos) {
+            // Preserve a manual entry's artwork when a real installation is found.
+            if game.installed && !current.installed {
+                std::mem::swap(current, &mut game);
+            }
+            if current.cover_path.is_none() {
+                current.cover_path = game.cover_path
+            }
+            if current.hero_path.is_none() {
+                current.hero_path = game.hero_path
+            }
+            if current.cover_url.is_none() {
+                current.cover_url = game.cover_url
+            }
+            if current.hero_url.is_none() {
+                current.hero_url = game.hero_url
+            }
+        } else {
+            normalized.push(game)
+        }
     }
+    *games = normalized;
+}
 
-    // 3. Installed Epic, GOG, Ubisoft games
-    for eg in stores::scan_installed_epic(&cfg.stores) {
-        installed_titles.insert(eg.title.to_ascii_lowercase());
-        games.push(eg);
+pub fn scan_all(cfg: &AppConfig) -> ScanResult {
+    let mut games = stores::build_custom_games(cfg);
+    let st = &cfg.stores;
+    games.extend(steam::scan_installed_steam(&cfg.steam));
+    for scan in [
+        stores::scan_installed_epic,
+        stores::scan_installed_gog,
+        stores::scan_installed_ubisoft,
+        stores::scan_installed_ea,
+        stores::scan_installed_xbox,
+        stores::scan_installed_minecraft,
+        stores::scan_installed_rockstar,
+        stores::scan_installed_battlenet,
+        stores::scan_installed_riot,
+        stores::scan_installed_hoyoplay,
+        stores::scan_installed_itch,
+    ] {
+        games.extend(scan(st));
     }
-    for gg in stores::scan_installed_gog(&cfg.stores) {
-        installed_titles.insert(gg.title.to_ascii_lowercase());
-        games.push(gg);
-    }
-    for ug in stores::scan_installed_ubisoft(&cfg.stores) {
-        installed_titles.insert(ug.title.to_ascii_lowercase());
-        games.push(ug);
-    }
-    for eag in stores::scan_installed_ea(&cfg.stores) {
-        installed_titles.insert(eag.title.to_ascii_lowercase());
-        games.push(eag);
-    }
-    for xbg in stores::scan_installed_xbox(&cfg.stores) {
-        installed_titles.insert(xbg.title.to_ascii_lowercase());
-        games.push(xbg);
-    }
-
-    // 4. Zero-maintenance auto-detected emulators (only if actually installed + have ROMs)
     let (detected_emulators, emu_games) = emulators::detect_emulators_and_games(&cfg.emulators);
-    for em in emu_games {
-        games.push(em);
-    }
+    games.extend(emu_games);
 
-    // 5. Owned uninstalled games -> New Games shelf
-    for ug in steam::scan_owned_uninstalled_steam(&cfg.steam, &installed_steam_ids) {
-        installed_titles.insert(ug.title.to_ascii_lowercase());
-        games.push(ug);
+    // Keep a provider's opaque IDs. A matching display name proves nothing
+    // about ownership, edition or installation in a different store.
+    let ids: HashSet<_> = games
+        .iter()
+        .filter(|g| g.installed)
+        .map(|g| g.id.clone())
+        .collect();
+    let steam_ids = games
+        .iter()
+        .filter(|g| g.installed && g.source == crate::model::GameSource::Steam)
+        .filter_map(|g| g.appid.clone())
+        .collect();
+    let catalog = steam::catalog_for_scan(&cfg.steam);
+    games.extend(steam::scan_owned_with_catalog(
+        &cfg.steam, &steam_ids, &catalog,
+    ));
+    for scan in [
+        stores::scan_owned_uninstalled_epic,
+        stores::scan_owned_uninstalled_gog,
+        stores::scan_owned_uninstalled_xbox,
+        stores::scan_owned_uninstalled_ubisoft,
+        stores::scan_owned_uninstalled_ea,
+    ] {
+        games.extend(scan(st, &ids));
     }
-    for eg in stores::scan_owned_uninstalled_epic(&cfg.stores, &installed_titles) {
-        installed_titles.insert(eg.title.to_ascii_lowercase());
-        games.push(eg);
-    }
-    for gg in stores::scan_owned_uninstalled_gog(&cfg.stores, &installed_titles) {
-        installed_titles.insert(gg.title.to_ascii_lowercase());
-        games.push(gg);
-    }
-    for xg in stores::scan_owned_uninstalled_xbox(&cfg.stores, &installed_titles) {
-        installed_titles.insert(xg.title.to_ascii_lowercase());
-        games.push(xg);
-    }
-    for ubg in stores::scan_owned_uninstalled_ubisoft(&cfg.stores, &installed_titles) {
-        installed_titles.insert(ubg.title.to_ascii_lowercase());
-        games.push(ubg);
-    }
-    for eag in stores::scan_owned_uninstalled_ea(&cfg.stores, &installed_titles) {
-        installed_titles.insert(eag.title.to_ascii_lowercase());
-        games.push(eag);
-    }
-
-    // Preserve every game ever detected installed as an uninstalled owned entry
+    dlc::installed_files(&mut games);
     storage::merge_known_owned_with_scan(&mut games, &cfg.ui.removed_known_games);
+    normalize_library(&mut games, cfg);
+    steam::link_addons(&mut games, &catalog);
+    dlc::resolve(&mut games,cfg);
 
     // Apply cached online metadata and per-game custom renames/covers from config
     let meta_cache = storage::load_game_meta_cache();
     for g in &mut games {
+        restore_synopsis(g, cfg.language);
         if let Some(cached) = meta_cache.get(&g.id) {
             if g.info.overview.is_none() {
                 g.info.overview = cached.info.overview.clone();
@@ -132,6 +178,16 @@ pub fn scan_all(cfg: &AppConfig) -> ScanResult {
     ScanResult {
         games,
         detected_emulators,
+    }
+}
+
+pub fn restore_synopsis(game: &mut Game, lang: crate::model::Lang) {
+    if game.source != GameSource::Steam { return; }
+    if let Some(text) = game.appid.as_deref()
+        .filter(|id| id.parse::<u32>().is_ok())
+        .and_then(|id| steam::read_cached_synopsis(id, lang))
+    {
+        game.info.overview = Some(text);
     }
 }
 
@@ -240,7 +296,9 @@ pub fn build_all_candidate_shelves(
         cat_games.sort_by(|a, b| {
             b.installed
                 .cmp(&a.installed)
-                .then_with(|| effective_last_played(b, history).cmp(&effective_last_played(a, history)))
+                .then_with(|| {
+                    effective_last_played(b, history).cmp(&effective_last_played(a, history))
+                })
                 .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
         });
         shelves.push(Shelf {

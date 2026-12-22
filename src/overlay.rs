@@ -1,6 +1,5 @@
 use crate::model::{Lang, PopupCorner, PopupGlowLevel, SteamConfig};
 use crate::scanners::steam;
-use crate::storage;
 use image::imageops::FilterType;
 use std::fs;
 use std::sync::Mutex;
@@ -70,22 +69,7 @@ pub struct PopupRequest {
 
 /// Loads a cached achievement icon from `ach-cache` resized to `42x42` RGBA if present on disk.
 pub fn load_cached_icon_rgba(game_id: &str, ach_id: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let safe: String = ach_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let path = storage::data_dir()
-        .join("ach-cache")
-        .join(game_id)
-        .join(format!("{safe}.jpg"));
-    let bytes = fs::read(&path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
+    let img = crate::achievement_icons::cached(game_id, ach_id, "")?;
     let resized = img.resize_exact(42, 42, FilterType::Triangle).to_rgba8();
     Some((42, 42, resized.into_raw()))
 }
@@ -96,32 +80,7 @@ pub async fn fetch_icon_rgba_for_popup(
     ach_id: &str,
     url: &str,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    if let Some(cached) = load_cached_icon_rgba(game_id, ach_id) {
-        return Some(cached);
-    }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .build()
-        .ok()?;
-    let resp = client.get(url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?.to_vec();
-    let cache_dir = storage::data_dir().join("ach-cache").join(game_id);
-    let _ = fs::create_dir_all(&cache_dir);
-    let safe: String = ach_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let _ = storage::atomic_write_bytes(&cache_dir.join(format!("{safe}.jpg")), &bytes);
-    let img = image::load_from_memory(&bytes).ok()?;
+    let img = crate::achievement_icons::Batch::default().load(game_id, ach_id, url).await?;
     let resized = img.resize_exact(42, 42, FilterType::Triangle).to_rgba8();
     Some((42, 42, resized.into_raw()))
 }
@@ -186,49 +145,121 @@ pub fn apply_suppress_other_store_popups(
         }
     }
 
+    let running_note = is_steam_running();
     if notes.is_empty() {
         Ok(if suppress {
-            "Store notification settings updated".to_string()
+            if running_note {
+                "Settings saved — click APPLY & RESTART STEAM so Steam stops showing pop-ups".to_string()
+            } else {
+                "Store notification settings updated".to_string()
+            }
         } else {
             "Store notification defaults restored".to_string()
         })
     } else {
         let action = if suppress { "Suppressed" } else { "Restored" };
-        Ok(format!("{action}: {}", notes.join(" + ")))
+        if running_note {
+            Ok(format!("{action}: {} (restart Steam to apply)", notes.join(" + ")))
+        } else {
+            Ok(format!("{action}: {}", notes.join(" + ")))
+        }
     }
 }
 
-fn patch_steam_notify_vdf(raw: &str, value: &str) -> Option<String> {
-    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-    let mut replaced = false;
-    for line in &mut lines {
-        if line.contains("\"NotifyAchievement\"") {
-            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
-            *line = format!("{indent}\"NotifyAchievement\"\t\t\"{value}\"");
-            replaced = true;
+pub fn is_steam_running() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq steam.exe", "/NH"])
+            .creation_flags(0x0800_0000)
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            return stdout.contains("steam.exe");
         }
     }
-    if !replaced {
-        // Look for `"friends"` section opening brace
-        for i in 0..lines.len().saturating_sub(1) {
-            if lines[i].trim().eq_ignore_ascii_case("\"friends\"")
-                && lines[i + 1].trim() == "{"
-            {
-                let indent: String = lines[i + 1]
-                    .chars()
-                    .take_while(|c| c.is_whitespace())
-                    .collect();
-                lines.insert(
-                    i + 2,
-                    format!("{indent}\t\"NotifyAchievement\"\t\t\"{value}\""),
-                );
-                replaced = true;
+    false
+}
+
+pub fn restart_steam_and_apply_suppression_blocking(
+    steam_cfg: &SteamConfig,
+    suppress: bool,
+) -> Result<String, String> {
+    if crate::net::offline() { return Err("Offline mode".into()); }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(steam_root) = steam::resolve_steam_path(steam_cfg) {
+            let steam_exe = steam_root.join("steam.exe");
+            if steam_exe.is_file() && is_steam_running() {
+                let _ = std::process::Command::new(&steam_exe)
+                    .args(["-shutdown"])
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+                for _ in 0..24 {
+                    if !is_steam_running() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+            let summary = apply_suppress_other_store_popups(steam_cfg, suppress)?;
+            if steam_exe.is_file() {
+                let _ = std::process::Command::new(&steam_exe)
+                    .args(["-silent"])
+                    .spawn();
+            }
+            return Ok(summary);
+        }
+    }
+    apply_suppress_other_store_popups(steam_cfg, suppress)
+}
+
+fn patch_steam_notify_vdf(raw: &str, value: &str) -> Option<String> {
+    const KEYS: [&str; 4] = [
+        "NotifyAchievement",
+        "Notification_ShowIngame",
+        "Notification_ShowIngameToast",
+        "Notification_ShowAchievement",
+    ];
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+    let mut found = [false; 4];
+    let mut changed = false;
+
+    for line in &mut lines {
+        let trimmed = line.trim().to_string();
+        for (idx, k) in KEYS.iter().enumerate() {
+            let needle = format!("\"{k}\"");
+            if trimmed.starts_with(&needle) {
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                *line = format!("{indent}\"{k}\"\t\t\"{value}\"");
+                found[idx] = true;
+                changed = true;
                 break;
             }
         }
     }
-    if replaced {
+
+    for i in 0..lines.len().saturating_sub(1) {
+        if lines[i].trim().eq_ignore_ascii_case("\"friends\"") && lines[i + 1].trim() == "{" {
+            let indent: String = lines[i + 1]
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .collect();
+            let mut insert_at = i + 2;
+            for (idx, k) in KEYS.iter().enumerate() {
+                if !found[idx] {
+                    lines.insert(insert_at, format!("{indent}\t\"{k}\"\t\t\"{value}\""));
+                    insert_at += 1;
+                    changed = true;
+                }
+            }
+            break;
+        }
+    }
+    if changed {
         Some(lines.join(newline))
     } else {
         None
@@ -784,7 +815,7 @@ mod win32_impl {
                     let ease = 1.0 - (1.0 - t).powi(3);
                     (ease, (-28.0 * (1.0 - ease)).round() as i32, ease * glow_mul)
                 } else if secs < fade_start {
-                    let pulse = 0.72 + 0.28 * ((secs - 0.42) * 3.14159).sin().abs();
+                    let pulse = 0.72 + 0.28 * ((secs - 0.42) * std::f32::consts::PI).sin().abs();
                     (1.0, 0, pulse * glow_mul)
                 } else {
                     let t = ((secs - fade_start) / 0.55).clamp(0.0, 1.0);

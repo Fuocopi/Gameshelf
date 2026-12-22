@@ -40,6 +40,44 @@ pub struct PatchNoteRelease {
     pub entries: &'static [PatchNoteEntry],
 }
 
+const V_0_1_0_ALPHA_6_ENTRIES: &[PatchNoteEntry] = &[
+    PatchNoteEntry {
+        kind: PatchBadgeKind::New,
+        title_en: "Steam Desktop Downloads, Epic Games & Header Queue Control",
+        title_it: "Download Steam desktop, Epic Games e controllo coda in alto",
+        detail_en: "Track Steam desktop installs live with single-phase status (Downloading or Unpacking), Epic Games Windows handoffs & detection, and one clean Pause/Resume Steam Queue control in the Downloads header.",
+        detail_it: "Segui i download di Steam in tempo reale con una sola fase chiara (Download o Decompressione), integrazione Epic Games su Windows e un unico pulsante Sospendi/Riprendi Coda Steam nell'intestazione.",
+    },
+    PatchNoteEntry {
+        kind: PatchBadgeKind::New,
+        title_en: "Collapsible DLC Drawer & Multi-Disc Emulator Grouping",
+        title_it: "Cassetto DLC espandibile e raggruppamento giochi multi-disco",
+        detail_en: "Details > Info now displays DLCs in a sleek collapsible drawer with status checkmarks and an Open Steam DLC Manager shortcut. Multi-disc emulator ROMs group cleanly under a single game entry.",
+        detail_it: "Dettagli > Info mostra ora i DLC in un pannello apribile con spunte di stato e collegamento diretto alla gestione DLC su Steam. Le ROM multi-disco degli emulatori vengono raggruppate ordinatamente.",
+    },
+    PatchNoteEntry {
+        kind: PatchBadgeKind::Improved,
+        title_en: "One-Press Developer Mode & Prebuilt Developer Edition",
+        title_it: "Modalità Sviluppatore immediata ed edizione Developer pronta",
+        detail_en: "Gameshelf-Developer.exe is now published alongside Gameshelf.exe on GitHub Releases. Press Ctrl+Shift+D anytime (or click OPEN in Settings > Advanced) with no compiling needed; --developer enables it at startup.",
+        detail_it: "Gameshelf-Developer.exe è ora pubblicato insieme a Gameshelf.exe su GitHub Releases. Premi Ctrl+Maiusc+D in qualsiasi momento (o APRI in Impostazioni > Avanzate) senza compilare nulla; --developer la attiva all'avvio.",
+    },
+    PatchNoteEntry {
+        kind: PatchBadgeKind::Fix,
+        title_en: "Animated Storage Bar, Button Alignment & Clean Cover Edges",
+        title_it: "Barra spazio disco animata, allineamento pulsanti e copertine pulite",
+        detail_en: "Fixed degenerate zero-radius rounded bar clipping in Install Confirm, unified optical alignment across controller prompts and buttons, and eliminated dark shadow/corner artifacts around covers.",
+        detail_it: "Corretto il taglio grafico della barra di installazione, uniformato l'allineamento di icone controller e pulsanti in tutta l'app ed eliminati gli artefatti agli angoli e alle ombre delle copertine.",
+    },
+    PatchNoteEntry {
+        kind: PatchBadgeKind::Improved,
+        title_en: "Offline Mode, DPAPI Protection, Idle CPU & Achievement Icons",
+        title_it: "Modalità offline, protezione DPAPI, CPU a riposo e icone obiettivi",
+        detail_en: "Added --offline / Gameshelf.offline support, Windows DPAPI protection for saved credentials, dramatically lower idle CPU usage, and unified achievement icon caching.",
+        detail_it: "Aggiunti modalità offline (--offline / Gameshelf.offline), protezione DPAPI per i dati salvati, netto calo dell'uso CPU a riposo e cache unificata delle icone obiettivi.",
+    },
+];
+
 const V_0_1_0_ALPHA_5_ENTRIES: &[PatchNoteEntry] = &[
     PatchNoteEntry {
         kind: PatchBadgeKind::New,
@@ -96,6 +134,13 @@ const V_0_1_0_ALPHA_4_ENTRIES: &[PatchNoteEntry] = &[
 ];
 
 pub const PATCH_RELEASES: &[PatchNoteRelease] = &[
+    PatchNoteRelease {
+        version: "0.1.0-alpha.6",
+        date: "2026-12-22",
+        headline_en: "Steam & Epic Downloads, DLC Drawer, Clean UI Polish & Easy Developer Mode",
+        headline_it: "Download Steam ed Epic, pannello DLC, rifinitura UI e Modalità Sviluppatore immediata",
+        entries: V_0_1_0_ALPHA_6_ENTRIES,
+    },
     PatchNoteRelease {
         version: "0.1.0-alpha.5",
         date: "2026-12-17",

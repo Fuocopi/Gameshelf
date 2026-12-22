@@ -34,12 +34,18 @@ pub fn view<'a>(app: &'a GameshelfApp, target: &'a KeyboardTarget) -> Element<'a
         KeyboardTarget::RetroAchUser => i18n::t(lang, "RetroAchievements Username", "Nome utente RetroAchievements"),
         KeyboardTarget::RetroAchApiKey => i18n::t(lang, "RetroAchievements Web API Key", "Chiave API RetroAchievements"),
         KeyboardTarget::XboxOpenXblKey => i18n::t(lang, "Xbox OpenXBL API Key", "Chiave API Xbox OpenXBL"),
+        KeyboardTarget::AddOwnedGameQuery => i18n::t(lang, "Search game to add", "Cerca gioco da aggiungere"),
+        KeyboardTarget::StoreAuthCode => {
+            i18n::t(lang, "Paste authorization code or link", "Incolla codice o link di accesso")
+        }
     };
 
     let display_val = if app.kb_buffer.is_empty() {
         i18n::t(lang, "Type with D-pad or keyboard…", "Scrivi con croce direzionale o tastiera…")
     } else {
-        app.kb_buffer.as_str()
+        if matches!(target, KeyboardTarget::SteamApiKey | KeyboardTarget::SteamGridDbApiKey | KeyboardTarget::XboxOpenXblKey | KeyboardTarget::RetroAchApiKey | KeyboardTarget::GithubToken | KeyboardTarget::StoreAuthCode) {
+            "********"
+        } else { app.kb_buffer.as_str() }
     };
 
     let card_w = (app.window_size.width * 0.92).min(880.0);

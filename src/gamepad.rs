@@ -63,6 +63,7 @@ pub enum NavButton {
     ActionY,
     Feedback,
     UpdateCheck,
+    Downloads,
 }
 
 pub fn detect_brand_info(
@@ -138,7 +139,7 @@ fn gamepad_display_name(gp: &gilrs::Gamepad<'_>) -> String {
 pub fn subscription() -> Subscription<GamepadMsg> {
     Subscription::run(|| {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<GamepadMsg>();
-        std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("gameshelf-gamepad".to_string())
             .spawn(move || {
                 let Ok(mut gilrs) = Gilrs::new() else {
@@ -250,6 +251,9 @@ pub fn subscription() -> Subscription<GamepadMsg> {
                                             NavButton::ActionY
                                         };
                                         let _ = tx.send(GamepadMsg::Nav(nav));
+                                    }
+                                    Button::LeftTrigger2 if WINDOW_FOCUSED.load(Ordering::Relaxed) => {
+                                        let _ = tx.send(GamepadMsg::Nav(NavButton::Downloads));
                                     }
                                     Button::LeftTrigger => {
                                         let nav = if REMAP_PRESET.load(Ordering::Relaxed) == 2 {

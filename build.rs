@@ -222,7 +222,30 @@ fn build_coff_rsrc_from_ico(parsed: &IcoParsed<'_>) -> Vec<u8> {
     coff
 }
 
+// Distinguish local, uncommitted builds without calling git or storing a user path.
+fn source_revision() -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn feed(path: PathBuf, hash:&mut impl Hasher) {
+        if path.is_dir() {
+            let mut paths: Vec<_> = fs::read_dir(path).unwrap().flatten().map(|e|e.path()).collect();
+            paths.sort();
+            for path in paths { feed(path,hash); }
+        } else {
+            path.hash(hash);
+            fs::read(path).unwrap().hash(hash);
+        }
+    }
+    let mut hash=std::collections::hash_map::DefaultHasher::new();
+    for path in ["build.rs","src","Cargo.toml","Cargo.lock","tests/fixtures"]{
+        println!("cargo:rerun-if-changed={path}");
+        feed(path.into(),&mut hash);
+    }
+    hash.finish()
+}
+
 fn main() {
+    println!("cargo:rustc-env=GAMESHELF_REVISION={:016x}", source_revision());
+    println!("cargo:rustc-env=GAMESHELF_PROFILE={}", env::var("PROFILE").unwrap());
     println!("cargo:rerun-if-changed=assets/gameshelf.ico");
     println!("cargo:rerun-if-changed=assets/gameshelf.rc");
 

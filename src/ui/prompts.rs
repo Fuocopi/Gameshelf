@@ -18,6 +18,7 @@ pub enum PromptBtn {
     Menu,
     L3,
     R3,
+    Downloads,
 }
 
 pub fn btn_color(brand: ControllerBrand, btn: PromptBtn, accent_bright: Color) -> Color {
@@ -32,7 +33,8 @@ pub fn btn_color(brand: ControllerBrand, btn: PromptBtn, accent_bright: Color) -
             | PromptBtn::View
             | PromptBtn::Menu
             | PromptBtn::L3
-            | PromptBtn::R3 => accent_bright,
+            | PromptBtn::R3
+            | PromptBtn::Downloads => accent_bright,
         },
         ControllerBrand::Nintendo => match btn {
             PromptBtn::Confirm => Color::from_rgb(0.984, 0.522, 0.600),
@@ -44,7 +46,8 @@ pub fn btn_color(brand: ControllerBrand, btn: PromptBtn, accent_bright: Color) -
             | PromptBtn::View
             | PromptBtn::Menu
             | PromptBtn::L3
-            | PromptBtn::R3 => accent_bright,
+            | PromptBtn::R3
+            | PromptBtn::Downloads => accent_bright,
         },
         ControllerBrand::KeyboardMouse => match btn {
             PromptBtn::Confirm => Color::from_rgb(0.58, 0.89, 0.75),
@@ -55,7 +58,8 @@ pub fn btn_color(brand: ControllerBrand, btn: PromptBtn, accent_bright: Color) -
             | PromptBtn::View
             | PromptBtn::Menu
             | PromptBtn::L3
-            | PromptBtn::R3 => accent_bright,
+            | PromptBtn::R3
+            | PromptBtn::Downloads => accent_bright,
         },
         ControllerBrand::Xbox | ControllerBrand::Generic => match btn {
             PromptBtn::Confirm => Color::from_rgb(0.494, 0.886, 0.659), // #7ee2a8
@@ -67,7 +71,8 @@ pub fn btn_color(brand: ControllerBrand, btn: PromptBtn, accent_bright: Color) -
             | PromptBtn::View
             | PromptBtn::Menu
             | PromptBtn::L3
-            | PromptBtn::R3 => accent_bright,
+            | PromptBtn::R3
+            | PromptBtn::Downloads => accent_bright,
         },
     }
 }
@@ -86,6 +91,7 @@ pub fn btn_label(brand: ControllerBrand, btn: PromptBtn) -> &'static str {
         PromptBtn::Menu => p.menu,
         PromptBtn::L3 => p.l3,
         PromptBtn::R3 => p.r3,
+        PromptBtn::Downloads => p.downloads,
     }
 }
 
@@ -110,10 +116,35 @@ pub fn btn_text_alpha<'a>(
     c.a *= alpha.clamp(0.0, 1.0);
     text(btn_label(brand, btn))
         .size(size)
+        .line_height(1.0)
         .font(theme::font_bold())
         .color(c)
         .wrapping(iced::widget::text::Wrapping::None)
         .into()
+}
+
+/// Optically aligned button content: matching glyph/label size, line_height 1.0,
+/// vertically centered inside a fixed-height container.
+pub fn aligned_btn_content<'a>(
+    prompt: Option<(ControllerBrand, PromptBtn, Color)>,
+    label: impl Into<String>,
+    text_size: f32,
+    txt_color: Color,
+    height: f32,
+) -> Element<'a, Message> {
+    let mut r = row![].spacing(7).align_y(Alignment::Center);
+    if let Some((brand, btn, c)) = prompt {
+        r = r.push(btn_text(brand, btn, c, text_size));
+    }
+    r = r.push(
+        text(label.into())
+            .size(text_size)
+            .line_height(1.0)
+            .font(theme::font_bold())
+            .wrapping(iced::widget::text::Wrapping::None)
+            .color(txt_color),
+    );
+    container(r).height(Length::Fixed(height)).center_y(height).into()
 }
 
 pub fn pair<'a>(
@@ -137,9 +168,10 @@ pub fn pair_alpha<'a>(
     let mut muted = theme::TEXT_MUTED;
     muted.a *= alpha.clamp(0.0, 1.0);
     row![
-        btn_text_alpha(brand, btn, accent_bright, size + 0.5, alpha),
+        btn_text_alpha(brand, btn, accent_bright, size, alpha),
         text(label.into())
             .size(size)
+            .line_height(1.0)
             .font(theme::font_semibold())
             .color(muted)
             .wrapping(iced::widget::text::Wrapping::None),
@@ -168,15 +200,17 @@ pub fn tab_pair_alpha<'a>(
     let mut muted = theme::TEXT_MUTED;
     muted.a *= alpha.clamp(0.0, 1.0);
     row![
-        btn_text_alpha(brand, PromptBtn::PrevTab, accent_bright, size + 0.5, alpha),
+        btn_text_alpha(brand, PromptBtn::PrevTab, accent_bright, size, alpha),
         text("/")
             .size(size)
+            .line_height(1.0)
             .font(theme::font_semibold())
             .color(muted),
-        btn_text_alpha(brand, PromptBtn::NextTab, accent_bright, size + 0.5, alpha),
+        btn_text_alpha(brand, PromptBtn::NextTab, accent_bright, size, alpha),
         Space::with_width(3),
         text(label.into())
             .size(size)
+            .line_height(1.0)
             .font(theme::font_semibold())
             .color(muted)
             .wrapping(iced::widget::text::Wrapping::None),

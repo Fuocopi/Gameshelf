@@ -1,7 +1,7 @@
 use crate::i18n;
 use crate::icons;
 use crate::launcher;
-use crate::model::{Achievement, Game, GameSource, Lang, NowPlayingTab};
+use crate::model::{Achievement, Game, Lang, NowPlayingTab};
 use crate::state::{GameshelfApp, Message};
 use crate::theme::{self, GradientProgressBar};
 use crate::ui::default_art;
@@ -358,22 +358,10 @@ fn build_achievements_pane<'a>(
     lang: Lang,
     pal: theme::Palette,
 ) -> Element<'a, Message> {
-    let Some(summary) = &app.active_achievements else {
-        let msg = if game.source == GameSource::Steam {
-            i18n::t(
-                lang,
-                "Syncing local Steam achievement status…",
-                "Sincronizzazione degli obiettivi Steam locali…",
-            )
-        } else {
-            i18n::t(
-                lang,
-                "Live achievement tracking is currently available for Steam games. Switch to GAME INFO to read details & quick tips.",
-                "Il monitoraggio obiettivi è disponibile per i giochi Steam. Apri INFO GIOCO per dettagli e suggerimenti.",
-            )
-        };
+    let Some(summary) = app.active_achievements.as_ref()
+        .filter(|s| app.achievements_match(&game.id) && s.total > 0) else {
         return container(
-            text(msg)
+            text(app.achievement_status(game))
                 .size(15)
                 .font(theme::font_semibold())
                 .color(theme::TEXT_MUTED),
@@ -384,24 +372,6 @@ fn build_achievements_pane<'a>(
         .center_y(Length::Fill)
         .into();
     };
-
-    if summary.total == 0 {
-        return container(
-            text(i18n::t(
-                lang,
-                "This title has no tracked achievements.",
-                "Questo titolo non ha obiettivi registrati.",
-            ))
-            .size(15)
-            .font(theme::font_semibold())
-            .color(theme::TEXT_MUTED),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into();
-    }
 
     let pct = (summary.unlocked as f32 / summary.total.max(1) as f32).clamp(0.0, 1.0);
     let session_delta = summary.unlocked.saturating_sub(app.playing_initial_unlocked);
@@ -575,16 +545,13 @@ fn ach_row_card<'a>(
         .map(|r| format!("{r:.1}%"))
         .unwrap_or_default();
 
-    let icon_box: Element<'_, Message> = if let Some(url) = &ach.icon_url {
-        if let Some(h) = app.ach_icons.get(url) {
-            image(h.clone())
-                .width(38)
-                .height(38)
-                .content_fit(ContentFit::Cover)
-                .into()
-        } else {
-            placeholder_ach_badge(ach.unlocked)
-        }
+    let icon_key = crate::achievement_icons::key(&game.id, ach);
+    let icon_box: Element<'_, Message> = if let Some(h) = app.ach_icons.get(&icon_key) {
+        image(h.clone())
+            .width(38)
+            .height(38)
+            .content_fit(ContentFit::Cover)
+            .into()
     } else {
         placeholder_ach_badge(ach.unlocked)
     };
